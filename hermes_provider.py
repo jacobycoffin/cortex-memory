@@ -342,6 +342,10 @@ class CortexMemoryProvider(MemoryProvider):
         self._preloader: BackgroundPreloader | None = None
         self._last_prepare_ms = 0.0
         self._session_id = ""
+        # The receipt hook fires once per delivered message segment, so a five-paragraph answer asked
+        # for a grade five times. Remember the turn that already got its receipt and stay quiet for the
+        # rest of it - one ask per turn, not one per paragraph.
+        self._receipt_emitted_for: tuple[str, str] | None = None
         self._agent_context = "primary"
         self._active_project: str | None = None
         self._system_state: dict[str, str] = {}
@@ -1273,6 +1277,11 @@ class CortexMemoryProvider(MemoryProvider):
         sid = session_id or self._session_id or "default"
         current_ids, current_task = self._peek_latest_prefetch(sid)
         semantic_response = strip_memory_receipt(response_text)
+        turn_key = (sid, str(current_task or ""))
+        if current_ids and turn_key == self._receipt_emitted_for:
+            # This turn already carries its receipt on an earlier segment. Strip any stray copy and
+            # return, so the ask cannot be repeated per paragraph.
+            return semantic_response if semantic_response != response_text.rstrip() else None
         if not current_ids:
             return semantic_response if semantic_response != response_text.rstrip() else None
 
@@ -1287,6 +1296,7 @@ class CortexMemoryProvider(MemoryProvider):
             # anyway ("i'm always working on a bunch of things through the day so i forget"), so a prompt that depends
             # on him remembering is no prompt at all.
             transformed = f"{transformed}\n{format_grade_hint()}"
+        self._receipt_emitted_for = turn_key
         return None if transformed == response_text.rstrip() else transformed
 
     def sync_turn(
