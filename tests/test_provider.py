@@ -453,6 +453,29 @@ class CortexProviderTests(unittest.TestCase):
             f"(https://brain.example/?trace={task_ids[-1]}){GRADE_SUFFIX}",
         )
 
+    def test_receipt_and_grade_ask_appear_once_per_turn(self) -> None:
+        # The hook runs once per delivered segment. A five-paragraph answer asked for a grade five
+        # times, which is noise; the ask belongs to the turn, not the paragraph.
+        self.provider._config["memory_receipt_url"] = "https://brain.example/"
+        self.provider._store.add_memory(
+            "The hv01 Nomad server is the physical machine in Alex's closet.",
+            kind="semantic",
+            confidence=0.95,
+        )
+        self.provider.prefetch("Tell me about my Nomad server.", session_id="session-1")
+
+        first = self.provider.transform_llm_output("First paragraph.", session_id="session-1")
+        self.assertIn("Cortex grade:", first)
+        self.assertEqual(first.count("Cortex grade:"), 1)
+
+        second = self.provider.transform_llm_output("Second paragraph.", session_id="session-1")
+        self.assertIsNone(second, "the same turn must not ask twice")
+
+        # A new turn carries its own receipt.
+        self.provider.prefetch("And another question.", session_id="session-1")
+        third = self.provider.transform_llm_output("New answer.", session_id="session-1")
+        self.assertIn("Cortex grade:", third)
+
     def test_output_hook_scopes_receipt_to_newest_pending_recall(self) -> None:
         self.provider._config["memory_receipt_url"] = "https://brain.example/"
         with self.provider._cache_lock:
