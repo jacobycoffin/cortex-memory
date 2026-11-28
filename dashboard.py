@@ -8,17 +8,22 @@ import gzip
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 import webbrowser
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from . import jev, jev_live
+from .autojudge import AutoJudge, AutoJudgeConfig
 from .benchmarking import (
     DASHBOARD_BENCHMARK_QUERIES,
     DASHBOARD_BENCHMARK_SIZES,
@@ -50,7 +55,9 @@ from .review_copilot import (
     ReviewCopilotError,
     ReviewCopilotUnavailable,
 )
+from .brain_mechanics import brain_mechanics_config
 from .retrieval import MemoryRetriever
+from .relevance_pruning import run_adaptive_pruning
 from .sleep import SleepConfig, run_sleep
 from .store import CortexStore, utc_now
 
@@ -140,6 +147,367 @@ def _basic_credentials(header: str | None) -> tuple[str, str] | None:
         return username, password
     except (ValueError, UnicodeDecodeError, binascii.Error):
         return None
+
+
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+# Opt-in detail for GET /api/snapshot?include=... . The default snapshot omits
+# it; "all" restores the complete pre-2026-09-29 shape.
+SNAPSHOT_INCLUDES = frozenset({"why_recalled", "traces"})
+
+
+def _snapshot_includes(values: list[str]) -> frozenset[str]:
+    """Parse ``include`` query values; unknown names are ignored."""
+
+    requested = {
+        part.strip().casefold()
+        for value in values
+        for part in str(value).split(",")
+        if part.strip()
+    }
+    if "all" in requested:
+        return SNAPSHOT_INCLUDES
+    return frozenset(requested & SNAPSHOT_INCLUDES)
+
+
+def _data_version(store: CortexStore) -> list[int]:
+    """A cheap fingerprint that changes whenever the database changes.
+
+    ``PRAGMA data_version`` moves when *another* connection commits (the
+    auto-judge service, Sleep, Hermes); ``total_changes`` covers writes made
+    through this dashboard's own connection. Both together let the browser
+    poll a few integers instead of re-downloading the full snapshot.
+    """
+    with store._lock:
+        external = int(store._conn.execute("PRAGMA data_version").fetchone()[0])
+        own = int(store._conn.total_changes)
+    return [external, own]
+
+
+def _jev_live_payload(
+    store: CortexStore,
+    log_path: Path | None,
+    *,
+    since: int | None,
+    identity: str | None,
+    limit: int = 100,
+) -> dict[str, object]:
+    """Events for the Live Jev view: a tail on first load, then a resume."""
+    events, offset, current_identity, reset = jev_live.read_event_batch(
+        log_path,
+        offset=since,
+        expected_identity=identity,
+        limit=max(1, min(int(limit), 500)),
+    )
+    return {
+        "log_available": current_identity is not None,
+        "identity": current_identity,
+        "offset": offset,
+        "events": jev_live.enrich_events(store, events),
+        "summary": jev_live.summarize(events),
+        "reset": reset or (since is not None and offset < since),
+    }
+
+
+def _jev_engine_status() -> dict[str, object]:
+    """Which passes run on Jev, and the code-owned thresholds they use."""
+
+    def engine(name: str) -> str:
+        value = os.environ.get(name, "chat").strip().casefold()
+        return value if value in {"chat", "jev"} else "chat"
+
+    settings = jev.JevSettings.from_env()
+    return {
+        "admission": engine("CORTEX_AUTO_JUDGE_ENGINE"),
+        "links": engine("CORTEX_AUTO_JUDGE_LINK_ENGINE"),
+        "pruning": engine("CORTEX_AUTO_JUDGE_PRUNE_ENGINE"),
+        "model": settings.model,
+        "log_path": str(settings.decision_log) if settings.decision_log else None,
+        "question_sets": {
+            "admission": jev.QUESTION_SET_VERSION,
+            "links": jev.LINK_QUESTION_SET_VERSION,
+            "pruning": jev.PRUNING_QUESTION_SET_VERSION,
+        },
+        "thresholds": {
+            "paths": [
+                {"label": jev.DEFAULT_ADMIT_PATH.label, "applies_to": "default",
+                 "admit": jev.DEFAULT_ADMIT_PATH.admit, "reject": jev.DEFAULT_ADMIT_PATH.reject,
+                 "audit": jev.DEFAULT_ADMIT_PATH.audit},
+                *[
+                    {"label": path.label, "applies_to": key, "admit": path.admit,
+                     "reject": path.reject, "audit": path.audit}
+                    for key, path in jev.ADMISSION_PATHS.items()
+                ],
+            ],
+            "link_gate": settings.link_threshold,
+            "max_links_per_item": settings.max_links_per_item,
+            "prune_keep_useful": jev.PRUNE_KEEP_USEFUL,
+            "prune_keep_foundational": jev.PRUNE_KEEP_FOUNDATIONAL,
+            "prune_harmful": jev.PRUNE_HARMFUL,
+        },
+        "dashboard_prune_runs": _jev_prune_runs_enabled(),
+    }
+
+
+def _jev_log_size() -> int:
+    path = jev_live.decision_log_path()
+    try:
+        return int(path.stat().st_size) if path is not None else 0
+    except OSError:
+        return 0
+
+
+def _jev_prune_runs_enabled() -> bool:
+    """Starting a Jev pruning pass from the browser sends memory content to the
+    Jev provider, so it needs its own explicit opt-in on top of reviews."""
+    return os.environ.get("CORTEX_DASHBOARD_JEV_RUNS", "").strip().casefold() in {
+        "1", "true", "yes", "on",
+    }
+
+
+JEV_ADMISSION_DEFAULT_LIMIT = 25
+JEV_ADMISSION_MAX_LIMIT = 100
+
+
+def _pending_creation_count(store: CortexStore) -> int:
+    """Read-only count of pending memory-creation proposals."""
+    try:
+        with store._lock:
+            row = store._conn.execute(
+                "SELECT COUNT(*) FROM memory_creation_proposals WHERE status='pending'"
+            ).fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
+def _make_jev_admission_runner(
+    store: CortexStore,
+    *,
+    jev_call: Any = None,
+    jev_settings: jev.JevSettings | None = None,
+) -> tuple[Any, Any]:
+    """Build the dashboard's decisions-only Jev admission runner.
+
+    Same shape as the pruning lab (lock + one daemon thread + runtime dict),
+    but it only asks Jev and logs content-free decisions for the Live Jev room.
+    It never writes to the database; applying stays in the review workflow.
+    Returns ``(start_jev_admission, jev_admission_status)``.
+    """
+    jev_admission_lock = threading.RLock()
+    jev_admission_job: dict[str, threading.Thread | None] = {"thread": None}
+    jev_admission_stop = threading.Event()
+    jev_admission_runtime: dict[str, object] = {
+        "status": "idle",
+        "mode": "decisions_only",
+        "started_at": None,
+        "completed_at": None,
+        "limit": None,
+        "offset": 0,
+        "unjudged_only": False,
+        "run_ref": None,
+        "queued_ids": [],
+        "stop_requested": False,
+        "judged": 0,
+        "total": 0,
+        "pending": None,
+        "report": None,
+        "error": None,
+    }
+
+    def jev_admission_status() -> dict[str, object]:
+        with jev_admission_lock:
+            return json.loads(json.dumps(jev_admission_runtime, default=str))
+
+    def progress(update: dict[str, Any]) -> None:
+        with jev_admission_lock:
+            jev_admission_runtime.update(
+                {"judged": int(update.get("judged") or 0), "total": int(update.get("total") or 0)}
+            )
+            if update.get("run_ref"):
+                jev_admission_runtime["run_ref"] = str(update["run_ref"])
+            if isinstance(update.get("queued_ids"), list):
+                jev_admission_runtime["queued_ids"] = [str(value) for value in update["queued_ids"]]
+
+    def run_jev_admission(limit: int, offset: int, unjudged_only: bool) -> None:
+        try:
+            config = replace(
+                AutoJudgeConfig.from_env(),
+                enabled=True,
+                engine="jev",
+                links_enabled=False,
+                jev_links=False,
+                jev_fallback=False,
+            )
+            judge = AutoJudge(config, jev_call=jev_call, jev_settings=jev_settings)
+            with jev_admission_lock:
+                jev_admission_runtime["run_ref"] = judge._run_ref
+            exclude = None
+            if unjudged_only:
+                log_path = (
+                    jev_settings.decision_log if jev_settings is not None else jev_live.decision_log_path()
+                )
+                exclude = jev_live.fresh_verdict_ids(store, log_path)
+            report = judge.judge_pending_decisions_only(
+                store,
+                limit=limit,
+                offset=offset,
+                progress=progress,
+                exclude_ids=exclude,
+                should_stop=jev_admission_stop.is_set,
+            )
+            with jev_admission_lock:
+                jev_admission_runtime.update(
+                    {
+                        "status": "stopped" if report.get("stopped") else "completed",
+                        "completed_at": utc_now(),
+                        "judged": int(report.get("judged") or 0),
+                        "total": int(report.get("total") or 0),
+                        "pending": _pending_creation_count(store),
+                        "report": report,
+                    }
+                )
+        except Exception as error:
+            with jev_admission_lock:
+                jev_admission_runtime.update(
+                    {"status": "failed", "completed_at": utc_now(), "error": str(error)[:300]}
+                )
+
+    def start_jev_admission(payload: dict[str, object]) -> dict[str, object]:
+        try:
+            raw_limit = payload.get("limit", JEV_ADMISSION_DEFAULT_LIMIT)
+            raw_offset = payload.get("offset", 0)
+            if isinstance(raw_limit, bool) or isinstance(raw_offset, bool):
+                raise TypeError
+            limit = max(1, min(int(raw_limit), JEV_ADMISSION_MAX_LIMIT))  # type: ignore[arg-type]
+            offset = max(0, int(raw_offset))  # type: ignore[arg-type]
+            unjudged_only = payload.get("unjudged_only", False)
+            if not isinstance(unjudged_only, bool):
+                raise TypeError
+        except (TypeError, ValueError):
+            return {"started": False, "error": "invalid admission parameters"}
+        with jev_admission_lock:
+            worker = jev_admission_job.get("thread")
+            if worker and worker.is_alive():
+                return {
+                    "started": False,
+                    "already_running": True,
+                    "error": "a Jev admission run is already running",
+                    "status": jev_admission_status(),
+                }
+            jev_admission_stop.clear()
+            jev_admission_runtime.update(
+                {"status": "running", "started_at": utc_now(), "completed_at": None,
+                 "limit": limit, "offset": offset, "unjudged_only": unjudged_only,
+                 "run_ref": None, "queued_ids": [], "stop_requested": False,
+                 "judged": 0, "total": 0,
+                 "pending": _pending_creation_count(store), "report": None, "error": None}
+            )
+            thread = threading.Thread(
+                target=run_jev_admission, args=(limit, offset, unjudged_only), daemon=True
+            )
+            jev_admission_job["thread"] = thread
+            thread.start()
+        return {"started": True, "mode": "decisions_only", "status": jev_admission_status()}
+
+    def stop_jev_admission() -> dict[str, object]:
+        """Ask a running run to stop after the chunk in flight. Nothing is undone
+        because nothing was written; judged decisions stay in the log."""
+        with jev_admission_lock:
+            worker = jev_admission_job.get("thread")
+            if not (worker and worker.is_alive()):
+                return {"stopping": False, "error": "no Jev admission run is running",
+                        "status": jev_admission_status()}
+            jev_admission_stop.set()
+            jev_admission_runtime["stop_requested"] = True
+        return {"stopping": True, "status": jev_admission_status()}
+
+    start_jev_admission.job = jev_admission_job  # type: ignore[attr-defined]
+    start_jev_admission.stop = stop_jev_admission  # type: ignore[attr-defined]
+    return start_jev_admission, jev_admission_status
+
+
+CREATION_BATCH_MAX_ITEMS = 100
+_BATCH_ACTIONS = {"remember", "remember_edited", "evidence_only", "reject", "needs_context"}
+_JEV_ACTIONS = {"remember", "reject", "defer", "needs_context"}
+# Which operator actions count as agreeing with each Jev call.
+_AGREES_WITH = {"remember": {"remember", "remember_edited"}, "reject": {"reject"}}
+
+
+def _agreement_note(action: str, jev_action: object, run_ref: object) -> str:
+    """Fixed, parseable reason text (``jev:<x> run:<ref> op:<outcome>``).
+
+    Only allowlisted tokens reach the ledger: an unknown Jev action or a run
+    reference that is not a short hex id is recorded as ``none``.
+    """
+    jev_value = str(jev_action or "").strip().casefold()
+    jev_value = jev_value if jev_value in _JEV_ACTIONS else "none"
+    ref = str(run_ref or "").strip().casefold()
+    ref = ref if re.fullmatch(r"[0-9a-f]{6,32}|run[0-9]{1,6}", ref) else "none"
+    if jev_value in _AGREES_WITH:
+        outcome = "accepted" if action in _AGREES_WITH[jev_value] else "overrode"
+    else:
+        outcome = "decided"
+    return f"jev:{jev_value} run:{ref} op:{outcome}"
+
+
+def _apply_creation_batch(store: CortexStore, payload: dict[str, object], *, actor: str) -> dict[str, object]:
+    """Apply an operator's explicit creation decisions, one transaction each.
+
+    Every item goes through ``review_memory_creation`` (the single approval
+    path, with its own undo row). A failed or skipped item never blocks the
+    others and is reported with its error; nothing here decides anything the
+    operator did not send.
+    """
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise ValueError("items must be a non-empty list")
+    if len(items) > CREATION_BATCH_MAX_ITEMS:
+        raise ValueError(f"at most {CREATION_BATCH_MAX_ITEMS} items per batch")
+    results: list[dict[str, object]] = []
+    for raw in items:
+        item = raw if isinstance(raw, dict) else {}
+        proposal_id = str(item.get("proposal_id") or "")[:100]
+        action = str(item.get("action") or "").strip().casefold()
+        row: dict[str, object] = {"proposal_id": proposal_id, "action": action, "ok": False}
+        if not proposal_id or action not in _BATCH_ACTIONS:
+            row["error"] = "a proposal id and a valid action are required"
+            results.append(row)
+            continue
+        try:
+            result = store.review_memory_creation(
+                proposal_id,
+                action,
+                edited_content=str(item["content"]) if item.get("content") is not None else None,
+                reason_text=_agreement_note(action, item.get("jev_action"), item.get("run_ref")),
+                actor=actor,
+                decision_scope="item_only",
+            )
+        except ValueError as error:
+            row["error"] = str(error)[:300]
+            results.append(row)
+            continue
+        if result.get("status") == "skipped":
+            row["error"] = "this proposal is no longer waiting for review"
+        else:
+            row.update(
+                ok=True,
+                review_id=result.get("review_id"),
+                status=result.get("status"),
+                memory_id=result.get("memory_id"),
+                memory_created=bool(result.get("memory_created")),
+            )
+        results.append(row)
+    applied = sum(1 for row in results if row["ok"])
+    return {
+        "success": applied == len(results),
+        "applied": applied,
+        "failed": len(results) - applied,
+        "pending": _pending_creation_count(store),
+        "results": results,
+    }
 
 
 def _auto_judge_snapshot(
@@ -420,6 +788,68 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
         "result": None,
     }
 
+    jev_prune_lock = threading.RLock()
+    jev_prune_job: dict[str, threading.Thread | None] = {"thread": None}
+    jev_prune_runtime: dict[str, object] = {
+        "status": "idle",
+        "started_at": None,
+        "completed_at": None,
+        "report": None,
+        "error": None,
+    }
+
+    def jev_prune_status() -> dict[str, object]:
+        with jev_prune_lock:
+            return json.loads(json.dumps(jev_prune_runtime, default=str))
+
+    def run_jev_prune(threshold: float, max_candidates: int) -> None:
+        try:
+            config = brain_mechanics_config(AutoJudgeConfig.from_env())
+            # The dashboard only ever proposes; applying stays a per-item action.
+            report = run_adaptive_pruning(
+                store,
+                replace(config, enabled=True),
+                relevance_threshold=threshold,
+                max_candidates=max_candidates,
+                apply=False,
+                engine="jev",
+            )
+            with jev_prune_lock:
+                jev_prune_runtime.update(
+                    {"status": "completed", "completed_at": utc_now(), "report": report}
+                )
+        except Exception as error:
+            with jev_prune_lock:
+                jev_prune_runtime.update(
+                    {"status": "failed", "completed_at": utc_now(), "error": str(error)[:300]}
+                )
+
+    def start_jev_prune(payload: dict[str, object]) -> dict[str, object]:
+        try:
+            threshold = max(0.0, min(float(payload.get("relevance_threshold", 0.25)), 1.0))
+            max_candidates = max(1, min(int(payload.get("max_candidates", 20)), 50))
+        except (TypeError, ValueError):
+            return {"started": False, "error": "invalid pruning parameters"}
+        with jev_prune_lock:
+            worker = jev_prune_job.get("thread")
+            if worker and worker.is_alive():
+                return {"started": False, "error": "a Jev pruning pass is already running"}
+            jev_prune_runtime.update(
+                {"status": "running", "started_at": utc_now(), "completed_at": None,
+                 "report": None, "error": None}
+            )
+            thread = threading.Thread(
+                target=run_jev_prune, args=(threshold, max_candidates), daemon=True
+            )
+            jev_prune_job["thread"] = thread
+            thread.start()
+        return {"started": True, "mode": "shadow", "status": jev_prune_status()}
+
+    # Decisions-only admission judging ("Run Jev on pending memories"): same
+    # lock/daemon-thread shape as the pruning lab, never writes the database.
+    start_jev_admission, jev_admission_status = _make_jev_admission_runner(store)
+    stop_jev_admission = start_jev_admission.stop  # type: ignore[attr-defined]
+
     def refinery_rebuild_status() -> dict[str, object]:
         with refinery_lock:
             return json.loads(json.dumps(refinery_runtime, default=str))
@@ -612,7 +1042,8 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
                 "/api/refinery/summary", "/api/refinery/items", "/api/refinery/shadow",
                 "/api/recall-sets", "/api/auto-judge", "/api/scoring-health",
                 "/api/attention-learning", "/api/semantic-consolidation",
-                "/api/brain-mechanics",
+                "/api/brain-mechanics", "/api/version", "/api/jev/live",
+                "/api/jev/status", "/api/jev/queue",
             }:
                 if not self._authorized(complete=True):
                     self._headers_only(HTTPStatus.UNAUTHORIZED, "application/json; charset=utf-8", 0)
@@ -794,6 +1225,57 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
             if parsed.path == "/api/auto-judge":
                 self._json(HTTPStatus.OK, _auto_judge_snapshot(store))
                 return
+            if parsed.path == "/api/version":
+                self._json(
+                    HTTPStatus.OK,
+                    {
+                        "version": _data_version(store),
+                        "jev_log_size": _jev_log_size(),
+                        "jev_prune": jev_prune_status(),
+                        "jev_admission": jev_admission_status(),
+                    },
+                )
+                return
+            if parsed.path == "/api/jev/live":
+                params = parse_qs(parsed.query)
+                raw_since = params.get("since", [""])[0]
+                identity = params.get("identity", [None])[0]
+                try:
+                    since = int(raw_since) if raw_since != "" else None
+                    limit = int(params.get("limit", ["100"])[0])
+                except ValueError:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "since and limit must be integers"})
+                    return
+                if since is not None and since < 0:
+                    since = None
+                self._json(
+                    HTTPStatus.OK,
+                    _jev_live_payload(
+                        store,
+                        jev_live.decision_log_path(),
+                        since=since,
+                        identity=identity,
+                        limit=limit,
+                    ),
+                )
+                return
+            if parsed.path == "/api/jev/status":
+                status = _jev_engine_status()
+                status["prune_run"] = jev_prune_status()
+                status["admission_run"] = jev_admission_status()
+                status["pending_proposals"] = _pending_creation_count(store)
+                status["review_writes_enabled"] = reviews_enabled
+                self._json(HTTPStatus.OK, status)
+                return
+            if parsed.path == "/api/jev/queue":
+                # Read-only join of Jev's verdicts onto the pending queue for
+                # the Sort screen (its own mode=ro connection; no writes).
+                queue = jev_live.sort_queue(store, jev_live.decision_log_path())
+                queue["admission_run"] = jev_admission_status()
+                queue["runs_enabled"] = _jev_prune_runs_enabled()
+                queue["review_writes_enabled"] = reviews_enabled
+                self._json(HTTPStatus.OK, queue)
+                return
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
@@ -810,6 +1292,7 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
                 "/api/review/copilot",
                 "/api/review/proposal",
                 "/api/review/creation",
+                "/api/review/creation/batch",
                 "/api/review/undo",
                 "/api/policy/action",
                 "/api/sleep/start",
@@ -833,6 +1316,9 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
                 "/api/recall-sets/activate",
                 "/api/recall-sets/switch",
                 "/api/brain-mechanics/action",
+                "/api/jev/prune/start",
+                "/api/jev/admission/start",
+                "/api/jev/admission/stop",
             }
             if parsed.path not in allowed_paths:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -854,6 +1340,9 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
                     "/api/sleep/trial/start", "/api/sleep/trial/undo", "/api/summary/generate",
                     "/api/summary/review", "/api/prospective/create", "/api/prospective/update",
                     "/api/brain-mechanics/action",
+                    "/api/jev/prune/start",
+                    "/api/jev/admission/start",
+                    "/api/jev/admission/stop",
                 }
             )
             if not self._require_auth(complete=needs_complete_auth):
@@ -903,6 +1392,44 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
                 return
             if not reviews_enabled:
                 self._json(HTTPStatus.FORBIDDEN, {"error": "guided review changes are disabled on this dashboard"})
+                return
+            if parsed.path == "/api/jev/prune/start":
+                if not _jev_prune_runs_enabled():
+                    self._json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Jev pruning runs from the dashboard are disabled (set CORTEX_DASHBOARD_JEV_RUNS=1)"},
+                    )
+                    return
+                prune_payload = self._read_json()
+                if prune_payload is None:
+                    return
+                started = start_jev_prune(prune_payload)
+                self._json(HTTPStatus.ACCEPTED if started.get("started") else HTTPStatus.CONFLICT, started)
+                return
+            if parsed.path == "/api/jev/admission/start":
+                if not _jev_prune_runs_enabled():
+                    self._json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Jev admission runs from the dashboard are disabled (set CORTEX_DASHBOARD_JEV_RUNS=1)"},
+                    )
+                    return
+                admission_payload = self._read_json()
+                if admission_payload is None:
+                    return
+                started = start_jev_admission(admission_payload)
+                if started.get("started"):
+                    code = HTTPStatus.ACCEPTED
+                elif started.get("already_running"):
+                    code = HTTPStatus.CONFLICT
+                else:
+                    code = HTTPStatus.BAD_REQUEST
+                self._json(code, started)
+                return
+            if parsed.path == "/api/jev/admission/stop":
+                # Stopping only ever halts a decisions-only run between chunks;
+                # it is gated like start so a read-only dashboard cannot poke it.
+                stopped = stop_jev_admission()
+                self._json(HTTPStatus.ACCEPTED if stopped.get("stopping") else HTTPStatus.CONFLICT, stopped)
                 return
             payload = self._read_json()
             if payload is None:
@@ -981,6 +1508,10 @@ def serve_dashboard(db_path: str | Path, *, port: int = 8765, open_browser: bool
                         decision_scope=str(payload.get("decision_scope") or "item_only"),
                     )
                     self._json(HTTPStatus.OK, {"success": True, "result": result})
+                    return
+                if parsed.path == "/api/review/creation/batch":
+                    batch = _apply_creation_batch(store, payload, actor=actor)
+                    self._json(HTTPStatus.OK, batch)
                     return
                 if parsed.path == "/api/recall-sets/preview":
                     self._json(
