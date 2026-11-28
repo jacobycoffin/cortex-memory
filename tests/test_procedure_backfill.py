@@ -134,6 +134,21 @@ class ReconcilerTests(_Base):
         result = procedure_confidence.backfill_from_usage(self.store, apply=True)
         self.assertEqual(result["candidates"], 0)
 
+    def test_millisecond_timestamps_still_converge(self) -> None:
+        """A run is stored at second precision while `resolved_at` carries milliseconds.
+
+        The second pass must recognise its own row rather than rewriting it or report it forever.
+        """
+        procedure = self.procedure("Anchor the run to its own moment, not its spelling.")
+        self.record_use("task-ms", procedure, outcome="helpful",
+                        at="2026-11-26T12:00:00.480+00:00")
+        first = procedure_confidence.backfill_from_usage(self.store, apply=True)
+        self.assertEqual(first["newly_recorded"], 1)
+        second = procedure_confidence.backfill_from_usage(self.store, apply=False)
+        self.assertEqual(second["newly_recorded"], 0)
+        self.assertEqual(second["already_recorded"], 1)
+        self.assertEqual(len(self.outcomes()), 1)
+
     def test_an_unreadable_timestamp_is_skipped_and_counted_not_guessed(self) -> None:
         """`created_at` is NOT NULL, so the reachable bad case is a value that will not parse.
         A run must never be anchored to an invented moment - it is skipped and reported."""
@@ -167,6 +182,74 @@ class LabelPathTests(_Base):
             result = self.store.label_task_outcome("task-9", "corrected", actor="test-operator")
         self.assertTrue(result["changed"])
         self.assertEqual(result["outcome"], "corrected")
+
+
+class LabelOnlyReconcilerTests(_Base):
+    """Path B's own record is `task_outcome_labels`; `usage_records` is shared with path A.
+
+    A dashboard label is the grade of record even when the usage row it was written against no
+    longer carries it (a later rewrite, an undo that kept the label history, a partial write).
+    Reading only `usage_records` means those tasks are invisible to the confidence model.
+    """
+
+    def label(self, task_id: str, outcome: str, *, at: str = "2026-11-27T09:00:00.120+00:00",
+              active: int = 1) -> None:
+        with self.store._lock:
+            self.store._conn.execute(
+                """INSERT INTO task_outcome_labels(
+                     label_id,task_id,outcome,actor,source,prior_outcome,active,created_at
+                   ) VALUES(?,?,?,'test-operator','dashboard','used',?,?)""",
+                (f"l-{task_id}-{outcome}", task_id, outcome, active, at),
+            )
+            self.store._conn.commit()
+
+    def test_a_dashboard_label_grades_a_usage_row_that_lost_its_outcome(self) -> None:
+        procedure = self.procedure("Rebuild the index before querying a stale schema.")
+        self.record_use("task-l1", procedure, outcome="used")
+        self.label("task-l1", "helpful")
+        result = procedure_confidence.backfill_from_usage(self.store, apply=True)
+        self.assertEqual(result["newly_recorded"], 1)
+        self.assertEqual(self.outcomes(), [(procedure, procedure_confidence.SUCCESS)])
+
+    def test_the_label_and_the_usage_row_are_one_run_not_two(self) -> None:
+        procedure = self.procedure("Keep one row per task per procedure.")
+        self.record_use("task-l2", procedure, outcome="helpful")
+        self.label("task-l2", "helpful")
+        procedure_confidence.backfill_from_usage(self.store, apply=True)
+        self.assertEqual(len(self.outcomes()), 1)
+
+    def test_conflicting_label_and_usage_grade_is_reported_not_guessed(self) -> None:
+        """Two records of the same task disagreeing is not something to resolve by precedence:
+        picking one silently would grade a procedure on a coin flip."""
+        procedure = self.procedure("Never guess which grade was meant.")
+        self.record_use("task-l3", procedure, outcome="helpful")
+        self.label("task-l3", "harmful")
+        result = procedure_confidence.backfill_from_usage(self.store, apply=True)
+        self.assertEqual(result["newly_recorded"], 0)
+        self.assertEqual(result["skipped_total"], 1)
+        self.assertIn("conflicting", result["skipped"][0])
+        self.assertEqual(self.outcomes(), [])
+
+    def test_a_label_derived_run_is_written_like_the_bridge_writes_it(self) -> None:
+        """The note is how a run says which task it came from; the dashboard path must not invent
+        a second spelling of it, or the same fact looks like two provenance trails."""
+        procedure = self.procedure("Write the run the way the bridge does.")
+        self.record_use("task-l5", procedure, outcome="used")
+        self.label("task-l5", "corrected")
+        procedure_confidence.backfill_from_usage(self.store, apply=True)
+        with self.store._lock:
+            notes = [row[0] for row in self.store._conn.execute(
+                "SELECT note FROM procedure_outcomes WHERE procedure_id=?", (procedure,)
+            ).fetchall()]
+        self.assertEqual(notes, ["task task-l5: corrected"])
+
+    def test_an_undone_label_is_not_graded(self) -> None:
+        procedure = self.procedure("An undone label is not evidence.")
+        self.record_use("task-l4", procedure, outcome="used")
+        self.label("task-l4", "helpful", active=0)
+        result = procedure_confidence.backfill_from_usage(self.store, apply=True)
+        self.assertEqual(result["candidates"], 0)
+        self.assertEqual(self.outcomes(), [])
 
 
 class CliTests(_Base):
