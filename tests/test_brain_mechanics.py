@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,6 +116,32 @@ class BrainMechanicsSchedulerTests(unittest.TestCase):
         self.assertEqual(second["passes"]["pruning"]["status"], "not_due")
         self.assertEqual(pruning.call_count, 1)
         self.assertFalse(pruning.call_args.kwargs["apply"])
+
+    def test_shadow_pruning_does_not_need_the_judge_global_switch(self) -> None:
+        # `config.enabled` false made the pass return before it even queried candidates, so it wrote
+        # no run row for six weeks and nothing reported that it had stopped. Shadow cannot change a
+        # memory, so its own flag is enough to run it.
+        env = {
+            "CORTEX_AUTO_JUDGE_RECONSOLIDATE": "false",
+            "CORTEX_AUTO_JUDGE_PRUNE": "true",
+            "CORTEX_AUTO_JUDGE_CONSOLIDATE": "false",
+            "CORTEX_AUTO_JUDGE_SCHEMAS": "false",
+            "CORTEX_AUTO_JUDGE_TUNE_WEIGHTS": "false",
+        }
+        disabled = replace(self.config, enabled=False)
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch(
+                "cortex.brain_mechanics.run_adaptive_pruning",
+                return_value={"mode": "shadow", "selected": 12},
+            ) as pruning,
+        ):
+            report = run_due_brain_mechanics(self.store, disabled)
+
+        self.assertEqual(report["passes"]["pruning"]["status"], "completed")
+        passed_config = pruning.call_args.args[1]
+        self.assertTrue(passed_config.enabled, "the pruning pass receives an enabled config")
+        self.assertFalse(pruning.call_args.kwargs["apply"], "and it stays shadow-only")
 
     def test_schema_scheduler_waits_for_a_completed_sleep_cycle(self) -> None:
         env = {

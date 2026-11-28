@@ -49,9 +49,14 @@ def run_due_brain_mechanics(
             "pruning",
             "CORTEX_AUTO_JUDGE_PRUNE",
             24.0,
+            # Shadow pruning runs even when the judge's global switch is off: `apply=False` is
+            # hardcoded here, so it can only record candidates and proposed actions, never change a
+            # memory. Requiring the whole judge to be enabled meant this pass silently did nothing
+            # for six weeks - `config.enabled` false returns before the candidate query, so no run
+            # row was written and nothing anywhere said so.
             lambda: run_adaptive_pruning(
                 store,
-                config,
+                replace(config, enabled=True),
                 relevance_threshold=_env_float(
                     "CORTEX_AUTO_JUDGE_PRUNE_THRESHOLD", 0.25, 0.0, 1.0
                 ),
