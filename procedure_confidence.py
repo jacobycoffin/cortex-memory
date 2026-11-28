@@ -120,20 +120,21 @@ TASK_OUTCOME_TO_RUN = {
 }
 
 
-def backfill_from_usage(store: Any, *, apply: bool = True) -> dict[str, Any]:
-    """Grade every procedure whose use was already graded as part of a recalled task.
+def _mapped(task_outcome: str) -> str | None:
+    return TASK_OUTCOME_TO_RUN.get(str(task_outcome))
 
-    `apply_task_outcome` bridges the two records, but it is not the only way an outcome gets written
-    (the dashboard's own labelling path writes it too), so procedures used in those tasks stayed at
-    `untested` while the task itself carried a helpful/harmful label - 318 tasks in the live store had
-    used a procedure and `procedure_outcomes` did not exist at all. This is the reconciler: it reads
-    the outcomes that are already on disk and records the runs they imply, idempotently, using the
-    usage row's own timestamp as the moment so a second pass writes nothing.
 
-    Returns counts only - never memory text.
+def _candidates(store: Any) -> tuple[dict[tuple[str, str], tuple[str, str, str, str]], list[str], int] | None:
+    """Every graded run implied by what is on disk, keyed by (procedure, task).
+
+    Two records can carry the same grade. `usage_records` is written by both grading paths;
+    `task_outcome_labels` is the dashboard path's own record of the label it applied, and it is the
+    only place the grade survives when the usage row was later rewritten or never carried it. The
+    usage row anchors the run when it has a grade, because that is where both paths put it; the
+    label is the fallback, never a second run for the same task.
     """
 
-    found = _rows(
+    usage = _rows(
         store,
         """SELECT u.task_id, u.memory_id, u.outcome,
                   COALESCE(u.resolved_at, u.created_at) AS at
@@ -141,28 +142,103 @@ def backfill_from_usage(store: Any, *, apply: bool = True) -> dict[str, Any]:
             WHERE u.used = 1 AND m.kind = 'procedure'
               AND u.outcome IN ('helpful','harmful','validated','corrected')""",
     )
-    if found is None:
-        return {"ok": False, "reason": "the store could not be read for usage outcomes"}
+    if usage is None:
+        return None
 
-    candidates = [row for row in found if TASK_OUTCOME_TO_RUN.get(str(row["outcome"]))]
+    runs: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+    for row in usage:
+        mapped = _mapped(row["outcome"])
+        if not mapped:
+            continue
+        runs[(str(row["memory_id"]), str(row["task_id"]))] = (
+            mapped, str(row.get("at") or ""), "usage", str(row["outcome"]),
+        )
+
+    conflicts: list[str] = []
+    # The label table is created by migrations; a store that predates it simply has no labels.
+    labels = _rows(
+        store,
+        """SELECT l.task_id, u.memory_id, l.outcome, l.created_at AS at
+             FROM task_outcome_labels l
+             JOIN usage_records u ON u.task_id = l.task_id AND u.used = 1
+             JOIN memories m ON m.id = u.memory_id AND m.kind = 'procedure'
+            WHERE l.active = 1
+              AND l.outcome IN ('helpful','harmful','validated','corrected')""",
+    )
+    unlinked = 0
+    if labels:
+        for row in labels:
+            mapped = _mapped(row["outcome"])
+            if not mapped:
+                continue
+            key = (str(row["memory_id"]), str(row["task_id"]))
+            held = runs.get(key)
+            if held is None:
+                runs[key] = (mapped, str(row.get("at") or ""), "label", str(row["outcome"]))
+            elif held[0] != mapped:
+                # The two records of this one task disagree. Keep neither: a run picked here would
+                # be a coin flip presented later as evidence.
+                runs.pop(key, None)
+                conflicts.append(
+                    f"{key[0]}: conflicting grades for task {key[1]} "
+                    f"(usage says {held[0]}, dashboard label says {mapped})"
+                )
+
+    if labels is not None:
+        orphan = _rows(
+            store,
+            """SELECT COUNT(*) AS n FROM task_outcome_labels l
+                WHERE l.active = 1
+                  AND l.outcome IN ('helpful','harmful','validated','corrected')
+                  AND NOT EXISTS (SELECT 1 FROM usage_records u
+                                   WHERE u.task_id = l.task_id AND u.used = 1)""",
+        )
+        unlinked = int(orphan[0]["n"]) if orphan else 0
+
+    return runs, conflicts, unlinked
+
+
+def backfill_from_usage(store: Any, *, apply: bool = True) -> dict[str, Any]:
+    """Grade every procedure whose use was already graded, whichever path recorded it.
+
+    `apply_task_outcome` bridges the two records, and `label_task_outcome` (the dashboard's path)
+    does too now - but neither is the only way an outcome reaches disk. A label written by a path
+    that forgot, or one whose usage row was later rewritten, leaves the task graded and the
+    procedure `untested` - the numbers stay at "nothing has happened yet" while something has.
+    This is the reconciler: it reads the outcomes already on disk (the usage row first, the
+    dashboard's own label as the fallback) and records the runs they imply, idempotently, using
+    the record's own timestamp as the moment so a second pass writes nothing.
+
+    Two records disagreeing about the same task is not resolved here: the run is skipped and
+    reported, because picking one would grade a procedure on a guess.
+
+    Returns counts only - never memory text.
+    """
+
+    built = _candidates(store)
+    if built is None:
+        return {"ok": False, "reason": "the store could not be read for usage outcomes"}
+    runs, conflicts, unlinked = built
+    candidates = len(runs)
+
     already = 0
     recorded = 0
-    skipped: list[str] = []
-    for row in candidates:
-        run_outcome = TASK_OUTCOME_TO_RUN[str(row["outcome"])]
-        at_text = str(row.get("at") or "").strip()
+    from_labels = 0
+    skipped: list[str] = list(conflicts)
+    for (procedure_id, task_id), (run_outcome, at_text, source, task_outcome) in sorted(runs.items()):
+        at_text = at_text.strip()
         if not at_text:
-            skipped.append(f"{row['memory_id']}: no timestamp to anchor the run")
+            skipped.append(f"{procedure_id}: no timestamp to anchor the run")
             continue
         try:
             moment = datetime.fromisoformat(at_text.replace("Z", "+00:00")).replace(microsecond=0)
         except ValueError:
-            skipped.append(f"{row['memory_id']}: unreadable timestamp {at_text[:24]}")
+            skipped.append(f"{procedure_id}: unreadable timestamp {at_text[:24]}")
             continue
         existing = _rows(
             store,
             f"SELECT 1 FROM {OUTCOME_TABLE} WHERE procedure_id=? AND outcome=? AND at=?",
-            (str(row["memory_id"]), run_outcome, moment.isoformat()),
+            (procedure_id, run_outcome, moment.isoformat()),
         )
         if existing is None:
             # The table is created on first write; nothing to compare against yet.
@@ -172,25 +248,27 @@ def backfill_from_usage(store: Any, *, apply: bool = True) -> dict[str, Any]:
             continue
         if not apply:
             recorded += 1  # would-record, in a dry run
+            if source == "label":
+                from_labels += 1
             continue
         result = record(
-            store,
-            str(row["memory_id"]),
-            run_outcome,
-            at=moment,
-            note=f"task {row['task_id']}: {row['outcome']}",
+            store, procedure_id, run_outcome, at=moment, note=f"task {task_id}: {task_outcome}"
         )
         if result.get("ok"):
             recorded += 1
+            if source == "label":
+                from_labels += 1
         else:
-            skipped.append(f"{row['memory_id']}: {result.get('reason')}")
+            skipped.append(f"{procedure_id}: {result.get('reason')}")
 
     return {
         "ok": True,
         "applied": bool(apply),
-        "candidates": len(candidates),
+        "candidates": candidates,
         "already_recorded": already,
         "newly_recorded": recorded,
+        "from_labels": from_labels,
+        "labels_without_procedure_use": unlinked,
         "skipped": skipped[:20],
         "skipped_total": len(skipped),
     }
