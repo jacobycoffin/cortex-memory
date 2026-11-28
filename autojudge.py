@@ -82,6 +82,11 @@ _MAX_PROVIDER_REQUEST_BYTES = 262_144
 # overflow a reasoning model's output budget mid-JSON (truncated output used
 # to fail the whole batch).
 _JUDGE_LLM_CHUNK_SIZE = 10
+# Pending proposals per page in a dashboard-driven decisions-only run: bounded
+# so a long backlog shows progress and a stop request lands between pages.
+_DECISIONS_ONLY_PAGE_SIZE = 10
+# Pending rows fetched per scan when collecting the page's candidate list.
+_PENDING_SCAN_PAGE_SIZE = 50
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -296,6 +301,13 @@ class AutoJudge:
         self._jev_settings = jev_settings
         self._run_ref = uuid.uuid4().hex[:12]
         self._link_context: dict[str, list[dict[str, Any]]] = {}
+        # Per-call engine override: set when the configured engine provably
+        # cannot serve this run (a Jev protocol mismatch), cleared afterwards.
+        self._engine_override: str | None = None
+
+    def _decision_engine(self) -> str:
+        """The engine this run actually uses (``chat`` or ``jev``)."""
+        return self._engine_override or self.config.engine
 
     def base_system_prompt(self) -> str:
         """The base system prompt: the linker variant when link proposals are enabled."""
@@ -374,7 +386,7 @@ class AutoJudge:
 
     def _actor_for_engine(self, report: dict[str, Any]) -> str:
         """Ledger actor for this run: the model that actually judged."""
-        if self.config.engine == "jev":
+        if self._decision_engine() == "jev":
             models = report.get("jev", {}).get("models") or []
             model = models[0] if models else self._resolved_jev_settings().model
             return "cortex-auto-judge:" + _actor_model(model)
@@ -463,6 +475,260 @@ class AutoJudge:
         report["selected"] = len(candidates)
         if not candidates:
             return report
+        return self._judge_candidates(store, candidates, report)
+
+    def judge_pending_decisions_only(
+        self,
+        store: CortexStore,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        progress: Callable[[int, int], None] | None = None,
+        exclude_ids: Iterable[str] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Judge pending proposals in bounded pages; never edits candidate text.
+
+        This is the dashboard's "run the judge on the backlog" path: it walks
+        pending proposals oldest-first from ``offset``, skipping ``exclude_ids``,
+        and judges them through the same machinery :meth:`run` uses (one
+        ``_judge_candidates`` pass per page) so both paths share prompts,
+        guards, ledger writes, and rotation. Nothing here is a second judge.
+
+        ``limit`` caps how many eligible proposals are considered (``None``
+        means every pending proposal up to the store's page ceiling).
+        ``progress(done, total)`` is called once before the first page and
+        after each page. ``should_stop()`` is polled between pages, so a stop
+        request lands after the chunk in flight instead of mid-call.
+
+        Report keys: ``judged``, ``applied``, ``deferred``, ``skipped``,
+        ``failed``, ``total``, ``stopped``, plus per-status ``actions`` counts.
+        """
+        report: dict[str, Any] = {
+            "enabled": self.config.enabled,
+            "mode": "decisions_only",
+            "engine": self.config.engine,
+            "engine_used": self.config.engine,
+            "engine_note": "",
+            "limit": limit,
+            "offset": max(0, int(offset)),
+            "excluded": 0,
+            "total": 0,
+            "selected": 0,
+            "judged": 0,
+            "applied": 0,
+            "deferred": 0,
+            "throttled": 0,
+            "skipped": 0,
+            "failed": 0,
+            "stopped": False,
+            "pages": 0,
+            "actions": {"remember": 0, "evidence_only": 0, "reject": 0, "needs_context": 0},
+            "usage": {},
+            "model": self.config.model,
+            "run_ref": self._run_ref,
+            "errors": [],
+            "results": [],
+        }
+        if not self.config.enabled:
+            return report
+        self.config.validate()
+        excluded = {str(value) for value in (exclude_ids or ()) if str(value)}
+        report["excluded"] = len(excluded)
+
+        # Route away from Jev only when its protocol provably cannot be served
+        # (an OpenAI-compatible chat endpoint answers /chat/completions, not the
+        # System One body). Runtime failures still honour ``jev_fallback`` so an
+        # operator's fail-closed setting is never overridden silently.
+        if self.config.engine == "jev":
+            settings = self._resolved_jev_settings()
+            if not jev.supports_systemone_protocol(settings.endpoint):
+                self._engine_override = "chat"
+                report["engine_used"] = "chat"
+                report["engine_note"] = (
+                    "jev endpoint does not speak the System One protocol; "
+                    "judged with the chat engine"
+                )
+            elif self._jev_call is None and not settings.api_key():
+                self._engine_override = "chat"
+                report["engine_used"] = "chat"
+                report["engine_note"] = (
+                    f"jev credential {settings.api_key_env or '<unset>'} is unavailable; "
+                    "judged with the chat engine"
+                )
+
+        try:
+            candidates = self._pending_candidates(
+                store, limit=limit, offset=report["offset"], excluded=excluded
+            )
+            report["total"] = len(candidates)
+            report["selected"] = len(candidates)
+            _emit_progress(progress, 0, len(candidates))
+            for page_start in range(0, len(candidates), _DECISIONS_ONLY_PAGE_SIZE):
+                if should_stop is not None and should_stop():
+                    report["stopped"] = True
+                    break
+                page = candidates[page_start : page_start + _DECISIONS_ONLY_PAGE_SIZE]
+                page_report = self._fresh_report()
+                page_report["selected"] = len(page)
+                report["pages"] += 1
+                try:
+                    self._judge_candidates(store, page, page_report)
+                except Exception as exc:  # noqa: BLE001 - one bad page must not kill the run
+                    logger.warning(
+                        "decisions-only judge page failed (%s): %s",
+                        type(exc).__name__,
+                        str(exc)[:200],
+                    )
+                    report["failed"] += len(page)
+                    errors = report["errors"]
+                    if isinstance(errors, list) and len(errors) < 10:
+                        errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+                    _emit_progress(progress, page_start + len(page), len(candidates))
+                    continue
+                self._accumulate_page(report, page_report)
+                statuses = _creation_statuses(store, [str(p["proposal_id"]) for p in page])
+                results = report["results"]
+                for proposal in page:
+                    pid = str(proposal["proposal_id"])
+                    if isinstance(results, list):
+                        results.append({"proposal_id": pid, "status": statuses.get(pid, "")})
+                _emit_progress(progress, page_start + len(page), len(candidates))
+        finally:
+            self._engine_override = None
+        self._finalize_jev_report(report)
+        return report
+
+    def _pending_candidates(
+        self,
+        store: CortexStore,
+        *,
+        limit: int | None,
+        offset: int,
+        excluded: set[str],
+    ) -> list[dict[str, Any]]:
+        """Pending proposals from ``offset``, oldest first, minus ``excluded``.
+
+        Collection happens up front (bounded by ``limit``) because judging a
+        page removes it from the pending set: paging by a moving offset would
+        silently skip rows.
+        """
+        wanted = None if limit is None else max(0, int(limit))
+        if wanted == 0:
+            return []
+        collected: list[dict[str, Any]] = []
+        cursor = max(0, int(offset))
+        while wanted is None or len(collected) < wanted:
+            remaining = 0 if wanted is None else wanted - len(collected)
+            page_size = max(1, min(_PENDING_SCAN_PAGE_SIZE, remaining + len(excluded) or 1))
+            try:
+                batch = store.list_memory_creation_proposals(
+                    status="pending",
+                    limit=page_size,
+                    offset=cursor,
+                    oldest_first=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - report, never crash the caller
+                logger.warning("decisions-only judge could not list pending: %s", exc)
+                break
+            if not batch:
+                break
+            cursor += len(batch)
+            for proposal in batch:
+                if str(proposal.get("proposal_id")) in excluded:
+                    continue
+                collected.append(proposal)
+                if wanted is not None and len(collected) >= wanted:
+                    break
+            if len(batch) < page_size:
+                break
+        return collected if wanted is None else collected[:wanted]
+
+    def _accumulate_page(self, report: dict[str, Any], page_report: dict[str, Any]) -> None:
+        """Fold one page report into the decisions-only totals."""
+        applied = int(page_report.get("applied") or 0)
+        deferred = int(page_report.get("deferred") or 0)
+        throttled = int(page_report.get("throttled") or 0)
+        report["applied"] += applied
+        report["deferred"] += deferred
+        report["throttled"] += throttled
+        # A verdict the judge reached: applied, held, or throttled by the write cap.
+        report["judged"] += applied + deferred + throttled
+        report["skipped"] += int(page_report.get("guarded") or 0) + int(
+            page_report.get("unanswered") or 0
+        )
+        actions = report.get("actions") or {}
+        for report_key, action_key in (
+            ("remembered", "remember"),
+            ("evidence_only", "evidence_only"),
+            ("rejected", "reject"),
+            ("needs_context", "needs_context"),
+        ):
+            if isinstance(actions, dict):
+                actions[action_key] = int(actions.get(action_key) or 0) + int(
+                    page_report.get(report_key) or 0
+                )
+        usage = report.get("usage") or {}
+        for key, value in (page_report.get("usage") or {}).items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                usage[key] = usage.get(key, 0) + value
+        page_jev = page_report.get("jev") or {}
+        jev_totals = report.get("jev")
+        if isinstance(jev_totals, dict):
+            for key in ("calls", "fallback_chunks", "unavailable_chunks", "audit_flagged"):
+                jev_totals[key] = int(jev_totals.get(key) or 0) + int(page_jev.get(key) or 0)
+            jev_totals["models"] = sorted(
+                set(jev_totals.get("models") or []) | set(page_jev.get("models") or [])
+            )
+
+    def _fresh_report(self) -> dict[str, Any]:
+        """The per-run report shell :meth:`run` fills, for one page."""
+        return {
+            "enabled": self.config.enabled,
+            "selected": 0,
+            "applied": 0,
+            "remembered": 0,
+            "evidence_only": 0,
+            "rejected": 0,
+            "needs_context": 0,
+            "deferred": 0,
+            "guarded": 0,
+            "model": self.config.model,
+            "usage": {},
+            "engine": self._decision_engine(),
+            "link_engine": self.config.link_engine,
+            "jev": {
+                "run_ref": self._run_ref,
+                "calls": 0,
+                "fallback_chunks": 0,
+                "unavailable_chunks": 0,
+                "audit_flagged": 0,
+                "link_calls": 0,
+                "link_errors": 0,
+                "defer_by_path": {},
+                "latency_ms": [],
+                "models": [],
+            },
+            "links_enabled": self.config.links_enabled,
+            "linked": 0,
+            "links_suggested": 0,
+            "links_created": 0,
+            "contradiction_edges_created": 0,
+        }
+
+    def _judge_candidates(
+        self,
+        store: CortexStore,
+        candidates: list[dict[str, Any]],
+        report: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Judge an ordered candidate list in one chunked pass.
+
+        Shared machinery behind :meth:`run` (timer-driven, newest first) and
+        :meth:`judge_pending_decisions_only` (dashboard-driven, bounded pages).
+        Callers own candidate selection and the report shell; everything from
+        provider prompting to ledger writes happens here.
+        """
 
         # Pre-compute related memories for all candidates if linking is enabled
         self._link_context = {}
@@ -604,7 +870,7 @@ class AutoJudge:
         api_key = self.config.api_key()
         parsed = urlparse(self.config.endpoint)
         chat_credentials = bool(api_key) or parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-        if self.config.engine == "jev":
+        if self._decision_engine() == "jev":
             jev_settings = self._resolved_jev_settings()
             jev_settings.validate()
             if self._jev_call is None and not jev_settings.api_key():
@@ -635,7 +901,7 @@ class AutoJudge:
             chunk_ids = {item["proposal_id"] for item in chunk_proposals}
             sent_rotation_ids.extend(str(proposal_id) for proposal_id in chunk_ids)
             chunk_decisions: list[dict[str, Any]] | None = None
-            if self.config.engine == "jev":
+            if self._decision_engine() == "jev":
                 try:
                     chunk_decisions = self._decide_chunk_with_jev(chunk_records, report)
                 except Exception as exc:
@@ -889,7 +1155,7 @@ class AutoJudge:
                 self.config.links_enabled
                 and status in ("remembered", "evidence_only")
                 and not links
-                and self.config.engine == "jev"
+                and self._decision_engine() == "jev"
                 and self.config.jev_links
             ):
                 # Jev engine: judge links lazily, only for candidates that were
@@ -1159,6 +1425,45 @@ def _bounded_provider_list(value: Any) -> tuple[list[str], bool]:
             continue
         bounded.append(item)
     return bounded, guarded
+
+
+def _emit_progress(
+    callback: Callable[[int, int], None] | None,
+    done: int,
+    total: int,
+) -> None:
+    """Report bounded progress to a caller-supplied ``progress(done, total)``.
+
+    A broken callback must never abort a run that is already writing: judge
+    decisions are the work, progress is telemetry.
+    """
+    if callback is None:
+        return
+    try:
+        callback(int(done), int(total))
+    except TypeError:
+        # Older dashboard builds passed a one-argument update dict.
+        callback({"judged": int(done), "total": int(total)})  # type: ignore[call-arg]
+    except Exception as exc:  # noqa: BLE001 - telemetry only
+        logger.debug("decisions-only progress callback failed: %s", exc)
+
+
+def _creation_statuses(store: CortexStore, proposal_ids: Iterable[str]) -> dict[str, str]:
+    """Current ledger status for each proposal id (read-only, best effort)."""
+    ids = [str(proposal_id) for proposal_id in proposal_ids]
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        with store._lock:
+            rows = store._conn.execute(
+                f"SELECT proposal_id, status FROM memory_creation_proposals "
+                f"WHERE proposal_id IN ({placeholders})",
+                tuple(ids),
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - a missing status is reported as unknown
+        return {}
+    return {str(row["proposal_id"]): str(row["status"]) for row in rows}
 
 
 def _turn_key(report: dict[str, Any]) -> str:

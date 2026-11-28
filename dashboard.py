@@ -313,6 +313,8 @@ def _make_jev_admission_runner(
         "judged": 0,
         "total": 0,
         "pending": None,
+        "engine_used": None,
+        "engine_note": None,
         "report": None,
         "error": None,
     }
@@ -321,15 +323,12 @@ def _make_jev_admission_runner(
         with jev_admission_lock:
             return json.loads(json.dumps(jev_admission_runtime, default=str))
 
-    def progress(update: dict[str, Any]) -> None:
+    def progress(done: int = 0, total: int = 0) -> None:
+        """Judge progress: ``progress(done, total)`` between pages."""
         with jev_admission_lock:
             jev_admission_runtime.update(
-                {"judged": int(update.get("judged") or 0), "total": int(update.get("total") or 0)}
+                {"judged": int(done or 0), "total": int(total or 0)}
             )
-            if update.get("run_ref"):
-                jev_admission_runtime["run_ref"] = str(update["run_ref"])
-            if isinstance(update.get("queued_ids"), list):
-                jev_admission_runtime["queued_ids"] = [str(value) for value in update["queued_ids"]]
 
     def run_jev_admission(limit: int, offset: int, unjudged_only: bool) -> None:
         try:
@@ -366,6 +365,8 @@ def _make_jev_admission_runner(
                         "judged": int(report.get("judged") or 0),
                         "total": int(report.get("total") or 0),
                         "pending": _pending_creation_count(store),
+                        "engine_used": report.get("engine_used"),
+                        "engine_note": report.get("engine_note"),
                         "report": report,
                     }
                 )
@@ -403,7 +404,9 @@ def _make_jev_admission_runner(
                  "limit": limit, "offset": offset, "unjudged_only": unjudged_only,
                  "run_ref": None, "queued_ids": [], "stop_requested": False,
                  "judged": 0, "total": 0,
-                 "pending": _pending_creation_count(store), "report": None, "error": None}
+                 "pending": _pending_creation_count(store),
+                 "engine_used": None, "engine_note": None,
+                 "report": None, "error": None}
             )
             thread = threading.Thread(
                 target=run_jev_admission, args=(limit, offset, unjudged_only), daemon=True

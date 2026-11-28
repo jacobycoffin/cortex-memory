@@ -398,6 +398,41 @@ def map_admission(
 # ---------------------------------------------------------------------------
 
 
+def supports_systemone_protocol(endpoint: str) -> bool:
+    """True when *endpoint* can plausibly answer the System One protocol POST.
+
+    ``systemone_call`` POSTs ``{"state":..., "model":..., "questions":[...]}``
+    to a TypeSafe ``/v1/systemone``-style URL. OpenAI-compatible chat endpoints
+    — the OpenCode Zen/Go relay among them — speak ``/chat/completions`` and
+    reject that body, so routing Jev there can only fail. Callers use this to
+    pick the chat engine instead of paying for a guaranteed 4xx.
+
+    Unknown paths are given the benefit of the doubt (an opaque relay may
+    implement System One); only endpoints whose shape provably speaks another
+    protocol answer False.
+    """
+
+    try:
+        parsed = urllib.parse.urlparse(str(endpoint or ""))
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    path = (parsed.path or "").rstrip("/").lower()
+    if "systemone" in path:
+        return True
+    if not path or path == "/":
+        # A bare origin is opaque: let the request itself decide.
+        return True
+    host = (parsed.hostname or "").lower()
+    openai_paths = ("chat/completions", "/responses", "/completions", "/messages", "/embeddings")
+    if any(marker in path for marker in openai_paths):
+        return False
+    if host == "opencode.ai" or host.endswith(".opencode.ai"):
+        return False
+    return True
+
+
 def systemone_call(
     settings: JevSettings,
     state: Any,
