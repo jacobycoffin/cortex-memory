@@ -31,10 +31,22 @@ they are single-memory reviews with no counterpart to compare. Left alone this b
 buries the 18 rows that actually need a human. Needs a decision: which kinds may auto-apply with a
 receipt, and which must stop being generated.
 
-**3. Pruning can never fire.** 70 runs, `candidate_count` 0 every time. The scorer's cut is 0.25; over
-3,535 replayed candidates the minimum score is 0.212 and only 7 fall at or below 0.25. Either the
-threshold is wrong or the scorer is. This removes memory, so it is a data-lifecycle decision, not a
-code fix.
+**3. Pruning was not running, and the threshold was never the problem.** *Corrected 2026-11-28: the
+first version of this document said the cut was too high and only 7 of 3,535 candidates qualified. That
+was wrong.* The last stored run was 2026-10-16 with `candidate_count` 0 — and running the pass by hand
+at the same 0.25 threshold found **12 candidates** and proposed `cool` for 5. Three separate faults:
+
+- `CORTEX_AUTO_JUDGE_ENABLED` (master switch) was off while `CORTEX_AUTO_JUDGE_PRUNE` (this pass's own
+  flag) was on, and `_run_adaptive_pruning` returns **before** querying candidates when the config is
+  disabled — so no run row was written and nothing reported the stall. Fixed: shadow is `apply=False`
+  hardcoded, so its own flag is enough (PR #271).
+- The judge unit loaded only `dashboard.env`; `auto-judge.env` was never read, so its endpoint/model
+  were ignored.
+- The endpoint pointed at `api.deepseek.com` with `DEEPSEEK_API_KEY`, which does not exist on the box.
+  Now `https://opencode.ai/zen/go/v1/chat/completions`, `deepseek-v4.1-flash`, `OPENCODE_GO_API_KEY`.
+
+First real shadow run: 12 candidates, 12 judged, 0 applied — 5 `cool`, 7 `keep`. The 5 cools were reviewed
+and applied (each `active` → `cold`, reversible with `undo-pruning`).
 
 **4. Procedure grading is thin.** 6 of 246 active procedures have ever been graded. `backfill_from_usage`
 works; ongoing grading depends on usage outcomes reaching `procedure_outcomes`, and the second write
