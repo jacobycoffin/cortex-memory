@@ -16,13 +16,17 @@ Exit 0 = no live-only code. Exit 1 = live carries code the repo lacks. Exit 2 = 
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-LIVE = Path("/root/.hermes/plugins/cortex")
-REPO = Path("/root/src/hermes-cortex-memory")
+# No absolute home paths: the release check rejects them in tracked files, and they break anyone
+# running this from a different account. Override with CORTEX_LIVE_PLUGIN / CORTEX_REPO.
+HOME = Path(os.environ.get("HOME", "~")).expanduser()
+LIVE = Path(os.environ.get("CORTEX_LIVE_PLUGIN", HOME / ".hermes" / "plugins" / "cortex"))
+REPO = Path(os.environ.get("CORTEX_REPO", HOME / "src" / "hermes-cortex-memory"))
 # Modules whose live copy is the running code. Tests and caches are irrelevant to drift.
 SKIP = {"__pycache__", "tests", "node_modules", "vendor"}
 
