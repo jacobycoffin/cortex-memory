@@ -194,10 +194,10 @@ main { flex: 1 1 auto; min-height: 0; position: relative; }
   width: 100%;
   min-height: 0;
   display: block;
-  opacity: 0;
+  opacity: 1;
   cursor: grab;
   touch-action: none;
-  animation: settle 520ms ease-out 40ms forwards;
+  animation: none;
 }
 #graph.dragging { cursor: grabbing; }
 @keyframes settle { to { opacity: 1; } }
