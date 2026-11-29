@@ -1451,7 +1451,7 @@ function renderAsk() {
   if (el.askStatus) {
     el.askStatus.textContent = result.query
       ? (result.empty ? "no matches · esc to clear" : state.rows.length + " found · ↓↑ to walk · ⏎ to open")
-      : "ready · type to filter · ⌘K focuses me";
+      : ("ready · type to filter · " + MOD_LABEL + "K focuses me");
     el.askStatus.classList.toggle("live", result.query.length > 0 && !result.empty);
   }
   renderEcho();
@@ -1703,8 +1703,22 @@ function flashRailNote(text) {
 
 /* ---- boot -------------------------------------------------------------- */
 
+
+/* The app shipped a macOS-only symbol into a Linux build, and it pointed at ⌘K
+   while Omarchy already owns SUPER+K for its keybinding guide. The modifier shown
+   must match the platform, and the global chord is stated separately. */
+const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+const MOD_LABEL = IS_MAC ? "\u2318" : "ctrl+";
+function applyPlatformKeys() {
+  const nodes = document.querySelectorAll(".mod-key");
+  for (let i = 0; i < nodes.length; i += 1) nodes[i].textContent = MOD_LABEL + "K";
+  const hint = document.getElementById("global-chord");
+  if (hint) hint.textContent = IS_MAC ? "" : "super+shift+c opens cortex";
+}
+
 async function boot() {
   cacheElements();
+  applyPlatformKeys();
   bindUI();
   animateBrain();
 
