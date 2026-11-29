@@ -592,7 +592,7 @@ function projectNodes(model) {
     node.px = 500 + node.rotX * spread * node.persp;
     node.py = 310 + node.rotY * spread * node.persp * 0.78;
     node.depth = clamp((node.persp - far) / span, 0, 1);
-    node.size = (16 + node.depth * 26) * (0.88 + camera.zoom * 0.12);
+    node.size = (22 + node.depth * 34) * (0.88 + camera.zoom * 0.12);
   });
 }
 
@@ -701,7 +701,7 @@ function paintGraph() {
     line.setAttribute("y1", a.py.toFixed(1));
     line.setAttribute("x2", b.px.toFixed(1));
     line.setAttribute("y2", b.py.toFixed(1));
-    line.setAttribute("stroke-opacity", hot ? "1" : (0.1 + ((a.depth + b.depth) / 2) * 0.58).toFixed(3));
+    line.setAttribute("stroke-opacity", hot ? "1" : (0.3 + ((a.depth + b.depth) / 2) * 0.6).toFixed(3));
     line.classList.toggle("hot", hot);
   });
 
@@ -717,14 +717,14 @@ function paintGraph() {
     const half = size / 2;
 
     group.setAttribute("transform", "translate(" + node.px.toFixed(1) + " " + node.py.toFixed(1) + ")");
-    group.setAttribute("opacity", (hot ? 1 : 0.4 + node.depth * 0.6).toFixed(3));
+    group.setAttribute("opacity", (hot ? 1 : 0.74 + node.depth * 0.26).toFixed(3));
 
     node.hitEl.setAttribute("r", String(Math.max(18, size * 0.72)));
     node.frameEl.setAttribute("x", (-half).toFixed(1));
     node.frameEl.setAttribute("y", (-half).toFixed(1));
     node.frameEl.setAttribute("width", size.toFixed(1));
     node.frameEl.setAttribute("height", size.toFixed(1));
-    node.frameEl.setAttribute("stroke-opacity", (0.55 + node.depth * 0.45).toFixed(3));
+    node.frameEl.setAttribute("stroke-opacity", (0.85 + node.depth * 0.15).toFixed(3));
 
     node.ringEl.setAttribute("x", (-half - 5).toFixed(1));
     node.ringEl.setAttribute("y", (-half - 5).toFixed(1));
