@@ -1,0 +1,124 @@
+/* Cortex app sketches — shared design system.
+   Deliberately small: one palette, one type stack, one motion vocabulary (opacity + dot density).
+   Nothing here ships; this is the sketch surface for annotation. */
+
+:root {
+  --bg: #0a0a0f;          /* same near-black as the site quality bar */
+  --panel: #101018;
+  --line: #1e1e2a;
+  --ink: #d7d7e0;
+  --dim: #6b6b7d;
+  --violet: #a78bfa;      /* the one accent */
+  --violet-dim: #6d5bb8;
+  --ok: #6ee7a8;
+  --warn: #f0c674;
+  --mono: ui-monospace, "SF Mono", "DM Mono", Menlo, Consolas, monospace;
+  --sans: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 28px 22px 64px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: var(--violet); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 4px; }
+h2 { font-size: 13px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--dim); margin: 34px 0 12px; }
+p  { margin: 0 0 12px; color: var(--dim); }
+code, .mono { font-family: var(--mono); }
+
+.sub { color: var(--dim); font-size: 13px; margin-bottom: 24px; }
+
+/* A sketch frame: what the real window would look like. */
+.frame {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  margin: 0 0 18px;
+}
+.frame-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-bottom: 1px solid var(--line);
+  font-family: var(--mono); font-size: 11px; color: var(--dim);
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--line); }
+.dot.on { background: var(--violet); }
+
+/* The notch / menubar trigger. */
+.notch-wrap { display: flex; justify-content: center; padding: 26px 0 10px; background: var(--panel); }
+.notch {
+  display: inline-flex; align-items: center; gap: 10px;
+  background: #000; border: 1px solid var(--line);
+  border-radius: 0 0 12px 12px; padding: 7px 18px;
+  font-family: var(--mono); font-size: 12px; color: var(--dim);
+}
+.notch .glyph { color: var(--violet); letter-spacing: 2px; }
+
+/* Dot-density motif, the same law the CLI uses: · ░ ▒ ▓ █ */
+.dots { font-family: var(--mono); color: var(--violet-dim); letter-spacing: 1px; }
+.dots .hot { color: var(--violet); }
+.dots .cold { color: #2a2a38; }
+
+/* Panels inside the app window. */
+.row { display: grid; grid-template-columns: 1fr 260px; gap: 0; }
+@media (max-width: 780px) { .row { grid-template-columns: 1fr; } }
+.pane { padding: 16px; }
+.pane + .pane { border-left: 1px solid var(--line); }
+@media (max-width: 780px) { .pane + .pane { border-left: 0; border-top: 1px solid var(--line); } }
+
+/* Memory node list — the constellation in text form (the ASCII layer). */
+.node { display: flex; align-items: baseline; gap: 10px; padding: 3px 0; font-family: var(--mono); font-size: 12.5px; }
+.node .score { color: var(--dim); width: 46px; text-align: right; }
+.node .txt { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node.hot .txt { color: var(--violet); }
+.node.hot .score { color: var(--violet); }
+
+/* Edges drawn as a vertical run of connectors. */
+.edges { font-family: var(--mono); font-size: 12.5px; color: var(--violet-dim); line-height: 1.35; }
+.edges b { color: var(--violet); font-weight: 400; }
+
+/* Metric block for the glance view. */
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.metric { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: #0d0d14; }
+.metric .k { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--dim); }
+.metric .v { font-family: var(--mono); font-size: 20px; margin-top: 6px; color: var(--ink); }
+.metric .n { font-size: 12px; color: var(--dim); margin-top: 4px; }
+.metric.good .v { color: var(--ok); }
+.metric.slow .v { color: var(--warn); }
+
+/* Controls */
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.btn {
+  font-family: var(--mono); font-size: 12px; color: var(--ink);
+  background: #14141d; border: 1px solid var(--line); border-radius: 6px;
+  padding: 7px 12px; cursor: pointer;
+}
+.btn:hover { border-color: var(--violet-dim); color: var(--violet); }
+.btn.primary { border-color: var(--violet-dim); color: var(--violet); }
+
+/* The ask bar — animated brain + dictation line. */
+.ask { display: flex; align-items: center; gap: 14px; padding: 14px 16px; background: #0d0d14; border-top: 1px solid var(--line); }
+.brain { font-family: var(--mono); font-size: 11px; line-height: 1; white-space: pre; color: var(--violet); }
+.brain .faint { color: var(--violet-dim); opacity: 0.55; }
+.ask .q { font-family: var(--mono); font-size: 13px; color: var(--ink); }
+.ask .caret { display: inline-block; width: 7px; background: var(--violet); animation: blink 1.1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+
+/* Annotation hooks: numbered so Jacoby can say "A3 is wrong". */
+.anno { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--violet); border: 1px dashed var(--violet-dim); border-radius: 4px; padding: 1px 5px; margin-left: 6px; vertical-align: 2px; }
+.notes { border-left: 2px solid var(--violet-dim); padding: 2px 0 2px 14px; margin: 14px 0 0; color: var(--dim); font-size: 13.5px; }
+.notes b { color: var(--ink); font-weight: 600; }
+ul.plain { margin: 0 0 12px; padding-left: 18px; color: var(--dim); }
+ul.plain li { margin-bottom: 6px; }
+nav.pager { display: flex; gap: 14px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; margin: 26px 0 0; padding-top: 14px; border-top: 1px solid var(--line); }

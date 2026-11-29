@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cortex app — notes to annotate</title>
+<link rel="stylesheet" href="sketch.css">
+</head>
+<body>
+
+<h1>Cortex app — notes to annotate <span class="anno">N0</span></h1>
+<p class="sub">Every point has a tag. Reply <code>A4 too busy</code> or <code>D2 glance first</code> — no prose needed. Nothing gets built until you have marked these.</p>
+
+<h2>A — Menubar trigger <span class="anno">S1</span></h2>
+<ul class="plain">
+  <li><span class="anno">A1</span> Glyph + dot-spark + memory count. Is the count useful, or noise?</li>
+  <li><span class="anno">A2</span> The spark is the last 40 recalls — bright = used, dim = injected but ignored. Keep?</li>
+  <li><span class="anno">A3</span> Panel drops from the notch, ~420 px, pinned to the edge. Right size?</li>
+  <li><span class="anno">A4</span> Hover state adds only "last dreamed". Too much / too little?</li>
+  <li><span class="anno">A5</span> Staleness is the only alarming thing here: numbers go amber, never red.</li>
+</ul>
+
+<h2>B — Constellation <span class="anno">S2</span></h2>
+<ul class="plain">
+  <li><span class="anno">B1</span> ASCII graph — nodes are glyphs, edges are box-drawing runs. This is the core aesthetic call.</li>
+  <li><span class="anno">B2</span> Should a node carry a whole sentence, or a title + hover?</li>
+  <li><span class="anno">B3</span> Depth control (hops from the selected node) — 1, 2, or all?</li>
+  <li><span class="anno">B4</span> Four scores: relevance · used · strength · edges. Which two matter to you?</li>
+  <li><span class="anno">B5</span> Node actions: trace origin, show neighbours, pin.</li>
+  <li><span class="anno">B6</span> Force-directed (organic, always moving) vs fixed rings by domain (stable, learnable).</li>
+</ul>
+
+<h2>C — Ask bar <span class="anno">S3</span></h2>
+<ul class="plain">
+  <li><span class="anno">C1</span> Global keystroke, works over any app.</li>
+  <li><span class="anno">C2</span> Results are ranked, with the score visible. Copy the top one on Enter.</li>
+  <li><span class="anno">C3</span> Esc closes without touching memory.</li>
+  <li><span class="anno">C4</span> The brain: four frames, 220 ms, outline fixed, inner cells shuffle. On a hit the outline flashes.</li>
+</ul>
+
+<h2>D — Decisions that change the build</h2>
+<ul class="plain">
+  <li><span class="anno">D1</span> Tray app (Rust + a web view, ~8 MB) vs a browser tab that stays open. Tray is the vision; the tab ships in days.</li>
+  <li><span class="anno">D2</span> Default screen on open: constellation, or glance metrics?</li>
+  <li><span class="anno">D3</span> Pure ASCII, or ASCII rendered over a real graph engine (smooth lines, glyphs as nodes)?</li>
+  <li><span class="anno">D4</span> Ask bar: search only, or also conversational?</li>
+  <li><span class="anno">D5</span> Controls that change memory: confirm each time, or one settings toggle?</li>
+</ul>
+
+<h2>E — Glance <span class="anno">S4</span></h2>
+<ul class="plain">
+  <li><span class="anno">E1</span> "recall used" — memories that actually shaped a reply. The truest signal of knowing you.</li>
+  <li><span class="anno">E2</span> Last dream + what it changed.</li>
+  <li><span class="anno">E3</span> Recall latency p95, amber when it climbs.</li>
+  <li><span class="anno">E4</span> Graded procedures — today 6 of 244, which is the honest number.</li>
+  <li><span class="anno">E5</span> Three questions the screen must answer: used? graded? stale?</li>
+  <li><span class="anno">E6</span> Controls run shadow-first; anything that changes memory shows what it would do.</li>
+</ul>
+
+<h2>Libraries I would use (free, permissive)</h2>
+<ul class="plain">
+  <li><b>Graph</b> — cytoscape.js and force-graph are already vendored in the repo; no new dependency needed for v1.</li>
+  <li><b>ASCII motion</b> — hand-drawn frames in a tiny loop (the CLI's dot glyphs already exist); libraries like <code>ascii-morph</code> add noise but pull in a dependency for a 4-frame loop.</li>
+  <li><b>Tray + window</b> — Tauri 2 (Rust, ~8 MB, one binary per platform) or a GTK/AppIndicator panel app on Linux.</li>
+  <li><b>Font</b> — MinercraftLCD is already on the site for headers; body stays DM Sans.</li>
+</ul>
+
+<h2>Build order I would follow</h2>
+<ul class="plain">
+  <li><b>1</b> Read-only web view serving the split UI already merged — real data, no tray. This is the cutover you have not approved.</li>
+  <li><b>2</b> Ask bar as a keystroke in the same view.</li>
+  <li><b>3</b> Glance metrics from existing tables.</li>
+  <li><b>4</b> Tray wrapper, once the shape is settled.</li>
+</ul>
+
+<div class="notes"><b>What I am not doing:</b> building any of it before your marks. The sketches are cheap to change; a tray app is not.</div>
+
+<nav class="pager"><a href="index.html">← index</a><a href="02-constellation.html">constellation</a></nav>
+
+</body>
+</html>

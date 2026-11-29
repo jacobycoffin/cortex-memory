@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>01 — Menubar &amp; notch</title>
+<link rel="stylesheet" href="sketch.css">
+</head>
+<body>
+
+<h1>01 — Menubar &amp; notch, collapsed <span class="anno">S1</span></h1>
+<p class="sub">What it looks like when Cortex is closed but alive.</p>
+
+<div class="frame">
+  <div class="frame-bar"><span class="dot"></span><span class="dot"></span><span class="dot on"></span> top bar — 22 px</div>
+  <div class="notch-wrap">
+    <div class="notch">
+      <span class="glyph">◈</span>
+      <span class="dots"><span class="hot">█</span>▒░·<span class="hot">█</span>··▒<span class="hot">█</span></span>
+      <span>8,405</span><span class="anno">A1</span>
+    </div>
+  </div>
+  <div class="pane">
+    <p style="margin:0 0 6px">Closed: one glyph, a dot-density spark, the memory count. The spark is the last 40 recalls —
+    bright where memories were used, dim where they were pulled and ignored. <span class="anno">A2</span></p>
+    <p style="margin:0">Clicking the notch drops a panel underneath, pinned to the screen edge, ~420 px wide. <span class="anno">A3</span></p>
+  </div>
+</div>
+
+<div class="frame">
+  <div class="frame-bar">notch — hovered <span class="anno">A4</span></div>
+  <div class="notch-wrap">
+    <div class="notch" style="border-color:var(--violet-dim);color:var(--ink)">
+      <span class="glyph">◈</span>
+      <span class="dots"><span class="hot">█</span>▒░·<span class="hot">█</span>··▒<span class="hot">█</span></span>
+      <span>8,405</span>
+      <span style="color:var(--ok)">·</span><span>fresh 09:21</span>
+    </div>
+  </div>
+  <div class="pane">
+    <p style="margin:0">Hover adds one fact only: when the brain last dreamed. If that number goes stale, the dot turns amber — that is the
+    whole alarm surface. <span class="anno">A5</span></p>
+  </div>
+</div>
+
+<h2>Open questions for this screen</h2>
+<ul class="plain">
+  <li>Should the number be total memories, or active ones? (Today: 3,631 active, 8,405 total.)</li>
+  <li>Does the notch swallow clicks from the macOS menu bar, or sit beside it?</li>
+  <li>What opens it: click, hover, or a global keystroke?</li>
+</ul>
+
+<div class="notes"><b>My instinct:</b> the menubar item should be almost invisible — one glyph and a spark — because the app is
+for when you want to look, not something that wants attention. Every pixel of colour in the top bar is a claim on
+attention it has not earned.</div>
+
+<nav class="pager">
+  <a href="index.html">← index</a><a href="02-constellation.html">02 constellation →</a>
+</nav>
+
+</body>
+</html>

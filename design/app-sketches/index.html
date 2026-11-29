@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cortex app — sketches</title>
+<link rel="stylesheet" href="sketch.css">
+</head>
+<body>
+
+<h1>Cortex app — sketches <span class="anno">S0</span></h1>
+<p class="sub">Four screens and a list of decisions. All sample text — no real memories.</p>
+
+<h2>What I heard</h2>
+<ul class="plain">
+  <li><b>Obsidian-like brain</b> — memories as nodes, links as neurons, browsable and searchable.</li>
+  <li><b>Watch it think</b> — trace a thought as it forms: nodes sent out, memories found, ranked.</li>
+  <li><b>Minimal, ASCII/dot animated</b> — the hex-dictation feel, not a dashboard.</li>
+  <li><b>Menubar notch</b> — opens from the top centre, small window underneath.</li>
+  <li><b>Glance health</b> — is it knowing me? is it slow to recall?</li>
+  <li><b>Controls</b> — start a sleep cycle, run pruning, from the app.</li>
+  <li><b>Hotkey ask bar</b> — animated brain + dictation line, ask your own memory a question.</li>
+</ul>
+
+<h2>The four screens</h2>
+<div class="frame">
+  <div class="pane">
+    <div class="node"><span class="score">01</span><span class="txt"><a href="01-menubar.html">Menubar &amp; notch — collapsed state</a></span></div>
+    <div class="node"><span class="score">02</span><span class="txt"><a href="02-constellation.html">Constellation — the brain, with scores</a></span></div>
+    <div class="node"><span class="score">03</span><span class="txt"><a href="03-ask.html">Ask bar — animated brain + dictation</a></span></div>
+    <div class="node"><span class="score">04</span><span class="txt"><a href="04-health.html">Glance — is it knowing me, is it slow</a></span></div>
+  </div>
+</div>
+
+<h2>How to annotate</h2>
+<p>Every element I want a verdict on carries a tag: <span class="anno">A4</span>. Reply with the tag and a word — <code>A4 too busy</code>, <code>S0 yes</code>, <code>B2 wrong place</code>. I will not build anything until you have marked these up.</p>
+
+<h2>Decisions I need from you (each one changes the build)</h2>
+<div class="frame"><div class="pane">
+  <div class="node"><span class="score">D1</span><span class="txt">Menubar tray app (Rust/Tauri, ~8 MB) — or a browser tab that stays open?</span></div>
+  <div class="node"><span class="score">D2</span><span class="txt">Is the constellation the default screen, or the glance metrics?</span></div>
+  <div class="node"><span class="score">D3</span><span class="txt">ASCII-only rendering, or ASCII over a real graph engine (smooth lines, fewer glyphs)?</span></div>
+  <div class="node"><span class="score">D4</span><span class="txt">Should the ask bar search memories only, or also hold a conversation?</span></div>
+  <div class="node"><span class="score">D5</span><span class="txt">Do the control buttons need confirmation before they change memory?</span></div>
+</div></div>
+
+<nav class="pager">
+  <a href="01-menubar.html">01 menubar →</a>
+  <a href="02-constellation.html">02 constellation →</a>
+  <a href="03-ask.html">03 ask →</a>
+  <a href="04-health.html">04 glance →</a>
+</nav>
+
+</body>
+</html>

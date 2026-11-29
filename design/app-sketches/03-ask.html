@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03 — Ask bar</title>
+<link rel="stylesheet" href="sketch.css">
+</head>
+<body>
+
+<h1>03 — Ask bar <span class="anno">S3</span></h1>
+<p class="sub">What appears when you hit the Cortex keystroke. The animated brain is the whole idea.</p>
+
+<div class="frame">
+  <div class="frame-bar">⌘⇧C — global, works over any app <span class="anno">C1</span></div>
+
+  <div class="ask" style="border-top:0">
+    <pre class="brain">   ▄▄▄▄▄▄▄
+  █<span class="faint">░▒</span>▄<span class="faint">░</span>▄<span class="faint">▒</span>█
+  █<span class="faint">▒</span>▀<span class="faint">░</span>▀<span class="faint">▒</span>█
+   ▀▀▀▀▀▀▀</pre>
+    <div>
+      <span class="q">what did i decide about the container backups?</span> <span class="caret">&nbsp;</span>
+      <div class="sub" style="margin:6px 0 0">listening · 0.4 s</div>
+    </div>
+  </div>
+
+  <div class="pane">
+    <p style="font-family:var(--mono);font-size:10.5px;color:var(--dim);letter-spacing:.1em;margin:0 0 10px">FOUND — RANKED <span class="anno">C2</span></p>
+    <div class="node hot"><span class="score">0.91</span><span class="txt">"Container dumps live in iCloud; the VPS copies were deleted"</span></div>
+    <div class="node"><span class="score">0.74</span><span class="txt">"vzdump-lxc-117 · 25 GB · taken 2026-11-12, before the move"</span></div>
+    <div class="node"><span class="score">0.62</span><span class="txt">"An outbox with no manifest is how 38 GB sat for 16 days"</span></div>
+    <div class="node"><span class="score">0.31</span><span class="txt">"Host disk reclamation: leases prove what a tree is using"</span></div>
+    <p class="sub" style="margin:14px 0 0">Enter copies the top memory; ↓ walks the list; Esc closes without touching anything. <span class="anno">C3</span></p>
+  </div>
+</div>
+
+<h2>The animation, spelled out</h2>
+<div class="frame"><div class="pane">
+  <p style="font-family:var(--mono);font-size:12px;color:var(--dim);margin:0 0 12px">four frames, 220 ms each, looping while it listens</p>
+  <pre class="brain" style="font-size:13px">   ▄▄▄▄▄        ▄▄▄▄▄        ▄▄▄▄▄        ▄▄▄▄▄
+  █░░▄░▒█      █░▄░▒░█      █▄░▒░▄█      █▒░▄░░█
+  █▒░▀░▄█      █░▀░▄░█      █░▀░▄▒█      █▄░▀░▒█
+   ▀▀▀▀▀        ▀▀▀▀▀        ▀▀▀▀▀        ▀▀▀▀▀</pre>
+  <p class="sub" style="margin:12px 0 0">The inner cells shuffle; the outline never moves. On a hit, the outline flashes once and the
+  winning node's dot-density line brightens. <span class="anno">C4</span></p>
+</div></div>
+
+<h2>Open questions for this screen</h2>
+<ul class="plain">
+  <li>Does it listen (voice) by default, or type-first with voice as a button?</li>
+  <li>Should the answer be spoken back, or is text enough?</li>
+  <li>Does it show memories only, or can it ask the agent ("summarise what you know about X")?</li>
+</ul>
+
+<div class="notes"><b>My instinct:</b> this is the screen that makes Cortex feel alive, and the risk is making it a chat.
+Searching your own memory should feel like a spotlight, not a conversation — fast, ranked, dismissible.</div>
+
+<nav class="pager">
+  <a href="02-constellation.html">← 02 constellation</a><a href="index.html">index</a><a href="04-health.html">04 glance →</a>
+</nav>
+
+</body>
+</html>

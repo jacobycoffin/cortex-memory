@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02 — Constellation</title>
+<link rel="stylesheet" href="sketch.css">
+</head>
+<body>
+
+<h1>02 — Constellation <span class="anno">S2</span></h1>
+<p class="sub">The brain. Sample memories, invented for the sketch.</p>
+
+<div class="frame">
+  <div class="frame-bar">
+    <span class="dot on"></span> cortex — 3,631 active <span style="margin-left:auto">⌘K ask</span>
+  </div>
+
+  <div class="row">
+    <!-- left: the graph, drawn as ASCII -->
+    <div class="pane">
+      <p style="font-family:var(--mono);font-size:11px;color:var(--dim);margin:0 0 10px">constellation · depth 2 · 42 nodes <span class="anno">B1</span></p>
+      <div class="edges">
+<span class="hot">█</span> homelab/Proxmox R630 ───┬─── <b>homelab/CT118 Project Zomboid</b><br>
+&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─── homelab/Backups ── <b>vault dumps · retired</b><br>
+&nbsp;&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└──░── homelab/Tailscale<br>
+<span class="hot">█</span> Cortex ──┬── <b>sleep cycle 04:15</b> ──┬── prune · shadow <span class="anno">B2</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├──░── proposals · 92<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└──░── recall · 69/day<br>
+░ Teknium ── <b>deploy · T3 host CT116</b><br>
+&nbsp;&nbsp;&nbsp;└──░── cortex-memory · main 4d0fa99<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└──░── <b>88 merged PRs</b>
+      </div>
+      <p class="sub" style="margin:14px 0 0">Scrolling moves through the graph; depth is how many hops from the selected node.
+      Dots get denser toward dense clusters, the same law as the CLI. <span class="anno">B3</span></p>
+    </div>
+
+    <!-- right: the selected node -->
+    <div class="pane">
+      <p style="font-family:var(--mono);font-size:10.5px;color:var(--dim);letter-spacing:.1em;margin:0 0 10px">SELECTED</p>
+      <p style="color:var(--ink);font-family:var(--mono);font-size:12.5px;margin:0 0 14px">"Cortex sleep cycle runs at 04:15 and prunes in shadow"</p>
+
+      <div class="metrics" style="grid-template-columns:1fr 1fr">
+        <div class="metric"><div class="k">relevance</div><div class="v">0.82</div><div class="n">how well it fits now</div></div>
+        <div class="metric"><div class="k">used</div><div class="v">14×</div><div class="n">last: 2 days ago</div></div>
+        <div class="metric"><div class="k">strength</div><div class="v">0.64</div><div class="n">decays without use</div></div>
+        <div class="metric"><div class="k">edges</div><div class="v">7</div><div class="n">4 sleep · 3 co-use</div></div>
+      </div><span class="anno">B4</span>
+
+      <div class="controls">
+        <button class="btn">trace origin</button>
+        <button class="btn">show neighbours</button>
+        <button class="btn">pin</button>
+      </div><span class="anno">B5</span>
+    </div>
+  </div>
+
+  <div class="ask">
+    <pre class="brain">  ▄▄▄▄▄
+ █ ▄ ▄ █
+ █ ▀ ▀ █</pre>
+    <div><span class="q">search your memories…</span> <span class="caret">&nbsp;</span></div>
+  </div>
+</div>
+
+<h2>Open questions for this screen</h2>
+<ul class="plain">
+  <li>Graph layout: force-directed (organic, moves) or fixed rings by domain (stable, learnable)? <span class="anno">B6</span></li>
+  <li>Do edges pulse when the dream reinforces them, or only when recall uses them?</li>
+  <li>How much text on a node — a title, or the first line of the memory?</li>
+</ul>
+
+<div class="notes"><b>My instinct:</b> the graph is the pretty part, but the panel on the right is the honest part — relevance
+and use are two different facts and you should see both. A memory that scores high and is never used is a candidate for
+pruning; one used constantly but scoring low is a scoring bug.</div>
+
+<nav class="pager">
+  <a href="01-menubar.html">← 01 menubar</a><a href="index.html">index</a><a href="03-ask.html">03 ask →</a>
+</nav>
+
+</body>
+</html>
