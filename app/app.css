@@ -194,13 +194,12 @@ main { flex: 1 1 auto; min-height: 0; position: relative; }
   width: 100%;
   min-height: 0;
   display: block;
-  opacity: 0;
-  animation: settle 520ms ease-out 40ms forwards;
+  opacity: 1;
 }
 @keyframes settle { to { opacity: 1; } }
 
 .edge {
-  stroke: #56566c;
+  stroke: #7c7c96;
   stroke-width: 1;
   vector-effect: non-scaling-stroke;
 }
@@ -223,7 +222,7 @@ main { flex: 1 1 auto; min-height: 0; position: relative; }
   user-select: none;
 }
 .node.hot .node-frame { opacity: 1; stroke: var(--violet); }
-.node.selected .node-frame { opacity: 1; stroke: var(--violet); }
+.node.selected .node-frame { opacity: 1; stroke: #ffffff; stroke-width: 2; }
 .node.selected .node-glyph { fill: #f2f2f7; }
 .node-ring {
   display: none;

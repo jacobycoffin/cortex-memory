@@ -6,7 +6,7 @@
 "use strict";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const FRAME_MS = 220;
+const FRAME_MS = 374;
 const BRAIN_FRAMES = [
   "   ▄▄▄▄▄\n  █░░▄░▒█\n  █▒░▀░▄█\n   ▀▀▀▀▀",
   "   ▄▄▄▄▄\n  █░▄░▒░█\n  █░▀░▄░█\n   ▀▀▀▀▀",
