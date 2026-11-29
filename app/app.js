@@ -1156,6 +1156,11 @@ function renderPrunePreview(preview, source, requestedId) {
     reason = preview.reason || "server returned no preview · confirm disabled";
   } else if (!preview.run_id) {
     reason = "server returned no run id · confirm disabled";
+  } else if (!candidates.length && preview.association_only) {
+    /* The cascade found neighbours but nothing whose text needs changing. Saying so
+       is the whole point; an empty list reads as a broken feature. */
+    reason = "no text to redact · " + preview.association_only
+      + " associations left alone · confirm disabled";
   }
   state.prune.blocked = Boolean(reason);
 
