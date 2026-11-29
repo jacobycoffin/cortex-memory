@@ -6,7 +6,7 @@
 "use strict";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const FRAME_MS = 220;
+const FRAME_MS = 374;
 const BRAIN_FRAMES = [
   "   ▄▄▄▄▄\n  █░░▄░▒█\n  █▒░▀░▄█\n   ▀▀▀▀▀",
   "   ▄▄▄▄▄\n  █░▄░▒░█\n  █░▀░▄░█\n   ▀▀▀▀▀",
@@ -1311,10 +1311,42 @@ function closePrune() {
 }
 
 /* ---- ask --------------------------------------------------------------- */
+/* Server-side search over the whole table, not just the rendered graph. */
+let remoteTimer = null;
+let remoteAbort = null;
+function remoteSearch(query) {
+  if (remoteTimer) clearTimeout(remoteTimer);
+  const q = query.trim().toLowerCase();
+  if (q.length < 2) { state.remote = { q: q, rows: [] }; return; }
+  remoteTimer = setTimeout(function fire() {
+    const url = "/api/memories?limit=8&q=" + encodeURIComponent(q);
+    fetchJSON(url, 2500)
+      .then(function got(payload) {
+        const rows = (payload.memories || []).map(function toRow(m) {
+          const preview = String(m.preview || "");
+          return {
+            id: m.id,
+            title: preview.slice(0, 48) + (preview.length > 48 ? "\u2026" : ""),
+            text: preview,
+            kind: m.kind || "",
+            relevance: typeof m.importance === "number" ? Math.round(m.importance * 100) : null,
+            remote: true
+          };
+        });
+        state.remote = { q: q, rows: rows };
+        renderAsk();
+      })
+      .catch(function failed() { /* keep the local model */ });
+  }, 120);
+}
+
 
 function ranking() {
   const query = state.query.trim().toLowerCase();
   const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+  if (tokens.length && state.remote && state.remote.q === query && state.remote.rows.length) {
+    return { rows: state.remote.rows.slice(0, 4), empty: false, query: query };
+  }
   const haystack = function of(memory) {
     return (memory.title + " " + memory.text + " " + memory.kind).toLowerCase();
   };
@@ -1503,6 +1535,7 @@ function bindUI() {
     state.query = el.input.value;
     state.active = 0;
     state.rankOpen = true;
+    remoteSearch(state.query);
     renderAsk();
   });
 
