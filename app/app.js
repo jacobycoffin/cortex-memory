@@ -1243,7 +1243,9 @@ function renderVerification(data) {
   if (num(verification.failed) !== null) parts.push("failed " + verification.failed);
   if (verification.receipt_id) parts.push("receipt " + verification.receipt_id);
   if (verification.checked_at) parts.push("checked " + verification.checked_at);
-  const prefix = verification.verified === false ? "not verified" : "verified";
+  const prefix = verification.verified === true
+    ? "verified"
+    : verification.verified === false ? "not verified" : "result";
   el.pruneVerify.classList.toggle("failed", verification.verified === false);
   el.pruneVerify.textContent = parts.length
     ? prefix + " · " + parts.join(" · ")
@@ -1273,12 +1275,13 @@ async function confirmPrune() {
   }, 6000);
   state.prune.busy = false;
 
-  if (!result.ok || !result.data) {
+  if (!result.ok || !result.data || result.data.ok === false) {
     if (el.pruneVerify) {
+      const body = result.data && typeof result.data === "object" ? result.data : {};
+      const why = body.error || body.reason || "";
       el.pruneVerify.classList.add("failed");
-      el.pruneVerify.textContent = result.status
-        ? "apply failed · http " + result.status + " · nothing shown as applied"
-        : "apply failed · no response from /api/prune · nothing shown as applied";
+      const status = result.status ? "http " + result.status : "no response from /api/prune";
+      el.pruneVerify.textContent = "apply failed · " + status + (why ? " · " + why : "") + " · nothing shown as applied";
     }
     updatePruneEffect();
     return;
