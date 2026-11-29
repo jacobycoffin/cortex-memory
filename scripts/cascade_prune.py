@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Preview, apply, or verify a cascade prune from the command line.
 
-Always point ``--db`` at a copy of the live database; the tool refuses to run
-against ``/root/.hermes/cortex/cortex.db`` or a ``.hermes`` path unless
-``--i-know-this-is-live`` is also supplied.
+Always point ``--db`` at a copy of the live database; the tool refuses a path
+under the agent's ``.hermes`` home unless ``--i-know-this-is-live`` is also
+supplied.
 """
 
 from __future__ import annotations
