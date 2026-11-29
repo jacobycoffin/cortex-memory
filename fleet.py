@@ -786,9 +786,11 @@ class FleetMemory:
         **options: Any,
     ) -> tuple[list[FleetHit], RetrievalDiagnostics]:
         started = time.perf_counter()
+        local_started = time.perf_counter()
         local_results, local_diagnostics = self._local_retriever.search_detailed(
             query, limit=limit, token_budget=token_budget, **options
         )
+        local_search_ms = (time.perf_counter() - local_started) * 1000
         hits: list[FleetHit] = [
             FleetHit(
                 memory=dict(result.memory),
@@ -801,6 +803,7 @@ class FleetMemory:
             for result in local_results
         ]
         shared_diagnostics = RetrievalDiagnostics(0, 0, 0, True)
+        shared_search_ms = 0.0
         if self._shared_retriever is not None and limit > 0:
             shared_limit = max(1, min(limit, int(self.config.shared_pool)))
             base_threshold = options.get("threshold")
@@ -808,6 +811,7 @@ class FleetMemory:
                 self.threshold if base_threshold is None else float(base_threshold)
             )
             shared_options = {k: v for k, v in options.items() if k != "threshold"}
+            shared_started = time.perf_counter()
             try:
                 shared_results, shared_diagnostics = self._shared_retriever.search_detailed(
                     query,
@@ -819,6 +823,7 @@ class FleetMemory:
             except (sqlite3.Error, OSError, ValueError):
                 # The shared layer never takes recall down with it.
                 shared_results = []
+            shared_search_ms = (time.perf_counter() - shared_started) * 1000
             local_ids = {str(result.memory.get("id")) for result in local_results}
             local_fingerprints = {
                 content_fingerprint(str(result.memory.get("content") or ""))
@@ -859,15 +864,23 @@ class FleetMemory:
                         origin_tenant=origin,
                     )
                 )
+        merge_started = time.perf_counter()
         merged = self._merge(hits, limit=limit, token_budget=token_budget)
         with self._lock:
             self._last_shared_ids = {
                 str(hit.memory.get("id")) for hit in merged if hit.layer == SHARED_LAYER
             }
+        # `layer_merge` used to be the whole layered call, which made it useless for
+        # attribution: a 4 s tail named "merge" was assumed to be the merge and was not.
+        # The three parts are now separate, and `layer_total` carries what the old key meant,
+        # so rows written before 2026-11-28 stay readable as totals.
         stage_ms = {
             **{f"local.{key}": value for key, value in local_diagnostics.stage_ms.items()},
             **{f"shared.{key}": value for key, value in shared_diagnostics.stage_ms.items()},
-            "layer_merge": (time.perf_counter() - started) * 1000,
+            "layer_local_search": local_search_ms,
+            "layer_shared_search": shared_search_ms,
+            "layer_merge": (time.perf_counter() - merge_started) * 1000,
+            "layer_total": (time.perf_counter() - started) * 1000,
         }
         diagnostics = RetrievalDiagnostics(
             candidate_count=local_diagnostics.candidate_count + shared_diagnostics.candidate_count,
