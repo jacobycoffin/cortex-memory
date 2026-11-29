@@ -1103,6 +1103,7 @@ function updatePruneMore() {
 }
 
 function resetPrunePanel() {
+  if (el.pruneMore) el.pruneMore.hidden = true;
   if (el.pruneTarget) {
     el.pruneTarget.textContent = "";
     el.pruneTarget.hidden = true;
@@ -1116,6 +1117,7 @@ function resetPrunePanel() {
     el.pruneVerify.textContent = "";
     el.pruneVerify.classList.remove("failed");
   }
+  if (el.pruneCancel) el.pruneCancel.textContent = "cancel · esc";
   if (el.pruneConfirm) {
     el.pruneConfirm.disabled = true;
     el.pruneConfirm.textContent = "confirm";
