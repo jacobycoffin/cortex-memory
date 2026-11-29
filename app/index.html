@@ -33,12 +33,12 @@
       <div class="graph-pane">
         <div class="graph-head">
           <span id="graph-caption">constellation · loading</span>
-          <span class="hint">select a node · detail in the rail</span>
+          <span class="hint">select a node · drag to orbit · wheel to zoom</span>
         </div>
-        <svg id="graph" role="group" aria-label="memory constellation"></svg>
+        <svg id="graph" role="group" tabindex="0" aria-label="memory constellation · drag to rotate, wheel to zoom · arrow keys orbit"></svg>
         <div class="graph-foot">
-          <span id="graph-legend">· ░ ▒ ▓ █ — dot density is degree · ● pinned</span>
-          <span>hairlines are co-use, sleep replay and relation edges</span>
+          <span id="graph-legend">· ░ ▒ ▓ █ — denser is nearer and better connected · ● pinned</span>
+          <span>hairlines fade with depth · co-use, sleep replay, relation</span>
         </div>
       </div>
 
@@ -73,6 +73,13 @@
             <button class="btn" type="button" id="act-pin" aria-pressed="false">pin</button>
           </div>
           <p class="rail-note" id="rail-note" role="status"></p>
+
+          <div class="prune-entry" id="prune-entry">
+            <p class="eyebrow">cascade</p>
+            <button class="btn prune-open" type="button" id="act-prune" disabled
+                    aria-describedby="prune-hint">prune…</button>
+            <p class="prune-hint" id="prune-hint">select a node to preview a cascade</p>
+          </div>
         </div>
         <p class="scroll-cue" id="rail-cue" aria-hidden="true" hidden>⌄</p>
       </aside>
@@ -143,6 +150,35 @@
       </div>
     </section>
   </main>
+
+  <div class="prune-scrim" id="prune-scrim" hidden></div>
+  <aside class="prune-panel" id="prune-panel" role="dialog" aria-modal="true"
+         aria-labelledby="prune-title" aria-describedby="prune-mode" hidden>
+    <header class="prune-head">
+      <p class="eyebrow">prune preview · nothing applied yet</p>
+      <h2 id="prune-title">—</h2>
+      <p class="prune-mode" id="prune-mode"></p>
+    </header>
+    <div class="prune-body" id="prune-body">
+      <p class="prune-loading" id="prune-loading">reading cascade…</p>
+      <section class="prune-target" id="prune-target" data-prune-target
+               aria-label="target memory"></section>
+      <section class="prune-candidates-wrap" id="prune-candidates-wrap" hidden>
+        <p class="prune-sub">cascade candidates <span id="prune-candidate-count">—</span></p>
+        <ol class="prune-list" id="prune-candidates"></ol>
+      </section>
+    </div>
+    <p class="prune-more" id="prune-more" aria-hidden="true" hidden>⌄ more rows</p>
+    <footer class="prune-foot">
+      <p class="prune-effect" id="prune-effect">—</p>
+      <p class="prune-reason" id="prune-reason"></p>
+      <div class="prune-actions">
+        <button class="btn" type="button" id="prune-cancel">cancel · esc</button>
+        <button class="btn primary" type="button" id="prune-confirm" disabled>confirm</button>
+      </div>
+      <p class="prune-verify" id="prune-verify" role="status"></p>
+    </footer>
+  </aside>
 
   <div class="askbar" id="askbar">
     <pre class="brain" id="brain" aria-hidden="true"></pre>

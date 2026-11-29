@@ -125,6 +125,115 @@ class AppUiTests(unittest.TestCase):
         self.assertNotIn("requestAnimationFrame", js)
         self.assertIn("viewBox", js)
 
+    def test_constellation_is_projected_in_three_dimensions(self) -> None:
+        js = _text(JS)
+        for token in ("node.z", "node.vz", "projectNodes", "PERSPECTIVE",
+                      "camera.yaw", "camera.pitch", "camera.zoom"):
+            self.assertIn(token, js, f"3D layout is missing {token}")
+        # pointer drag orbits, wheel zooms, and release eases to rest.
+        for token in ("pointerdown", "pointermove", "pointerup", "wheel",
+                      "settleOrbit", "camera.vYaw"):
+            self.assertIn(token, js, f"orbit interaction is missing {token}")
+        self.assertIn('svg.addEventListener("wheel"', js)
+        self.assertIn("passive: false", js)
+        # depth must use the existing vocabulary, never shading or blur.
+        self.assertIn("glyphFor(node.degree, node.depth)", js)
+        self.assertIn("node.depth * 26", js)
+        self.assertIn("stroke-opacity", js)
+        self.assertIn('group.setAttribute("opacity"', js)
+        self.assertNotIn("filter:", _text(CSS))
+        self.assertNotIn("backdrop-filter", _text(CSS))
+        self.assertNotIn("box-shadow: inset 0 0", _text(CSS))
+
+    def test_prune_control_is_unavailable_until_a_node_is_selected(self) -> None:
+        html = _text(INDEX)
+        js = _text(JS)
+        self.assertIn('id="act-prune" disabled', html)
+        self.assertIn('id="prune-hint"', html)
+        self.assertIn("el.actPrune.disabled = false", js)
+        self.assertIn('el.actPrune.addEventListener("click"', js)
+
+    def test_prune_preview_renders_one_row_per_candidate(self) -> None:
+        data = json.loads(_text(FIXTURES))
+        preview = data["prune_preview"]
+        self.assertGreaterEqual(len(preview["candidates"]), 3)
+        js = _text(JS)
+        self.assertIn("candidates.forEach(function add(candidate)", js)
+        self.assertIn("el.pruneCandidates.appendChild(buildPruneRow(candidate, false))", js)
+        self.assertIn("row.dataset.candidate = item.id", js)
+        for candidate in preview["candidates"]:
+            self.assertTrue(candidate["before"])
+            self.assertTrue(candidate["after"])
+            self.assertNotEqual(candidate["before"], candidate["after"], candidate["id"])
+
+        computed = {"archive": 1}
+        for candidate in preview["candidates"]:
+            computed[candidate["action"]] = computed.get(candidate["action"], 0) + 1
+        self.assertEqual(computed, preview["counts"])
+        self.assertIn('const order = ["archive", "redact", "supersede"', js)
+
+    def test_saved_previews_cover_every_memory_and_match_their_counts(self) -> None:
+        data = json.loads(_text(FIXTURES))
+        snapshot = data["snapshot"]
+        previews = data["prune_previews"]
+        ids = {memory["id"] for memory in snapshot["memories"]}
+        self.assertEqual(set(previews), ids - {"m-01"})
+        for memory_id, preview in previews.items():
+            self.assertEqual(preview["target"]["id"], memory_id)
+            self.assertEqual(preview["mode"], "fixture")
+            counts = {"archive": 1}
+            for candidate in preview["candidates"]:
+                counts[candidate["action"]] = counts.get(candidate["action"], 0) + 1
+                self.assertNotEqual(candidate["before"], candidate["after"], candidate["id"])
+            self.assertEqual(counts, preview["counts"], memory_id)
+
+    def test_prune_confirmation_shows_before_after_with_strikethrough(self) -> None:
+        js = _text(JS)
+        self.assertIn("tokenFragment(item.before, item.after)", js)
+        self.assertIn('document.createElement("del")', js)
+        self.assertIn("table[i][j] = a[i] === b[j]", js)
+        self.assertIn('beforeLabel.textContent = "before"', js)
+        self.assertIn('afterLabel.textContent = "→ after"', js)
+        self.assertIn("prune-diff", _text(CSS))
+        self.assertIn("text-decoration: line-through", _text(CSS))
+
+    def test_confirm_is_disabled_when_the_preview_endpoint_is_absent(self) -> None:
+        data = json.loads(_text(FIXTURES))
+        preview = data["prune_preview"]
+        js = _text(JS)
+        self.assertEqual(preview["mode"], "fixture")
+        self.assertIn('GET /api/prune/preview is absent', js)
+        self.assertIn("state.prune.blocked = Boolean(reason)", js)
+        self.assertIn("el.pruneConfirm.disabled = state.prune.blocked || state.prune.busy", js)
+        self.assertIn('id="prune-confirm" disabled', _text(INDEX))
+        self.assertIn('id="prune-reason"', _text(INDEX))
+
+    def test_escape_cancels_and_enter_never_confirms(self) -> None:
+        js = _text(JS)
+        self.assertIn('event.key !== "Escape"', js)
+        self.assertIn("if (!state.prune.open) return", js)
+        self.assertIn("closePrune()", js)
+        self.assertIn('event.key !== "Enter" && event.key !== " "', js)
+        self.assertIn("event.preventDefault()", js)
+        # cancel is explicit; confirm only listens for a click.
+        self.assertIn('el.pruneConfirm.addEventListener("click"', js)
+        self.assertNotIn("keydown\", function apply", js)
+
+    def test_prune_posts_the_run_id_and_selected_candidate_ids(self) -> None:
+        js = _text(JS)
+        self.assertIn('fetchJSON("/api/prune/preview?id=" + encodeURIComponent(id)', js)
+        self.assertIn('postJSON("/api/prune", {', js)
+        self.assertIn("run_id: preview.run_id", js)
+        self.assertIn("candidate_ids: ids", js)
+        self.assertIn("renderVerification(result.data)", js)
+
+    def test_app_files_have_no_inline_event_handlers(self) -> None:
+        for path in (INDEX, JS):
+            text = _text(path)
+            self.assertNotRegex(text.lower(), r"<[^>]+\son[a-z]+\s*=", str(path))
+            self.assertNotIn("onclick=", text.lower())
+        self.assertNotRegex(_text(INDEX), r"<[^>]+\sstyle\s*=")
+
     def test_six_metrics_and_four_controls_are_present(self) -> None:
         html = _text(INDEX)
         metrics = re.findall(r'data-metric="([a-zA-Z]+)"', html)

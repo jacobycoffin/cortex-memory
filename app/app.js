@@ -19,6 +19,7 @@ const VIEWS = ["constellation", "ask", "glance"];
 const state = {
   source: "fixture",
   raw: null,
+  fixture: null,
   model: { memories: [], edges: [] },
   metrics: null,
   asOf: new Date(),
@@ -32,6 +33,28 @@ const state = {
   rankOpen: false,
   api: { snapshot: false, pulse: false },
   brainFrame: 0,
+  suppressClickUntil: 0,
+  prune: {
+    open: false,
+    preview: null,
+    source: null,
+    selected: new Set(),
+    blocked: true,
+    busy: false,
+    returnFocus: null,
+  },
+};
+
+/* Camera for the projected constellation. Only drag and wheel move it; at
+   rest it holds one orientation so the canvas is still when idle. */
+const camera = {
+  yaw: -0.42,
+  pitch: 0.24,
+  zoom: 1,
+  vYaw: 0,
+  vPitch: 0,
+  timer: 0,
+  dragging: false,
 };
 
 const el = {};
@@ -64,6 +87,24 @@ function cacheElements() {
   el.actTrace = document.getElementById("act-trace");
   el.actNeighbours = document.getElementById("act-neighbours");
   el.actPin = document.getElementById("act-pin");
+  el.actPrune = document.getElementById("act-prune");
+  el.pruneHint = document.getElementById("prune-hint");
+  el.prunePanel = document.getElementById("prune-panel");
+  el.pruneScrim = document.getElementById("prune-scrim");
+  el.pruneTitle = document.getElementById("prune-title");
+  el.pruneMode = document.getElementById("prune-mode");
+  el.pruneLoading = document.getElementById("prune-loading");
+  el.pruneTarget = document.getElementById("prune-target");
+  el.pruneCandidates = document.getElementById("prune-candidates");
+  el.pruneCandidatesWrap = document.getElementById("prune-candidates-wrap");
+  el.pruneCandidateCount = document.getElementById("prune-candidate-count");
+  el.pruneMore = document.getElementById("prune-more");
+  el.pruneBody = document.getElementById("prune-body");
+  el.pruneEffect = document.getElementById("prune-effect");
+  el.pruneReason = document.getElementById("prune-reason");
+  el.pruneConfirm = document.getElementById("prune-confirm");
+  el.pruneCancel = document.getElementById("prune-cancel");
+  el.pruneVerify = document.getElementById("prune-verify");
   el.glanceAsOf = document.getElementById("glance-asof");
   el.glanceNote = document.getElementById("glance-note");
 }
@@ -140,6 +181,30 @@ async function fetchJSON(url, timeoutMs) {
   }
 }
 
+async function postJSON(url, body, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(function abort() { controller.abort(); }, timeoutMs || 5000);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(function noBody() { return null; });
+    return { ok: response.ok, status: response.status, data: data };
+  } catch (error) {
+    return { ok: false, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* ---- normalisation ----------------------------------------------------- */
 
 function normaliseSnapshots(raw) {
@@ -167,6 +232,14 @@ function normaliseSnapshots(raw) {
         degree: 0,
         x: 0,
         y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        px: 0,
+        py: 0,
+        depth: 0.5,
+        size: 16,
       };
     }),
     edges: [],
@@ -356,20 +429,29 @@ function memoryCount(pulse, raw) {
 /* ---- constellation ----------------------------------------------------- */
 
 function layout(model) {
-  const width = 1000;
-  const height = 620;
-  const pad = 64;
   const nodes = model.memories;
-  if (!nodes.length) return;
+  if (!nodes.length) {
+    model.center = { x: 0, y: 0, z: 0 };
+    model.radius = 1;
+    model.viewBox = { x: 0, y: 0, w: 1000, h: 620 };
+    return;
+  }
   const random = mulberry32(0x5eed);
+  const golden = Math.PI * (3 - Math.sqrt(5));
 
+  /* A deterministic spherical seed: golden-angle rings around the y axis, so
+     the same fixture set always settles into the same constellation. */
   nodes.forEach(function seed(node, index) {
-    const angle = (index / nodes.length) * Math.PI * 2;
-    const radius = 150 + random() * 90;
-    node.x = width / 2 + Math.cos(angle) * radius;
-    node.y = height / 2 + Math.sin(angle) * radius * 0.78;
+    const y = 1 - ((index + 0.5) * 2) / nodes.length;
+    const ring = Math.sqrt(Math.max(0, 1 - y * y));
+    const theta = golden * index;
+    const radius = 190 + random() * 70;
+    node.x = Math.cos(theta) * ring * radius;
+    node.y = y * radius * 0.82;
+    node.z = Math.sin(theta) * ring * radius;
     node.vx = 0;
     node.vy = 0;
+    node.vz = 0;
   });
 
   const byId = new Map();
@@ -388,14 +470,16 @@ function layout(model) {
         const b = nodes[j];
         let dx = a.x - b.x;
         let dy = a.y - b.y;
-        let dist2 = dx * dx + dy * dy;
-        if (dist2 < 1) { dx = 0.7; dy = 0.7; dist2 = 1; }
+        let dz = a.z - b.z;
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        if (dist2 < 1) { dx = 0.7; dy = 0.7; dz = 0.4; dist2 = 1; }
         const force = (11000 * cooling) / dist2;
         const dist = Math.sqrt(dist2);
         const fx = (dx / dist) * force;
         const fy = (dy / dist) * force;
-        a.vx += fx; a.vy += fy;
-        b.vx -= fx; b.vy -= fy;
+        const fz = (dz / dist) * force;
+        a.vx += fx; a.vy += fy; a.vz += fz;
+        b.vx -= fx; b.vy -= fy; b.vz -= fz;
       }
     }
 
@@ -405,27 +489,32 @@ function layout(model) {
       if (!a || !b) return;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
-      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-      const rest = 170;
+      const dz = b.z - a.z;
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+      const rest = 165;
       const force = (dist - rest) * 0.012 * (0.4 + spring.weight) * cooling;
       const fx = (dx / dist) * force;
       const fy = (dy / dist) * force;
-      a.vx += fx; a.vy += fy;
-      b.vx -= fx; b.vy -= fy;
+      const fz = (dz / dist) * force;
+      a.vx += fx; a.vy += fy; a.vz += fz;
+      b.vx -= fx; b.vy -= fy; b.vz -= fz;
     });
 
     nodes.forEach(function settle(node) {
-      node.vx += (width / 2 - node.x) * 0.0025 * cooling;
-      node.vy += (height / 2 - node.y) * 0.0032 * cooling;
-      node.vx *= 0.86;
-      node.vy *= 0.86;
-      node.x = clamp(node.x + node.vx, pad, width - pad);
-      node.y = clamp(node.y + node.vy, pad, height - pad);
+      node.vx += -node.x * 0.0025 * cooling;
+      node.vy += -node.y * 0.0032 * cooling;
+      node.vz += -node.z * 0.0025 * cooling;
+      node.vx *= 0.87;
+      node.vy *= 0.87;
+      node.vz *= 0.87;
+      node.x += node.vx;
+      node.y += node.vy;
+      node.z += node.vz;
     });
   }
 
-  /* Nodes are the only labels on canvas, so keep their frames from touching:
-     one deterministic separation pass, then the graph is frozen. */
+  /* Frames must not overlap, so run one deterministic 3D separation pass
+     before projecting. Then freeze: no simulation runs after this. */
   for (let pass = 0; pass < 4; pass += 1) {
     for (let i = 0; i < nodes.length; i += 1) {
       for (let j = i + 1; j < nodes.length; j += 1) {
@@ -433,73 +522,102 @@ function layout(model) {
         const b = nodes[j];
         const dx = a.x - b.x;
         const dy = a.y - b.y;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        if (dist < 70) {
-          const push = (70 - dist) / 2;
+        const dz = a.z - b.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+        if (dist < 74) {
+          const push = (74 - dist) / 2;
           const ux = dx / dist;
           const uy = dy / dist;
-          a.x = clamp(a.x + ux * push, pad, width - pad);
-          a.y = clamp(a.y + uy * push, pad, height - pad);
-          b.x = clamp(b.x - ux * push, pad, width - pad);
-          b.y = clamp(b.y - uy * push, pad, height - pad);
+          const uz = dz / dist;
+          a.x += ux * push; a.y += uy * push; a.z += uz * push;
+          b.x -= ux * push; b.y -= uy * push; b.z -= uz * push;
         }
       }
     }
   }
 
-  /* Fit the viewBox to the node field, not to label text: every claimed node
-     must sit inside the pane with padding on every side. */
-  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  nodes.forEach(function extend(node) {
-    minX = Math.min(minX, node.x);
-    minY = Math.min(minY, node.y);
-    maxX = Math.max(maxX, node.x);
-    maxY = Math.max(maxY, node.y);
+  /* Normalise to a unit sphere so projection math is independent of how many
+     memories happened to arrive. Force layouts flatten along one axis; lift y
+     back to the same extent as x/z so the cloud reads volumetric, not a disc. */
+  let cx = 0; let cy = 0; let cz = 0;
+  nodes.forEach(function sum(node) { cx += node.x; cy += node.y; cz += node.z; });
+  cx /= nodes.length; cy /= nodes.length; cz /= nodes.length;
+  let maxXZ = 1; let maxY = 1;
+  nodes.forEach(function centre(node) {
+    node.x -= cx; node.y -= cy; node.z -= cz;
+    maxXZ = Math.max(maxXZ, Math.abs(node.x), Math.abs(node.z));
+    maxY = Math.max(maxY, Math.abs(node.y));
   });
-  const marginX = 84;
-  const marginY = 54;
-  model.viewBox = {
-    x: minX - marginX,
-    y: minY - marginY,
-    w: Math.max(300, maxX - minX + marginX * 2),
-    h: Math.max(220, maxY - minY + marginY * 2),
-  };
+  const lift = clamp(maxXZ / maxY, 1, 1.8);
+  let maxR = 1;
+  nodes.forEach(function liftY(node) {
+    node.y *= lift;
+    maxR = Math.max(maxR, Math.sqrt(node.x * node.x + node.y * node.y + node.z * node.z));
+  });
+  nodes.forEach(function unit(node) {
+    node.x /= maxR; node.y /= maxR; node.z /= maxR;
+  });
+
+  model.center = { x: 0, y: 0, z: 0 };
+  model.radius = 1;
+  model.viewBox = { x: 0, y: 0, w: 1000, h: 620 };
 }
 
-function glyphFor(degree) {
-  if (degree >= 5) return "█";
-  if (degree >= 4) return "▓";
-  if (degree >= 3) return "▒";
-  if (degree >= 2) return "░";
-  return "·";
+/* Perspective projection. Depth is the only thing that scales a node: nearer
+   means a larger frame, a denser glyph and an edge that reads brighter. */
+const PERSPECTIVE = 2.6;
+
+function projectNodes(model) {
+  const cy = Math.cos(camera.yaw);
+  const sy = Math.sin(camera.yaw);
+  const cp = Math.cos(camera.pitch);
+  const sp = Math.sin(camera.pitch);
+  const spread = 350 * camera.zoom;
+
+  let near = -Infinity;
+  let far = Infinity;
+  model.memories.forEach(function measure(node) {
+    const z1 = -node.x * sy + node.z * cy;
+    const y1 = node.y * cp - z1 * sp;
+    const z2 = node.y * sp + z1 * cp;
+    node.persp = PERSPECTIVE / (PERSPECTIVE + z2);
+    node.rotX = node.x * cy + node.z * sy;
+    node.rotY = y1;
+    near = Math.max(near, node.persp);
+    far = Math.min(far, node.persp);
+  });
+  const span = Math.max(0.0001, near - far);
+
+  model.memories.forEach(function project(node) {
+    node.px = 500 + node.rotX * spread * node.persp;
+    node.py = 310 + node.rotY * spread * node.persp * 0.78;
+    node.depth = clamp((node.persp - far) / span, 0, 1);
+    node.size = (16 + node.depth * 26) * (0.88 + camera.zoom * 0.12);
+  });
 }
 
-function renderGraph() {
+function glyphFor(degree, depth) {
+  const density = Math.round(((num(degree) || 0) / 6) * 1.8 + depth * 3);
+  return SPARK_GLYPHS[clamp(density, 0, 4)];
+}
+
+function buildGraph() {
   const svg = el.graph;
-  if (!svg) return;
+  const model = state.model;
   svg.textContent = "";
-  layout(state.model);
-  if (state.model.viewBox) {
-    const box = state.model.viewBox;
-    svg.setAttribute("viewBox", [box.x, box.y, box.w, box.h].map(function round(n) { return Math.round(n); }).join(" "));
-  }
+  model.edgeEls = [];
+  model.nodeEls = new Map();
 
-  state.model.edges.forEach(function drawEdge(edge) {
+  model.edges.forEach(function drawEdge(edge) {
     const line = document.createElementNS(SVG_NS, "line");
-    const a = state.model.memories.find(function match(node) { return node.id === edge.a; });
-    const b = state.model.memories.find(function match(node) { return node.id === edge.b; });
-    if (!a || !b) return;
-    line.setAttribute("x1", a.x.toFixed(1));
-    line.setAttribute("y1", a.y.toFixed(1));
-    line.setAttribute("x2", b.x.toFixed(1));
-    line.setAttribute("y2", b.y.toFixed(1));
     line.setAttribute("class", "edge");
     line.dataset.a = edge.a;
     line.dataset.b = edge.b;
     svg.appendChild(line);
+    model.edgeEls.push({ el: line, edge: edge });
   });
 
-  state.model.memories.forEach(function drawNode(node) {
+  model.memories.forEach(function drawNode(node) {
     const group = document.createElementNS(SVG_NS, "g");
     group.setAttribute("class", "node");
     group.setAttribute("data-id", node.id);
@@ -515,45 +633,36 @@ function renderGraph() {
 
     const hit = document.createElementNS(SVG_NS, "circle");
     hit.setAttribute("class", "node-hit");
-    hit.setAttribute("cx", node.x.toFixed(1));
-    hit.setAttribute("cy", node.y.toFixed(1));
-    hit.setAttribute("r", "22");
+    hit.setAttribute("cx", "0");
+    hit.setAttribute("cy", "0");
     group.appendChild(hit);
-
-    const frame = document.createElementNS(SVG_NS, "rect");
-    frame.setAttribute("class", "node-frame");
-    frame.setAttribute("x", (node.x - 10).toFixed(1));
-    frame.setAttribute("y", (node.y - 10).toFixed(1));
-    frame.setAttribute("width", "20");
-    frame.setAttribute("height", "20");
-    frame.setAttribute("rx", "1");
-    group.appendChild(frame);
 
     const ring = document.createElementNS(SVG_NS, "rect");
     ring.setAttribute("class", "node-ring");
-    ring.setAttribute("x", (node.x - 14).toFixed(1));
-    ring.setAttribute("y", (node.y - 14).toFixed(1));
-    ring.setAttribute("width", "28");
-    ring.setAttribute("height", "28");
     ring.setAttribute("rx", "2");
     group.appendChild(ring);
 
+    const frame = document.createElementNS(SVG_NS, "rect");
+    frame.setAttribute("class", "node-frame");
+    frame.setAttribute("rx", "1");
+    group.appendChild(frame);
+
     const glyph = document.createElementNS(SVG_NS, "text");
     glyph.setAttribute("class", "node-glyph");
-    glyph.setAttribute("x", node.x.toFixed(1));
-    glyph.setAttribute("y", node.y.toFixed(1));
-    glyph.setAttribute("font-size", String(14 + Math.min(6, node.degree) * 1.1));
-    glyph.textContent = glyphFor(node.degree);
+    glyph.setAttribute("x", "0");
+    glyph.setAttribute("y", "0");
     group.appendChild(glyph);
 
     const pin = document.createElementNS(SVG_NS, "text");
     pin.setAttribute("class", "pin-mark");
-    pin.setAttribute("x", node.x.toFixed(1));
-    pin.setAttribute("y", (node.y - 15).toFixed(1));
+    pin.setAttribute("x", "0");
     pin.textContent = "●";
     group.appendChild(pin);
 
-    group.addEventListener("click", function click() { select(node.id); });
+    group.addEventListener("click", function click() {
+      if (performance.now() < state.suppressClickUntil) return;
+      select(node.id);
+    });
     group.addEventListener("keydown", function key(event) {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
@@ -561,11 +670,198 @@ function renderGraph() {
       }
     });
     svg.appendChild(group);
+
+    node.groupEl = group;
+    node.hitEl = hit;
+    node.ringEl = ring;
+    node.frameEl = frame;
+    node.glyphEl = glyph;
+    node.pinEl = pin;
+    model.nodeEls.set(node.id, group);
+  });
+}
+
+function paintGraph() {
+  const svg = el.graph;
+  const model = state.model;
+  if (!svg || !model.memories.length) return;
+  projectNodes(model);
+
+  const byId = new Map();
+  model.memories.forEach(function index(node) { byId.set(node.id, node); });
+  const selected = state.selectedId;
+
+  model.edgeEls.forEach(function paintEdge(record) {
+    const a = byId.get(record.edge.a);
+    const b = byId.get(record.edge.b);
+    if (!a || !b) return;
+    const line = record.el;
+    const hot = Boolean(selected) && (record.edge.a === selected || record.edge.b === selected);
+    line.setAttribute("x1", a.px.toFixed(1));
+    line.setAttribute("y1", a.py.toFixed(1));
+    line.setAttribute("x2", b.px.toFixed(1));
+    line.setAttribute("y2", b.py.toFixed(1));
+    line.setAttribute("stroke-opacity", hot ? "1" : (0.1 + ((a.depth + b.depth) / 2) * 0.58).toFixed(3));
+    line.classList.toggle("hot", hot);
+  });
+
+  /* Draw far nodes first so a near frame always wins the overlap. */
+  const ordered = model.memories.slice().sort(function byDepth(a, b) {
+    return a.depth - b.depth;
+  });
+  ordered.forEach(function paintNode(node) {
+    const group = node.groupEl;
+    if (!group) return;
+    const hot = node.id === selected || state.pinned.has(node.id);
+    const size = node.size;
+    const half = size / 2;
+
+    group.setAttribute("transform", "translate(" + node.px.toFixed(1) + " " + node.py.toFixed(1) + ")");
+    group.setAttribute("opacity", (hot ? 1 : 0.4 + node.depth * 0.6).toFixed(3));
+
+    node.hitEl.setAttribute("r", String(Math.max(18, size * 0.72)));
+    node.frameEl.setAttribute("x", (-half).toFixed(1));
+    node.frameEl.setAttribute("y", (-half).toFixed(1));
+    node.frameEl.setAttribute("width", size.toFixed(1));
+    node.frameEl.setAttribute("height", size.toFixed(1));
+    node.frameEl.setAttribute("stroke-opacity", (0.55 + node.depth * 0.45).toFixed(3));
+
+    node.ringEl.setAttribute("x", (-half - 5).toFixed(1));
+    node.ringEl.setAttribute("y", (-half - 5).toFixed(1));
+    node.ringEl.setAttribute("width", (size + 10).toFixed(1));
+    node.ringEl.setAttribute("height", (size + 10).toFixed(1));
+
+    node.glyphEl.setAttribute("font-size", (size * 0.58).toFixed(1));
+    node.glyphEl.textContent = glyphFor(node.degree, node.depth);
+    node.pinEl.setAttribute("y", (-half - 4).toFixed(1));
+
+    svg.appendChild(group);
   });
 
   el.graphCaption.textContent =
-    "constellation · " + state.model.memories.length + " nodes · " + state.model.edges.length + " edges";
+    "constellation · " + model.memories.length + " nodes · " + model.edges.length + " edges · depth by size";
+}
+
+function renderGraph() {
+  const svg = el.graph;
+  if (!svg) return;
+  layout(state.model);
+  if (state.model.viewBox) {
+    const box = state.model.viewBox;
+    svg.setAttribute("viewBox", [box.x, box.y, box.w, box.h].map(function round(n) { return Math.round(n); }).join(" "));
+  }
+  camera.yaw = -0.42;
+  camera.pitch = 0.24;
+  camera.zoom = 1;
+  buildGraph();
+  paintGraph();
   paintGraphSelection();
+}
+
+/* ---- orbit ------------------------------------------------------------- */
+
+function settleOrbit() {
+  if (camera.timer) return;
+  const tick = function settleFrame() {
+    camera.yaw += camera.vYaw * 0.016;
+    camera.pitch = clamp(camera.pitch + camera.vPitch * 0.016, -1.15, 1.15);
+    camera.vYaw *= 0.9;
+    camera.vPitch *= 0.9;
+    paintGraph();
+    if (Math.abs(camera.vYaw) > 0.0004 || Math.abs(camera.vPitch) > 0.0004) {
+      camera.timer = window.setTimeout(settleFrame, 16);
+    } else {
+      camera.timer = 0;
+      camera.vYaw = 0;
+      camera.vPitch = 0;
+    }
+  };
+  camera.timer = window.setTimeout(tick, 16);
+}
+
+function bindOrbit() {
+  const svg = el.graph;
+  if (!svg) return;
+  let drag = null;
+
+  svg.addEventListener("pointerdown", function down(event) {
+    if (event.button !== 0) return;
+    drag = {
+      x: event.clientX,
+      y: event.clientY,
+      yaw: camera.yaw,
+      pitch: camera.pitch,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      lastT: performance.now(),
+    };
+    camera.vYaw = 0;
+    camera.vPitch = 0;
+    camera.dragging = false;
+
+    function move(moveEvent) {
+      if (!drag) return;
+      const dx = moveEvent.clientX - drag.x;
+      const dy = moveEvent.clientY - drag.y;
+      if (!camera.dragging && Math.abs(dx) + Math.abs(dy) > 3) {
+        camera.dragging = true;
+        svg.classList.add("dragging");
+      }
+      if (!camera.dragging) return;
+      const now = performance.now();
+      const dt = Math.max(1, now - drag.lastT);
+      const yaw = drag.yaw + dx * 0.008;
+      const pitch = clamp(drag.pitch + dy * 0.006, -1.15, 1.15);
+      camera.vYaw = ((yaw - camera.yaw) / dt) * 1.6;
+      camera.vPitch = ((pitch - camera.pitch) / dt) * 1.6;
+      camera.yaw = yaw;
+      camera.pitch = pitch;
+      drag.lastT = now;
+      paintGraph();
+    }
+
+    function up() {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      const moved = camera.dragging;
+      camera.dragging = false;
+      svg.classList.remove("dragging");
+      if (moved) {
+        state.suppressClickUntil = performance.now() + 260;
+        if (Math.abs(camera.vYaw) > 0.0004 || Math.abs(camera.vPitch) > 0.0004) settleOrbit();
+      } else {
+        camera.vYaw = 0;
+        camera.vPitch = 0;
+      }
+      drag = null;
+    }
+
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up, { once: true });
+  });
+
+  svg.addEventListener("wheel", function wheel(event) {
+    event.preventDefault();
+    const next = camera.zoom * Math.exp(-event.deltaY * 0.0012);
+    camera.zoom = clamp(next, 0.7, 1.3);
+    paintGraph();
+  }, { passive: false });
+
+  svg.addEventListener("keydown", function orbitKeys(event) {
+    const step = 0.12;
+    let handled = true;
+    if (event.key === "ArrowLeft") camera.yaw -= step;
+    else if (event.key === "ArrowRight") camera.yaw += step;
+    else if (event.key === "ArrowUp") camera.pitch = clamp(camera.pitch - step, -1.15, 1.15);
+    else if (event.key === "ArrowDown") camera.pitch = clamp(camera.pitch + step, -1.15, 1.15);
+    else if (event.key === "+" || event.key === "=") camera.zoom = clamp(camera.zoom * 1.12, 0.7, 1.3);
+    else if (event.key === "-" || event.key === "_") camera.zoom = clamp(camera.zoom / 1.12, 0.7, 1.3);
+    else handled = false;
+    if (handled) {
+      event.preventDefault();
+      paintGraph();
+    }
+  });
 }
 
 function paintGraphSelection() {
@@ -581,6 +877,7 @@ function paintGraphSelection() {
     line.classList.toggle("hot", Boolean(id) && (line.dataset.a === id || line.dataset.b === id));
   });
 
+  paintGraph();
   updateRailCue();
 }
 
@@ -632,6 +929,11 @@ function select(id) {
   el.actPin.textContent = state.pinned.has(memory.id) ? "unpin" : "pin";
   el.railNote.textContent = "";
   el.railNote.classList.remove("flash");
+  if (state.prune.open) closePrune();
+  if (el.actPrune) {
+    el.actPrune.disabled = false;
+    if (el.pruneHint) el.pruneHint.textContent = "preview the cascade before anything is applied";
+  }
   paintGraphSelection();
 }
 
@@ -641,6 +943,366 @@ function setMetricBlock(block, value, note) {
   const noteEl = block.querySelector(".n");
   if (valueEl) valueEl.textContent = value;
   if (noteEl) noteEl.textContent = note;
+}
+
+/* ---- prune: preview, then confirm -------------------------------------- */
+
+function tokenFragment(before, after) {
+  const a = String(before == null ? "" : before).split(/\s+/).filter(Boolean);
+  const b = String(after == null ? "" : after).split(/\s+/).filter(Boolean);
+  const n = a.length;
+  const m = b.length;
+  const table = [];
+  for (let i = 0; i <= n; i += 1) table.push(new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      table[i][j] = a[i] === b[j]
+        ? table[i + 1][j + 1] + 1
+        : Math.max(table[i + 1][j], table[i][j + 1]);
+    }
+  }
+  const fragment = document.createDocumentFragment();
+  let i = 0;
+  let j = 0;
+  while (i < n) {
+    if (j < m && a[i] === b[j]) {
+      fragment.appendChild(document.createTextNode(a[i] + " "));
+      i += 1;
+      j += 1;
+    } else if (j < m && table[i][j + 1] >= table[i + 1][j]) {
+      /* present only in the after text; the after line carries it */
+      j += 1;
+    } else {
+      const removed = document.createElement("del");
+      removed.textContent = a[i];
+      fragment.appendChild(removed);
+      fragment.appendChild(document.createTextNode(" "));
+      i += 1;
+    }
+  }
+  return fragment;
+}
+
+function buildPruneRow(item, isTarget) {
+  const row = document.createElement("li");
+  row.className = "prune-row";
+  if (isTarget) row.dataset.pruneTarget = item.id;
+  else row.dataset.candidate = item.id;
+
+  const head = document.createElement("div");
+  head.className = "prune-row-head";
+
+  const pick = document.createElement("label");
+  pick.className = "prune-pick";
+  pick.textContent = "";
+  if (!isTarget) {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = true;
+    box.dataset.candidateId = item.id;
+    box.setAttribute("aria-label", "include " + item.id + " in this prune");
+    box.addEventListener("change", updatePruneEffect);
+    pick.appendChild(box);
+  }
+  const pid = document.createElement("span");
+  pid.className = "prune-pid";
+  pid.textContent = item.id;
+  const action = document.createElement("span");
+  action.className = "prune-action";
+  action.textContent = item.action || "change";
+  pick.appendChild(pid);
+  pick.appendChild(action);
+  head.appendChild(pick);
+
+  if (item.state_before || item.state_after) {
+    const stateMove = document.createElement("span");
+    stateMove.className = "prune-state";
+    stateMove.textContent = (item.state_before || "?" ) + " → " + (item.state_after || "?");
+    head.appendChild(stateMove);
+  }
+
+  const reason = document.createElement("span");
+  reason.className = "prune-reason";
+  reason.textContent = item.reason || (isTarget ? "target" : "");
+  head.appendChild(reason);
+  row.appendChild(head);
+
+  const diff = document.createElement("dl");
+  diff.className = "prune-diff";
+
+  const beforeLabel = document.createElement("dt");
+  beforeLabel.textContent = "before";
+  const beforeText = document.createElement("dd");
+  beforeText.className = "before";
+  beforeText.appendChild(tokenFragment(item.before, item.after));
+  const afterLabel = document.createElement("dt");
+  afterLabel.textContent = "→ after";
+  const afterText = document.createElement("dd");
+  afterText.className = "after";
+  if (isTarget && item.before === item.after) {
+    afterText.textContent = "unchanged text · state " + (item.state_after || "kept");
+  } else {
+    afterText.textContent = item.after || "";
+  }
+
+  diff.appendChild(beforeLabel);
+  diff.appendChild(beforeText);
+  if (!(isTarget && item.before === item.after)) {
+    diff.appendChild(afterLabel);
+    diff.appendChild(afterText);
+  }
+  row.appendChild(diff);
+  return row;
+}
+
+function pruneEffect(preview, selected) {
+  const order = ["archive", "redact", "supersede", "tombstone", "delete", "decay"];
+  const counts = new Map();
+  const add = function add(action) {
+    if (!action) return;
+    counts.set(action, (counts.get(action) || 0) + 1);
+  };
+  if (preview && preview.target) add(preview.target.action);
+  const candidates = preview && Array.isArray(preview.candidates) ? preview.candidates : [];
+  candidates.forEach(function count(candidate) {
+    if (selected.has(candidate.id)) add(candidate.action);
+  });
+  const known = order.filter(function named(action) { return counts.has(action); });
+  const rest = Array.from(counts.keys())
+    .filter(function unknown(action) { return order.indexOf(action) === -1; })
+    .sort();
+  const parts = known.concat(rest).map(function label(action) {
+    return action + " " + counts.get(action);
+  });
+  return parts.join(" · ") || "nothing selected";
+}
+
+function updatePruneEffect() {
+  if (!state.prune.preview || !el.pruneEffect) return;
+  const selected = new Set();
+  if (el.pruneCandidates) {
+    el.pruneCandidates.querySelectorAll("input[data-candidate-id]").forEach(function read(box) {
+      if (box.checked) selected.add(box.dataset.candidateId);
+    });
+  }
+  state.prune.selected = selected;
+  const label = pruneEffect(state.prune.preview, selected);
+  el.pruneEffect.textContent = label;
+  if (el.pruneConfirm) {
+    el.pruneConfirm.textContent = label;
+    el.pruneConfirm.setAttribute("aria-label", "confirm prune · " + label);
+    el.pruneConfirm.disabled = state.prune.blocked || state.prune.busy;
+  }
+}
+
+function updatePruneMore() {
+  if (!el.pruneMore || !el.pruneBody) return;
+  const body = el.pruneBody;
+  const more = body.scrollHeight > body.scrollTop + body.clientHeight + 4;
+  el.pruneMore.hidden = !more;
+}
+
+function resetPrunePanel() {
+  if (el.pruneTarget) {
+    el.pruneTarget.textContent = "";
+    el.pruneTarget.hidden = true;
+  }
+  if (el.pruneCandidates) el.pruneCandidates.textContent = "";
+  if (el.pruneCandidatesWrap) el.pruneCandidatesWrap.hidden = true;
+  if (el.pruneCandidateCount) el.pruneCandidateCount.textContent = "—";
+  if (el.pruneEffect) el.pruneEffect.textContent = "—";
+  if (el.pruneReason) el.pruneReason.textContent = "";
+  if (el.pruneVerify) {
+    el.pruneVerify.textContent = "";
+    el.pruneVerify.classList.remove("failed");
+  }
+  if (el.pruneConfirm) {
+    el.pruneConfirm.disabled = true;
+    el.pruneConfirm.textContent = "confirm";
+  }
+}
+
+function renderPrunePreview(preview, source, requestedId) {
+  if (el.pruneLoading) el.pruneLoading.hidden = true;
+  const target = preview && preview.target ? preview.target : null;
+  const candidates = preview && Array.isArray(preview.candidates) ? preview.candidates : [];
+  state.prune.preview = preview;
+  state.prune.source = source;
+
+  if (el.pruneTitle) {
+    const memory = target
+      ? state.model.memories.find(function match(node) { return node.id === target.id; })
+      : null;
+    el.pruneTitle.textContent = target
+      ? "prune " + target.id + " · " + ((memory && memory.title) || target.title || "selected memory")
+      : "prune " + requestedId;
+  }
+  if (el.pruneMode) {
+    const bits = [];
+    if (target) bits.push("target " + target.id);
+    if (requestedId && target && target.id !== requestedId) bits.push("requested " + requestedId);
+    if (preview && preview.run_id) bits.push("run " + preview.run_id);
+    bits.push(source === "live" ? "live preview" : "saved preview from fixtures.json");
+    if (candidates.length) bits.push(candidates.length + " candidates");
+    el.pruneMode.textContent = bits.join(" · ");
+  }
+
+  let reason = "";
+  if (source !== "live") {
+    reason = "GET /api/prune/preview is absent · fixtures payload · confirm disabled";
+  } else if (preview.available === false) {
+    reason = preview.reason || "server returned no preview · confirm disabled";
+  } else if (!preview.run_id) {
+    reason = "server returned no run id · confirm disabled";
+  }
+  state.prune.blocked = Boolean(reason);
+
+  if (target && el.pruneTarget) {
+    el.pruneTarget.hidden = false;
+    el.pruneTarget.appendChild(buildPruneRow(target, true));
+  }
+  if (el.pruneCandidates) {
+    candidates.forEach(function add(candidate) {
+      el.pruneCandidates.appendChild(buildPruneRow(candidate, false));
+    });
+  }
+  if (el.pruneCandidatesWrap) el.pruneCandidatesWrap.hidden = candidates.length === 0;
+  if (el.pruneCandidateCount) {
+    el.pruneCandidateCount.textContent = candidates.length + (candidates.length === 1 ? " row" : " rows");
+  }
+  if (el.pruneReason) el.pruneReason.textContent = reason;
+
+  state.prune.selected = new Set(candidates.map(function idOf(candidate) { return candidate.id; }));
+  updatePruneEffect();
+  if (el.pruneCancel) el.pruneCancel.focus();
+  window.setTimeout(updatePruneMore, 0);
+}
+
+async function openPrunePreview() {
+  const id = state.selectedId;
+  if (!id || !el.prunePanel) return;
+  state.prune.open = true;
+  state.prune.preview = null;
+  state.prune.source = null;
+  state.prune.selected = new Set();
+  state.prune.blocked = true;
+  state.prune.busy = false;
+  state.prune.returnFocus = document.activeElement;
+
+  document.body.classList.add("prune-open");
+  el.prunePanel.hidden = false;
+  if (el.pruneScrim) el.pruneScrim.hidden = false;
+  resetPrunePanel();
+  if (el.pruneLoading) {
+    el.pruneLoading.hidden = false;
+    el.pruneLoading.textContent = "reading cascade…";
+  }
+  if (el.pruneTitle) el.pruneTitle.textContent = "prune " + id;
+  if (el.pruneMode) el.pruneMode.textContent = "GET /api/prune/preview?id=" + encodeURIComponent(id);
+  if (el.pruneCancel) el.pruneCancel.focus();
+
+  const live = await fetchJSON("/api/prune/preview?id=" + encodeURIComponent(id), 4000);
+  if (!state.prune.open) return;
+
+  let preview = null;
+  let source = "live";
+  if (live && live.target && Array.isArray(live.candidates)) {
+    preview = live;
+  } else if (state.fixture && state.fixture.prune_previews && state.fixture.prune_previews[id]) {
+    preview = state.fixture.prune_previews[id];
+    source = "fixture";
+  } else if (state.fixture && state.fixture.prune_preview) {
+    preview = state.fixture.prune_preview;
+    source = "fixture";
+  }
+
+  if (!preview) {
+    if (el.pruneLoading) el.pruneLoading.hidden = true;
+    state.prune.blocked = true;
+    if (el.pruneMode) el.pruneMode.textContent = "no preview available";
+    if (el.pruneReason) {
+      el.pruneReason.textContent = "GET /api/prune/preview returned nothing and no fixture preview is loaded · confirm disabled";
+    }
+    updatePruneEffect();
+    return;
+  }
+  renderPrunePreview(preview, source, id);
+}
+
+function renderVerification(data) {
+  if (!el.pruneVerify) return;
+  const body = data && typeof data === "object" ? data : {};
+  const verification = body.verification && typeof body.verification === "object"
+    ? body.verification
+    : body;
+  const parts = [];
+  if (verification.summary) parts.push(String(verification.summary));
+  if (num(verification.applied) !== null) parts.push("applied " + verification.applied);
+  if (num(verification.failed) !== null) parts.push("failed " + verification.failed);
+  if (verification.receipt_id) parts.push("receipt " + verification.receipt_id);
+  if (verification.checked_at) parts.push("checked " + verification.checked_at);
+  const prefix = verification.verified === false ? "not verified" : "verified";
+  el.pruneVerify.classList.toggle("failed", verification.verified === false);
+  el.pruneVerify.textContent = parts.length
+    ? prefix + " · " + parts.join(" · ")
+    : prefix + " · server returned no verification fields";
+}
+
+async function confirmPrune() {
+  const preview = state.prune.preview;
+  if (!preview || state.prune.blocked || state.prune.busy) return;
+  const ids = (preview.candidates || [])
+    .filter(function picked(candidate) { return state.prune.selected.has(candidate.id); })
+    .map(function idOf(candidate) { return candidate.id; });
+
+  state.prune.busy = true;
+  if (el.pruneConfirm) {
+    el.pruneConfirm.disabled = true;
+    el.pruneConfirm.textContent = "applying…";
+  }
+  if (el.pruneVerify) {
+    el.pruneVerify.textContent = "POST /api/prune · " + ids.length + " candidate ids";
+    el.pruneVerify.classList.remove("failed");
+  }
+
+  const result = await postJSON("/api/prune", {
+    run_id: preview.run_id,
+    candidate_ids: ids,
+  }, 6000);
+  state.prune.busy = false;
+
+  if (!result.ok || !result.data) {
+    if (el.pruneVerify) {
+      el.pruneVerify.classList.add("failed");
+      el.pruneVerify.textContent = result.status
+        ? "apply failed · http " + result.status + " · nothing shown as applied"
+        : "apply failed · no response from /api/prune · nothing shown as applied";
+    }
+    updatePruneEffect();
+    return;
+  }
+
+  if (el.pruneVerify) el.pruneVerify.textContent = "POST /api/prune · " + preview.run_id;
+  renderVerification(result.data);
+  if (el.pruneConfirm) {
+    el.pruneConfirm.disabled = true;
+    el.pruneConfirm.textContent = "applied";
+  }
+  if (el.pruneCancel) el.pruneCancel.textContent = "close · esc";
+}
+
+function closePrune() {
+  if (!state.prune.open) return;
+  state.prune.open = false;
+  state.prune.preview = null;
+  state.prune.busy = false;
+  document.body.classList.remove("prune-open");
+  if (el.prunePanel) el.prunePanel.hidden = true;
+  if (el.pruneScrim) el.pruneScrim.hidden = true;
+  const back = state.prune.returnFocus;
+  state.prune.returnFocus = null;
+  if (back && typeof back.focus === "function" && document.contains(back)) back.focus();
+  else if (el.actPrune) el.actPrune.focus();
 }
 
 /* ---- ask --------------------------------------------------------------- */
@@ -825,6 +1487,7 @@ function animateBrain() {
 /* ---- bindings ---------------------------------------------------------- */
 
 function bindUI() {
+  bindOrbit();
   document.querySelectorAll(".tab").forEach(function bind(tab) {
     tab.addEventListener("click", function click() {
       setView(tab.dataset.view, { focus: tab.dataset.view === "ask" });
@@ -878,6 +1541,14 @@ function bindUI() {
     }
   });
 
+  document.addEventListener("keydown", function pruneEscape(event) {
+    if (!state.prune.open) return;
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    closePrune();
+  }, true);
+
   document.addEventListener("keydown", function globalKey(event) {
     const target = event.target;
     const typing = target instanceof HTMLInputElement
@@ -921,6 +1592,40 @@ function bindUI() {
     el.railNote.classList.add("flash");
     paintGraphSelection();
   });
+
+  if (el.actPrune) {
+    el.actPrune.addEventListener("click", function prune() {
+      openPrunePreview();
+    });
+  }
+  if (el.pruneCancel) {
+    el.pruneCancel.addEventListener("click", function cancel() {
+      closePrune();
+    });
+  }
+  if (el.pruneScrim) {
+    el.pruneScrim.addEventListener("click", function dismiss() {
+      closePrune();
+    });
+  }
+  if (el.pruneBody) {
+    el.pruneBody.addEventListener("scroll", updatePruneMore);
+  }
+  if (el.pruneConfirm) {
+    el.pruneConfirm.addEventListener("click", function apply() {
+      confirmPrune();
+    });
+    /* Destroying memory is never a keyboard default: Enter and Space are
+       swallowed here so only a real click can confirm. */
+    el.pruneConfirm.addEventListener("keydown", function refuseKey(event) {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (el.pruneReason && !state.prune.blocked) {
+        el.pruneReason.textContent = "confirm needs a click · esc cancels";
+      }
+    });
+  }
 
   document.querySelectorAll("[data-action]").forEach(function bind(button) {
     button.addEventListener("click", function press() {
@@ -968,6 +1673,7 @@ async function boot() {
   const livePulse = results[0];
   const liveSnapshot = results[1];
   const fixture = results[2];
+  state.fixture = fixture && typeof fixture === "object" ? fixture : null;
 
   const pulseOk = livePulse && livePulse.schema_version === 1 && Array.isArray(livePulse.buckets);
   const snapshotOk = liveSnapshot && typeof liveSnapshot === "object"

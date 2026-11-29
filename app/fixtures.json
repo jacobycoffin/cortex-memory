@@ -6,6 +6,526 @@
     "slowLatencyMs": 150,
     "pruneWindowDays": 7
   },
+  "prune_preview": {
+    "run_id": "prune-fixture-091",
+    "requested_id": "m-01",
+    "mode": "fixture",
+    "endpoint": "/api/prune/preview",
+    "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+    "target": {
+      "id": "m-01",
+      "action": "archive",
+      "state_before": "active",
+      "state_after": "archived",
+      "reason": "target of the cascade",
+      "before": "Harborlight runs its nightly index at 03:40. Pruning stays in shadow until the proposal queue is reviewed by hand; nothing is retired on the night it is first suggested.",
+      "after": "Harborlight runs its nightly index at 03:40. Pruning stays in shadow until the proposal queue is reviewed by hand; nothing is retired on the night it is first suggested."
+    },
+    "candidates": [
+      {
+        "id": "m-12",
+        "action": "supersede",
+        "reason": "same index schedule, newer copy",
+        "before": "Backups of the survey index go to the cold shelf on the first Monday. Label the spine with the quarter, not the date the copy was made.",
+        "after": "Backups of the survey index go to the cold shelf. Superseded by m-01."
+      },
+      {
+        "id": "m-10",
+        "action": "redact",
+        "reason": "operator aside, not a fact",
+        "before": "Workshop air filters are swapped when the gauge reads amber, not on a calendar. A calendar swap wastes a filter every other month.",
+        "after": "Workshop air filters are swapped when the gauge reads amber, not on a calendar."
+      },
+      {
+        "id": "m-07",
+        "action": "redact",
+        "reason": "explanation repeats the rule",
+        "before": "Rain gauge readings are logged at 08:10, never at midnight. A midnight reading double-counts the previous evening's shower.",
+        "after": "Rain gauge readings are logged at 08:10, never at midnight."
+      },
+      {
+        "id": "m-04",
+        "action": "supersede",
+        "reason": "shim detail replaced by m-09",
+        "before": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat. Re-seat with the brass shim, never the plastic one.",
+        "after": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat."
+      },
+      {
+        "id": "m-02",
+        "action": "redact",
+        "reason": "fallback detail is not load-bearing",
+        "before": "The blue cabinet holds the scanned survey maps. The shelf copy is the one that gets used; the cabinet set is the fallback when a sheet is missing.",
+        "after": "The blue cabinet holds the scanned survey maps."
+      },
+      {
+        "id": "m-06",
+        "action": "supersede",
+        "reason": "ledger detail moved to the finance note",
+        "before": "Tin Roof invoice numbering restarts every quarter. The ledger keeps the old series under the previous prefix so a reprint never collides.",
+        "after": "Tin Roof invoice numbering restarts every quarter."
+      }
+    ],
+    "counts": { "archive": 1, "redact": 3, "supersede": 3 }
+  },
+  "prune_previews": {
+    "m-02": {
+      "run_id": "prune-fixture-02",
+      "requested_id": "m-02",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-02",
+        "action": "archive",
+        "state_before": "active",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "The blue cabinet holds the scanned survey maps. The shelf copy is the one that gets used; the cabinet set is the fallback when a sheet is missing.",
+        "after": "The blue cabinet holds the scanned survey maps. The shelf copy is the one that gets used; the cabinet set is the fallback when a sheet is missing."
+      },
+      "candidates": [
+        {
+          "id": "m-12",
+          "action": "supersede",
+          "reason": "co used candidate",
+          "before": "Backups of the survey index go to the cold shelf on the first Monday. Label the spine with the quarter, not the date the copy was made.",
+          "after": "Backups of the survey index go to the cold shelf on the first Monday. Superseded by m-02."
+        },
+        {
+          "id": "m-06",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "Tin Roof invoice numbering restarts every quarter. The ledger keeps the old series under the previous prefix so a reprint never collides.",
+          "after": "Tin Roof invoice numbering restarts every quarter."
+        },
+        {
+          "id": "m-08",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "The archive room key lives with the building steward, not the front desk. The front desk keeps only the sign-out sheet.",
+          "after": "The archive room key lives with the building steward, not the front desk."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2,
+        "supersede": 1
+      }
+    },
+    "m-03": {
+      "run_id": "prune-fixture-03",
+      "requested_id": "m-03",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-03",
+        "action": "archive",
+        "state_before": "cold",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Moth prefers the north stair for deliveries after the lift was replaced. The loading bay stays closed before ten.",
+        "after": "Moth prefers the north stair for deliveries after the lift was replaced. The loading bay stays closed before ten."
+      },
+      "candidates": [
+        {
+          "id": "m-10",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Workshop air filters are swapped when the gauge reads amber, not on a calendar. A calendar swap wastes a filter every other month.",
+          "after": "Workshop air filters are swapped when the gauge reads amber, not on a calendar."
+        },
+        {
+          "id": "m-05",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "The ferry timetable changes on the first Sunday of each month. The printed board at the pier is authoritative for the first two days.",
+          "after": "The ferry timetable changes on the first Sunday of each month."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2
+      }
+    },
+    "m-04": {
+      "run_id": "prune-fixture-04",
+      "requested_id": "m-04",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-04",
+        "action": "archive",
+        "state_before": "active",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat. Re-seat with the brass shim, never the plastic one.",
+        "after": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat. Re-seat with the brass shim, never the plastic one."
+      },
+      "candidates": [
+        {
+          "id": "m-01",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Harborlight runs its nightly index at 03:40. Pruning stays in shadow until the proposal queue is reviewed by hand; nothing is retired on the night it is first suggested.",
+          "after": "Harborlight runs its nightly index at 03:40."
+        },
+        {
+          "id": "m-09",
+          "action": "supersede",
+          "reason": "co used candidate",
+          "before": "Orbit-7's spare sensor ships from the east depot in a foam case. Open the case on the bench, not on the floor; the foam sheds.",
+          "after": "Orbit-7's spare sensor ships from the east depot in a foam case. Superseded by m-04."
+        },
+        {
+          "id": "m-07",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Rain gauge readings are logged at 08:10, never at midnight. A midnight reading double-counts the previous evening's shower.",
+          "after": "Rain gauge readings are logged at 08:10, never at midnight."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2,
+        "supersede": 1
+      }
+    },
+    "m-05": {
+      "run_id": "prune-fixture-05",
+      "requested_id": "m-05",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-05",
+        "action": "archive",
+        "state_before": "archived",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "The ferry timetable changes on the first Sunday of each month. The printed board at the pier is authoritative for the first two days.",
+        "after": "The ferry timetable changes on the first Sunday of each month. The printed board at the pier is authoritative for the first two days."
+      },
+      "candidates": [
+        {
+          "id": "m-07",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Rain gauge readings are logged at 08:10, never at midnight. A midnight reading double-counts the previous evening's shower.",
+          "after": "Rain gauge readings are logged at 08:10, never at midnight."
+        },
+        {
+          "id": "m-03",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "Moth prefers the north stair for deliveries after the lift was replaced. The loading bay stays closed before ten.",
+          "after": "Moth prefers the north stair for deliveries after the lift was replaced."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2
+      }
+    },
+    "m-06": {
+      "run_id": "prune-fixture-06",
+      "requested_id": "m-06",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-06",
+        "action": "archive",
+        "state_before": "cold",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Tin Roof invoice numbering restarts every quarter. The ledger keeps the old series under the previous prefix so a reprint never collides.",
+        "after": "Tin Roof invoice numbering restarts every quarter. The ledger keeps the old series under the previous prefix so a reprint never collides."
+      },
+      "candidates": [
+        {
+          "id": "m-12",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "Backups of the survey index go to the cold shelf on the first Monday. Label the spine with the quarter, not the date the copy was made.",
+          "after": "Backups of the survey index go to the cold shelf on the first Monday."
+        },
+        {
+          "id": "m-02",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "The blue cabinet holds the scanned survey maps. The shelf copy is the one that gets used; the cabinet set is the fallback when a sheet is missing.",
+          "after": "The blue cabinet holds the scanned survey maps."
+        },
+        {
+          "id": "m-11",
+          "action": "redact",
+          "reason": "contradicts candidate",
+          "before": "The reading room closes early on the last Friday of the month for floor waxing. The side door stays open for returns.",
+          "after": "The reading room closes early on the last Friday of the month for floor waxing."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 3
+      }
+    },
+    "m-07": {
+      "run_id": "prune-fixture-07",
+      "requested_id": "m-07",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-07",
+        "action": "archive",
+        "state_before": "active",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Rain gauge readings are logged at 08:10, never at midnight. A midnight reading double-counts the previous evening's shower.",
+        "after": "Rain gauge readings are logged at 08:10, never at midnight. A midnight reading double-counts the previous evening's shower."
+      },
+      "candidates": [
+        {
+          "id": "m-01",
+          "action": "supersede",
+          "reason": "sleep replay candidate",
+          "before": "Harborlight runs its nightly index at 03:40. Pruning stays in shadow until the proposal queue is reviewed by hand; nothing is retired on the night it is first suggested.",
+          "after": "Harborlight runs its nightly index at 03:40. Superseded by m-07."
+        },
+        {
+          "id": "m-04",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat. Re-seat with the brass shim, never the plastic one.",
+          "after": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat."
+        },
+        {
+          "id": "m-05",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "The ferry timetable changes on the first Sunday of each month. The printed board at the pier is authoritative for the first two days.",
+          "after": "The ferry timetable changes on the first Sunday of each month."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2,
+        "supersede": 1
+      }
+    },
+    "m-08": {
+      "run_id": "prune-fixture-08",
+      "requested_id": "m-08",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-08",
+        "action": "archive",
+        "state_before": "cold",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "The archive room key lives with the building steward, not the front desk. The front desk keeps only the sign-out sheet.",
+        "after": "The archive room key lives with the building steward, not the front desk. The front desk keeps only the sign-out sheet."
+      },
+      "candidates": [
+        {
+          "id": "m-02",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "The blue cabinet holds the scanned survey maps. The shelf copy is the one that gets used; the cabinet set is the fallback when a sheet is missing.",
+          "after": "The blue cabinet holds the scanned survey maps."
+        },
+        {
+          "id": "m-11",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "The reading room closes early on the last Friday of the month for floor waxing. The side door stays open for returns.",
+          "after": "The reading room closes early on the last Friday of the month for floor waxing."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2
+      }
+    },
+    "m-09": {
+      "run_id": "prune-fixture-09",
+      "requested_id": "m-09",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-09",
+        "action": "archive",
+        "state_before": "active",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Orbit-7's spare sensor ships from the east depot in a foam case. Open the case on the bench, not on the floor; the foam sheds.",
+        "after": "Orbit-7's spare sensor ships from the east depot in a foam case. Open the case on the bench, not on the floor; the foam sheds."
+      },
+      "candidates": [
+        {
+          "id": "m-04",
+          "action": "supersede",
+          "reason": "co used candidate",
+          "before": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat. Re-seat with the brass shim, never the plastic one.",
+          "after": "Quartz calibration tolerates 2 mm of drift before it asks for a re-seat. Superseded by m-09."
+        },
+        {
+          "id": "m-10",
+          "action": "supersede",
+          "reason": "sleep replay candidate",
+          "before": "Workshop air filters are swapped when the gauge reads amber, not on a calendar. A calendar swap wastes a filter every other month.",
+          "after": "Workshop air filters are swapped when the gauge reads amber, not on a calendar. Superseded by m-09."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "supersede": 2
+      }
+    },
+    "m-10": {
+      "run_id": "prune-fixture-10",
+      "requested_id": "m-10",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-10",
+        "action": "archive",
+        "state_before": "active",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Workshop air filters are swapped when the gauge reads amber, not on a calendar. A calendar swap wastes a filter every other month.",
+        "after": "Workshop air filters are swapped when the gauge reads amber, not on a calendar. A calendar swap wastes a filter every other month."
+      },
+      "candidates": [
+        {
+          "id": "m-01",
+          "action": "supersede",
+          "reason": "co used candidate",
+          "before": "Harborlight runs its nightly index at 03:40. Pruning stays in shadow until the proposal queue is reviewed by hand; nothing is retired on the night it is first suggested.",
+          "after": "Harborlight runs its nightly index at 03:40. Superseded by m-10."
+        },
+        {
+          "id": "m-03",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Moth prefers the north stair for deliveries after the lift was replaced. The loading bay stays closed before ten.",
+          "after": "Moth prefers the north stair for deliveries after the lift was replaced."
+        },
+        {
+          "id": "m-09",
+          "action": "supersede",
+          "reason": "sleep replay candidate",
+          "before": "Orbit-7's spare sensor ships from the east depot in a foam case. Open the case on the bench, not on the floor; the foam sheds.",
+          "after": "Orbit-7's spare sensor ships from the east depot in a foam case. Superseded by m-10."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 1,
+        "supersede": 2
+      }
+    },
+    "m-11": {
+      "run_id": "prune-fixture-11",
+      "requested_id": "m-11",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-11",
+        "action": "archive",
+        "state_before": "tombstoned",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "The reading room closes early on the last Friday of the month for floor waxing. The side door stays open for returns.",
+        "after": "The reading room closes early on the last Friday of the month for floor waxing. The side door stays open for returns."
+      },
+      "candidates": [
+        {
+          "id": "m-12",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "Backups of the survey index go to the cold shelf on the first Monday. Label the spine with the quarter, not the date the copy was made.",
+          "after": "Backups of the survey index go to the cold shelf on the first Monday."
+        },
+        {
+          "id": "m-08",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "The archive room key lives with the building steward, not the front desk. The front desk keeps only the sign-out sheet.",
+          "after": "The archive room key lives with the building steward, not the front desk."
+        },
+        {
+          "id": "m-06",
+          "action": "redact",
+          "reason": "contradicts candidate",
+          "before": "Tin Roof invoice numbering restarts every quarter. The ledger keeps the old series under the previous prefix so a reprint never collides.",
+          "after": "Tin Roof invoice numbering restarts every quarter."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 3
+      }
+    },
+    "m-12": {
+      "run_id": "prune-fixture-12",
+      "requested_id": "m-12",
+      "mode": "fixture",
+      "endpoint": "/api/prune/preview",
+      "note": "the preview endpoint is absent in fixtures mode, so this is a saved payload and confirm stays disabled",
+      "target": {
+        "id": "m-12",
+        "action": "archive",
+        "state_before": "active",
+        "state_after": "archived",
+        "reason": "target of the cascade",
+        "before": "Backups of the survey index go to the cold shelf on the first Monday. Label the spine with the quarter, not the date the copy was made.",
+        "after": "Backups of the survey index go to the cold shelf on the first Monday. Label the spine with the quarter, not the date the copy was made."
+      },
+      "candidates": [
+        {
+          "id": "m-01",
+          "action": "supersede",
+          "reason": "sleep replay candidate",
+          "before": "Harborlight runs its nightly index at 03:40. Pruning stays in shadow until the proposal queue is reviewed by hand; nothing is retired on the night it is first suggested.",
+          "after": "Harborlight runs its nightly index at 03:40. Superseded by m-12."
+        },
+        {
+          "id": "m-02",
+          "action": "supersede",
+          "reason": "co used candidate",
+          "before": "The blue cabinet holds the scanned survey maps. The shelf copy is the one that gets used; the cabinet set is the fallback when a sheet is missing.",
+          "after": "The blue cabinet holds the scanned survey maps. Superseded by m-12."
+        },
+        {
+          "id": "m-06",
+          "action": "redact",
+          "reason": "co observed candidate",
+          "before": "Tin Roof invoice numbering restarts every quarter. The ledger keeps the old series under the previous prefix so a reprint never collides.",
+          "after": "Tin Roof invoice numbering restarts every quarter."
+        },
+        {
+          "id": "m-11",
+          "action": "redact",
+          "reason": "related candidate",
+          "before": "The reading room closes early on the last Friday of the month for floor waxing. The side door stays open for returns.",
+          "after": "The reading room closes early on the last Friday of the month for floor waxing."
+        }
+      ],
+      "counts": {
+        "archive": 1,
+        "redact": 2,
+        "supersede": 2
+      }
+    }
+  },
   "pulse": {
     "schema_version": 1,
     "observed_at": "2026-11-29T09:40:30Z",
