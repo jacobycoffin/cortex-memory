@@ -1,0 +1,6 @@
+
+:root{--bg:#0a0a0f;--panel:#101018;--panel2:#15151f;--line:#1e1e2a;--ink:#d7d7e0;--dim:#8a8a9c;
+--violet:#a78bfa;--violet-dim:#6d5bb8;--amber:#e0a458;--mono:ui-monospace,"SF Mono",Menlo,monospace}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--mono);-webkit-font-smoothing:antialiased}
+.hair{height:1px;background:var(--line)}
