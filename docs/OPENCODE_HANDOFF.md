@@ -26,7 +26,7 @@ Nothing is merged to `main`. Do not merge without Jacoby's explicit yes.
 2. **The Mac verifies.** Full suite: `ssh jacoby@100.67.184.127` → `~/work/cortex-memory`,
    `.venv/bin/python -m pytest tests/ -q -n 4`. Repo gate: `python3 scripts/check_repository.py`
    (it rejects absolute home paths in tracked files — derive from `HOME`).
-3. **Never write the live brain** at `/root/.hermes/cortex/cortex.db`. Read through a copy:
+3. **Never write the live brain** at `$HERMES_HOME/cortex/cortex.db` on the VPS. Read through a copy:
    `sqlite3 <live> ".backup /tmp/dev.db"`. A plain `cp` of a WAL database comes out corrupt.
 4. **Every new top-level module goes into `scripts/install_local.sh`** or the manifest test fails.
 5. **No secrets in tracked files, logs or screenshots.** Live memory text is private: when
@@ -47,7 +47,7 @@ opacity** — never by shading or blur. Reference: `design/app-sketches/`.
   reads a read-only snapshot, app window via Chromium `--app`.
 - **macOS:** `~/Cortex/server.py` (same UI, read-only DB), launchd `com.jacoby.cortex.app`
   with `KeepAlive`, bundle at `~/Applications/Cortex.app`.
-- **Brain:** VPS `/root/.hermes/cortex/cortex.db` (8,417 memories, 3,628 active, 14,117 edges).
+- **Brain:** VPS `$HERMES_HOME/cortex/cortex.db` (8,417 memories, 3,628 active, 14,117 edges).
 
 ## Known defects — this is the work
 

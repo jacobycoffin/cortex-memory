@@ -53,6 +53,9 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib.util
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Iterator, Sequence
@@ -108,11 +111,46 @@ def parse_mem_available_mb(meminfo_text: str) -> int | None:
     return None
 
 
+def _darwin_available_mb() -> int | None:
+    """Conservative available-memory estimate from macOS ``vm_stat``."""
+    try:
+        output = subprocess.run(
+            ["vm_stat"], capture_output=True, text=True, timeout=3, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    page_size = re.search(r"page size of (\d+) bytes", output)
+    if page_size is None:
+        return None
+    pages: dict[str, int] = {}
+    for line in output.splitlines():
+        match = re.match(r"\s*([^:]+):\s+(\d+)\.", line)
+        if match:
+            pages[match.group(1).strip()] = int(match.group(2))
+    available = sum(
+        pages.get(name, 0)
+        for name in ("Pages free", "Pages inactive", "Pages speculative")
+    )
+    if available <= 0:
+        return None
+    return int(available * int(page_size.group(1)) // (1024 * 1024))
+
+
 def read_mem_available_mb(path: str | Path = MEMINFO_PATH) -> int | None:
-    """Read and parse ``MemAvailable`` from *path*; ``None`` if unreadable."""
+    """Read and parse ``MemAvailable`` from *path*; ``None`` if unreadable.
+
+    Linux exposes ``MemAvailable`` in ``/proc/meminfo``. macOS has no procfs,
+    so fall back to ``vm_stat``; that keeps the safety gate usable on the
+    development machine instead of treating every run as low-memory.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
+        # Only the platform default may substitute another source. An explicit
+        # path that does not exist stays unreadable: callers use that to prove
+        # the safety gate fails closed.
+        if sys.platform == "darwin" and Path(path) == Path(MEMINFO_PATH):
+            return _darwin_available_mb()
         return None
     return parse_mem_available_mb(text)
 
