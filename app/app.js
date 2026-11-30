@@ -5,8 +5,6 @@
 
 "use strict";
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-const FRAME_MS = 374;
 const BRAIN_FRAMES = [
   "   ▄▄▄▄▄\n  █░░▄░▒█\n  █▒░▀░▄█\n   ▀▀▀▀▀",
   "   ▄▄▄▄▄\n  █░▄░▒░█\n  █░▀░▄░█\n   ▀▀▀▀▀",
@@ -26,6 +24,9 @@ const state = {
   thresholds: {},
   view: "constellation",
   selectedId: null,
+  hoverId: null,
+  projected: [],
+  sources: null,
   pinned: new Set(),
   query: "",
   active: 0,
@@ -45,16 +46,19 @@ const state = {
   },
 };
 
-/* Camera for the projected constellation. Only drag and wheel move it; at
-   rest it holds one orientation so the canvas is still when idle. */
-const camera = {
+/* Camera for the projected constellation. Only pointer, wheel, slider and
+   keyboard input move it. At rest it holds one orientation, so the canvas is
+   still and the page does no drawing work while idle. */
+const view = {
   yaw: -0.42,
-  pitch: 0.24,
-  zoom: 1,
-  vYaw: 0,
-  vPitch: 0,
-  timer: 0,
+  pitch: 0.22,
+  scale: 1,
+  panX: 0,
+  panY: 0,
+  width: 0,
+  height: 0,
   dragging: false,
+  suppressClickUntil: 0,
 };
 
 const el = {};
@@ -73,6 +77,11 @@ function cacheElements() {
   el.source = document.getElementById("source");
   el.graph = document.getElementById("graph");
   el.graphCaption = document.getElementById("graph-caption");
+  el.zoomIn = document.getElementById("zoom-in");
+  el.zoomOut = document.getElementById("zoom-out");
+  el.zoomFit = document.getElementById("zoom-fit");
+  el.zoomSlider = document.getElementById("zoom-slider");
+  el.lodState = document.getElementById("lod-state");
   el.rail = document.getElementById("rail");
   el.railCue = document.getElementById("rail-cue");
   el.railEmpty = document.getElementById("rail-empty");
@@ -91,6 +100,7 @@ function cacheElements() {
   el.pruneHint = document.getElementById("prune-hint");
   el.prunePanel = document.getElementById("prune-panel");
   el.pruneScrim = document.getElementById("prune-scrim");
+  el.pruneEyebrow = document.getElementById("prune-eyebrow");
   el.pruneTitle = document.getElementById("prune-title");
   el.pruneMode = document.getElementById("prune-mode");
   el.pruneLoading = document.getElementById("prune-loading");
@@ -105,6 +115,10 @@ function cacheElements() {
   el.pruneConfirm = document.getElementById("prune-confirm");
   el.pruneCancel = document.getElementById("prune-cancel");
   el.pruneVerify = document.getElementById("prune-verify");
+  el.pruneChecks = document.getElementById("prune-checks");
+  el.sourcesList = document.getElementById("sources-list");
+  el.sourcesNote = document.getElementById("sources-note");
+  el.sourcesSync = document.getElementById("sources-sync");
   el.glanceAsOf = document.getElementById("glance-asof");
   el.glanceNote = document.getElementById("glance-note");
 }
@@ -221,6 +235,8 @@ function normaliseSnapshots(raw) {
         title: title || "(untitled memory)",
         text: oneLine(memory.content || memory.display_title || ""),
         kind: String(memory.kind || "memory"),
+        cluster: String(memory.cluster || memory.kind || "other").toLowerCase(),
+        clusterLabel: String(memory.cluster_label || memory.cluster || memory.kind || "other").toUpperCase(),
         state: String(memory.state || "active"),
         used: num(memory.used_count),
         strength: num(memory.strength != null ? memory.strength : memory.importance),
@@ -233,13 +249,9 @@ function normaliseSnapshots(raw) {
         x: 0,
         y: 0,
         z: 0,
-        vx: 0,
-        vy: 0,
-        vz: 0,
         px: 0,
         py: 0,
         depth: 0.5,
-        size: 16,
       };
     }),
     edges: [],
@@ -261,6 +273,11 @@ function normaliseSnapshots(raw) {
   model.edges.forEach(function count(edge) {
     byId.get(edge.a).degree += 1;
     byId.get(edge.b).degree += 1;
+  });
+  model.nodeById = byId;
+  model.edges.forEach(function link(edge) {
+    edge.aNode = byId.get(edge.a);
+    edge.bNode = byId.get(edge.b);
   });
   return model;
 }
@@ -341,7 +358,7 @@ function computeMetrics(raw, model, asOfMs) {
     },
     queue: {
       value: fmtInt(num(stats.sleep_proposals)),
-      note: "proposals awaiting you",
+      note: "sleep proposals awaiting review",
       tone: "",
     },
     pruned: {
@@ -391,6 +408,9 @@ function setView(name, options) {
   if (next === "ask" && options && options.focus && el.input) {
     el.input.focus();
   }
+  if (next === "constellation") {
+    window.setTimeout(drawGraph, 0);
+  }
 }
 
 function renderSpark(pulse) {
@@ -412,6 +432,9 @@ function renderSpark(pulse) {
 }
 
 function memoryCount(pulse, raw) {
+  if (raw && raw.stats && typeof raw.stats.memories === "number") {
+    return raw.stats.memories;
+  }
   const status = pulse && pulse.status ? pulse.status : null;
   const counts = status && status.memories ? status.memories : null;
   if (counts) {
@@ -427,152 +450,159 @@ function memoryCount(pulse, raw) {
 }
 
 /* ---- constellation ----------------------------------------------------- */
+/* The layout is deterministic and computed once per data load. There is no
+   force simulation and no animation loop: pointer/keyboard input draws, and
+   the canvas is still while the app is idle. */
+
+const PERSPECTIVE = 2.9;
+const MIN_CLUSTER_NODES = 30;
+const CLUSTER_LABEL_FALLBACK = {
+  semantic: "SEMANTIC",
+  procedure: "PROCEDURE",
+  preference: "PREFERENCE",
+  episode: "EPISODE",
+  operational: "OPERATIONAL",
+  decision: "DECISION",
+  prospective: "PROSPECTIVE",
+  identity: "IDENTITY",
+  other: "OTHER",
+};
+
+function safeCluster(node) {
+  return String(node.cluster || node.kind || "other").toLowerCase();
+}
+
+function glyphFor(degree, depth) {
+  const density = Math.round(((num(degree) || 0) / 14) * 1.6 + depth * 1.6);
+  return SPARK_GLYPHS[clamp(density, 0, 4)];
+}
+
+function clusterLabelFor(key, node) {
+  if (node && node.clusterLabel) return node.clusterLabel;
+  const fallback = CLUSTER_LABEL_FALLBACK[key] || key.toUpperCase();
+  return fallback.replace(/[^A-Z0-9 _-]/g, "").slice(0, 24) || "OTHER";
+}
 
 function layout(model) {
   const nodes = model.memories;
   if (!nodes.length) {
-    model.center = { x: 0, y: 0, z: 0 };
-    model.radius = 1;
-    model.viewBox = { x: 0, y: 0, w: 1000, h: 620 };
+    model.clusters = [];
+    model.clusterEdges = [];
+    model.fitScale = 1;
     return;
   }
-  const random = mulberry32(0x5eed);
-  const golden = Math.PI * (3 - Math.sqrt(5));
+  const groups = new Map();
+  nodes.forEach(function group(node) {
+    const key = safeCluster(node);
+    if (!groups.has(key)) {
+      groups.set(key, { key: key, label: clusterLabelFor(key, node), nodes: [] });
+    }
+    groups.get(key).nodes.push(node);
+  });
 
-  /* A deterministic spherical seed: golden-angle rings around the y axis, so
-     the same fixture set always settles into the same constellation. */
-  nodes.forEach(function seed(node, index) {
-    const y = 1 - ((index + 0.5) * 2) / nodes.length;
+  /* Very small tail clusters become OTHER so the default view has legible
+     labels instead of a crowd of one- and two-node names. Fixture sets stay
+     untouched: their whole point is to show every kind. */
+  let list = Array.from(groups.values());
+  if (nodes.length >= 200 && list.length > 13) {
+    const big = list.filter(function big(group) { return group.nodes.length >= MIN_CLUSTER_NODES; });
+    const small = list.filter(function small(group) { return group.nodes.length < MIN_CLUSTER_NODES; });
+    if (small.length) {
+      const existing = list.find(function find(group) { return group.key === "other"; });
+      const other = existing || { key: "other", label: "OTHER", nodes: [] };
+      small.forEach(function merge(group) {
+        if (group !== other) other.nodes.push.apply(other.nodes, group.nodes);
+      });
+      other.nodes.forEach(function tag(node) { node.cluster = "other"; });
+      list = big.filter(function keep(group) { return group !== other; }).concat([other]);
+    }
+  }
+  list.sort(function order(a, b) {
+    return b.nodes.length - a.nodes.length || a.key.localeCompare(b.key);
+  });
+
+  const count = list.length;
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  const largest = Math.max(1, list[0].nodes.length);
+  list.forEach(function place(group, index) {
+    const y = count === 1 ? 0 : 1 - ((index + 0.5) * 2) / count;
     const ring = Math.sqrt(Math.max(0, 1 - y * y));
     const theta = golden * index;
-    const radius = 190 + random() * 70;
-    node.x = Math.cos(theta) * ring * radius;
-    node.y = y * radius * 0.82;
-    node.z = Math.sin(theta) * ring * radius;
-    node.vx = 0;
-    node.vy = 0;
-    node.vz = 0;
+    const orbit = 0.64;
+    group.cx = Math.cos(theta) * ring * orbit;
+    group.cy = y * orbit * 0.94;
+    group.cz = Math.sin(theta) * ring * orbit;
+    group.radius = 0.065 + 0.16 * Math.sqrt(group.nodes.length / largest);
+    group.nodes.forEach(function placeNode(node, position) {
+      const t = (position + 0.5) / group.nodes.length;
+      const spread = group.radius * Math.cbrt(t);
+      const ny = 1 - ((position + 0.5) * 2) / group.nodes.length;
+      const nr = Math.sqrt(Math.max(0, 1 - ny * ny));
+      const nt = golden * position;
+      node.x = group.cx + Math.cos(nt) * nr * spread;
+      node.y = group.cy + ny * spread * 0.9;
+      node.z = group.cz + Math.sin(nt) * nr * spread;
+    });
+  });
+
+  model.clusters = list.map(function summary(group) {
+    return {
+      key: group.key,
+      label: group.label,
+      count: group.nodes.length,
+      cx: group.cx,
+      cy: group.cy,
+      cz: group.cz,
+      radius: group.radius,
+      px: 0,
+      py: 0,
+      depth: 0.5,
+      screenR: 24,
+    };
   });
 
   const byId = new Map();
   nodes.forEach(function index(node) { byId.set(node.id, node); });
-  const springs = model.edges.map(function pair(edge) {
-    return { a: byId.get(edge.a), b: byId.get(edge.b), weight: edge.weight };
-  });
-
-  const steps = 520;
-  for (let step = 0; step < steps; step += 1) {
-    const cooling = 1 - step / steps;
-
-    for (let i = 0; i < nodes.length; i += 1) {
-      for (let j = i + 1; j < nodes.length; j += 1) {
-        const a = nodes[i];
-        const b = nodes[j];
-        let dx = a.x - b.x;
-        let dy = a.y - b.y;
-        let dz = a.z - b.z;
-        let dist2 = dx * dx + dy * dy + dz * dz;
-        if (dist2 < 1) { dx = 0.7; dy = 0.7; dz = 0.4; dist2 = 1; }
-        const force = (11000 * cooling) / dist2;
-        const dist = Math.sqrt(dist2);
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        const fz = (dz / dist) * force;
-        a.vx += fx; a.vy += fy; a.vz += fz;
-        b.vx -= fx; b.vy -= fy; b.vz -= fz;
-      }
-    }
-
-    springs.forEach(function pull(spring) {
-      const a = spring.a;
-      const b = spring.b;
-      if (!a || !b) return;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dz = b.z - a.z;
-      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
-      const rest = 165;
-      const force = (dist - rest) * 0.012 * (0.4 + spring.weight) * cooling;
-      const fx = (dx / dist) * force;
-      const fy = (dy / dist) * force;
-      const fz = (dz / dist) * force;
-      a.vx += fx; a.vy += fy; a.vz += fz;
-      b.vx -= fx; b.vy -= fy; b.vz -= fz;
+  const clusterOf = new Map();
+  model.clusters.forEach(function mapCluster(cluster) {
+    nodes.forEach(function tag(node) {
+      if (safeCluster(node) === cluster.key) clusterOf.set(node.id, cluster);
     });
-
-    nodes.forEach(function settle(node) {
-      node.vx += -node.x * 0.0025 * cooling;
-      node.vy += -node.y * 0.0032 * cooling;
-      node.vz += -node.z * 0.0025 * cooling;
-      node.vx *= 0.87;
-      node.vy *= 0.87;
-      node.vz *= 0.87;
-      node.x += node.vx;
-      node.y += node.vy;
-      node.z += node.vz;
-    });
-  }
-
-  /* Frames must not overlap, so run one deterministic 3D separation pass
-     before projecting. Then freeze: no simulation runs after this. */
-  for (let pass = 0; pass < 4; pass += 1) {
-    for (let i = 0; i < nodes.length; i += 1) {
-      for (let j = i + 1; j < nodes.length; j += 1) {
-        const a = nodes[i];
-        const b = nodes[j];
-        const dx = a.x - b.x;
-        const dy = a.y - b.y;
-        const dz = a.z - b.z;
-        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
-        if (dist < 74) {
-          const push = (74 - dist) / 2;
-          const ux = dx / dist;
-          const uy = dy / dist;
-          const uz = dz / dist;
-          a.x += ux * push; a.y += uy * push; a.z += uz * push;
-          b.x -= ux * push; b.y -= uy * push; b.z -= uz * push;
-        }
-      }
-    }
-  }
-
-  /* Normalise to a unit sphere so projection math is independent of how many
-     memories happened to arrive. Force layouts flatten along one axis; lift y
-     back to the same extent as x/z so the cloud reads volumetric, not a disc. */
-  let cx = 0; let cy = 0; let cz = 0;
-  nodes.forEach(function sum(node) { cx += node.x; cy += node.y; cz += node.z; });
-  cx /= nodes.length; cy /= nodes.length; cz /= nodes.length;
-  let maxXZ = 1; let maxY = 1;
-  nodes.forEach(function centre(node) {
-    node.x -= cx; node.y -= cy; node.z -= cz;
-    maxXZ = Math.max(maxXZ, Math.abs(node.x), Math.abs(node.z));
-    maxY = Math.max(maxY, Math.abs(node.y));
   });
-  const lift = clamp(maxXZ / maxY, 1, 1.8);
-  let maxR = 1;
-  nodes.forEach(function liftY(node) {
-    node.y *= lift;
-    maxR = Math.max(maxR, Math.sqrt(node.x * node.x + node.y * node.y + node.z * node.z));
+  const pairCounts = new Map();
+  model.edges.forEach(function countPair(edge) {
+    const a = byId.get(edge.a);
+    const b = byId.get(edge.b);
+    if (!a || !b) return;
+    const ca = clusterOf.get(a.id);
+    const cb = clusterOf.get(b.id);
+    if (!ca || !cb || ca.key === cb.key) return;
+    const first = ca.key < cb.key ? ca.key : cb.key;
+    const second = ca.key < cb.key ? cb.key : ca.key;
+    const key = first + "\u0000" + second;
+    pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
   });
-  nodes.forEach(function unit(node) {
-    node.x /= maxR; node.y /= maxR; node.z /= maxR;
-  });
-
-  model.center = { x: 0, y: 0, z: 0 };
-  model.radius = 1;
-  model.viewBox = { x: 0, y: 0, w: 1000, h: 620 };
+  const byKey = new Map();
+  model.clusters.forEach(function index(cluster) { byKey.set(cluster.key, cluster); });
+  model.clusterEdges = Array.from(pairCounts.entries()).map(function pair(entry) {
+    const parts = entry[0].split("\u0000");
+    return { a: byKey.get(parts[0]), b: byKey.get(parts[1]), count: entry[1] };
+  }).filter(function valid(item) { return item.a && item.b; });
+  model.topNodes = nodes.slice().sort(function byDegree(a, b) {
+    return b.degree - a.degree;
+  }).slice(0, 12);
+  model.fitScale = 1;
 }
 
-/* Perspective projection. Depth is the only thing that scales a node: nearer
-   means a larger frame, a denser glyph and an edge that reads brighter. */
-const PERSPECTIVE = 2.6;
-
-function projectNodes(model) {
-  const cy = Math.cos(camera.yaw);
-  const sy = Math.sin(camera.yaw);
-  const cp = Math.cos(camera.pitch);
-  const sp = Math.sin(camera.pitch);
-  const spread = 350 * camera.zoom;
+function project(model) {
+  const width = view.width || 1;
+  const height = view.height || 1;
+  const cy = Math.cos(view.yaw);
+  const sy = Math.sin(view.yaw);
+  const cp = Math.cos(view.pitch);
+  const sp = Math.sin(view.pitch);
+  const unit = Math.min(width, height) * 0.40;
+  const base = unit * view.scale;
 
   let near = -Infinity;
   let far = Infinity;
@@ -587,297 +617,508 @@ function projectNodes(model) {
     far = Math.min(far, node.persp);
   });
   const span = Math.max(0.0001, near - far);
-
-  model.memories.forEach(function project(node) {
-    node.px = 500 + node.rotX * spread * node.persp;
-    node.py = 310 + node.rotY * spread * node.persp * 0.78;
+  model.memories.forEach(function place(node) {
+    node.px = width / 2 + node.rotX * base * node.persp + view.panX;
+    node.py = height / 2 + node.rotY * base * node.persp * 0.94 + view.panY;
     node.depth = clamp((node.persp - far) / span, 0, 1);
-    node.size = (22 + node.depth * 34) * (0.88 + camera.zoom * 0.12);
+  });
+  (model.clusters || []).forEach(function placeCluster(cluster) {
+    const z1 = -cluster.cz * sy + cluster.cx * cy;
+    const y1 = cluster.cy * cp - z1 * sp;
+    const z2 = cluster.cy * sp + z1 * cp;
+    const persp = PERSPECTIVE / (PERSPECTIVE + z2);
+    cluster.px = width / 2 + (cluster.cx * cy + cluster.cz * sy) * base * persp + view.panX;
+    cluster.py = height / 2 + y1 * base * persp * 0.94 + view.panY;
+    cluster.depth = clamp((persp - far) / span, 0, 1);
+    cluster.screenR = Math.max(12, cluster.radius * base * persp);
   });
 }
 
-function glyphFor(degree, depth) {
-  const density = Math.round(((num(degree) || 0) / 6) * 1.8 + depth * 3);
-  return SPARK_GLYPHS[clamp(density, 0, 4)];
+function zoomRatio() {
+  return view.scale / Math.max(0.0001, state.model.fitScale || 1);
 }
 
-function buildGraph() {
-  const svg = el.graph;
+function levelOfDetail() {
+  const ratio = zoomRatio();
+  if (ratio < 1.9) return "clusters";
+  if (ratio < 3.6) return "mixed";
+  return "nodes";
+}
+
+function graphBounds(model) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  model.memories.forEach(function include(node) {
+    minX = Math.min(minX, node.px);
+    minY = Math.min(minY, node.py);
+    maxX = Math.max(maxX, node.px);
+    maxY = Math.max(maxY, node.py);
+  });
+  if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 1, maxY: 1 };
+  return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
+}
+
+function fitView() {
   const model = state.model;
-  svg.textContent = "";
-  model.edgeEls = [];
-  model.nodeEls = new Map();
-
-  model.edges.forEach(function drawEdge(edge) {
-    const line = document.createElementNS(SVG_NS, "line");
-    line.setAttribute("class", "edge");
-    line.dataset.a = edge.a;
-    line.dataset.b = edge.b;
-    svg.appendChild(line);
-    model.edgeEls.push({ el: line, edge: edge });
-  });
-
-  model.memories.forEach(function drawNode(node) {
-    const group = document.createElementNS(SVG_NS, "g");
-    group.setAttribute("class", "node");
-    group.setAttribute("data-id", node.id);
-    group.setAttribute("tabindex", "0");
-    group.setAttribute("role", "button");
-    group.setAttribute(
-      "aria-label",
-      node.title + " · relevance " + fmtScore(node.relevance) + " · " + node.degree + " edges"
-    );
-    const tooltip = document.createElementNS(SVG_NS, "title");
-    tooltip.textContent = node.title;
-    group.appendChild(tooltip);
-
-    const hit = document.createElementNS(SVG_NS, "circle");
-    hit.setAttribute("class", "node-hit");
-    hit.setAttribute("cx", "0");
-    hit.setAttribute("cy", "0");
-    group.appendChild(hit);
-
-    const ring = document.createElementNS(SVG_NS, "rect");
-    ring.setAttribute("class", "node-ring");
-    ring.setAttribute("rx", "2");
-    group.appendChild(ring);
-
-    const frame = document.createElementNS(SVG_NS, "rect");
-    frame.setAttribute("class", "node-frame");
-    frame.setAttribute("rx", "1");
-    group.appendChild(frame);
-
-    const glyph = document.createElementNS(SVG_NS, "text");
-    glyph.setAttribute("class", "node-glyph");
-    glyph.setAttribute("x", "0");
-    glyph.setAttribute("y", "0");
-    group.appendChild(glyph);
-
-    const pin = document.createElementNS(SVG_NS, "text");
-    pin.setAttribute("class", "pin-mark");
-    pin.setAttribute("x", "0");
-    pin.textContent = "●";
-    group.appendChild(pin);
-
-    group.addEventListener("click", function click() {
-      if (performance.now() < state.suppressClickUntil) return;
-      select(node.id);
-    });
-    group.addEventListener("keydown", function key(event) {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        select(node.id);
-      }
-    });
-    svg.appendChild(group);
-
-    node.groupEl = group;
-    node.hitEl = hit;
-    node.ringEl = ring;
-    node.frameEl = frame;
-    node.glyphEl = glyph;
-    node.pinEl = pin;
-    model.nodeEls.set(node.id, group);
-  });
+  if (!model.memories.length) return;
+  view.scale = 1;
+  view.panX = 0;
+  view.panY = 0;
+  project(model);
+  let bounds = graphBounds(model);
+  const pad = 52;
+  const usableW = Math.max(1, view.width - pad * 2);
+  const usableH = Math.max(1, view.height - pad * 2);
+  const spanX = Math.max(1, bounds.maxX - bounds.minX);
+  const spanY = Math.max(1, bounds.maxY - bounds.minY);
+  view.scale = clamp(Math.min(usableW / spanX, usableH / spanY), 0.4, 10);
+  project(model);
+  bounds = graphBounds(model);
+  view.panX += (view.width - (bounds.minX + bounds.maxX)) / 2;
+  view.panY += (view.height - (bounds.minY + bounds.maxY)) / 2;
+  project(model);
+  model.fitScale = view.scale;
+  updateZoomControls();
+  drawGraph();
 }
 
-function paintGraph() {
-  const svg = el.graph;
-  const model = state.model;
-  if (!svg || !model.memories.length) return;
-  projectNodes(model);
-
-  const byId = new Map();
-  model.memories.forEach(function index(node) { byId.set(node.id, node); });
-  const selected = state.selectedId;
-
-  model.edgeEls.forEach(function paintEdge(record) {
-    const a = byId.get(record.edge.a);
-    const b = byId.get(record.edge.b);
-    if (!a || !b) return;
-    const line = record.el;
-    const hot = Boolean(selected) && (record.edge.a === selected || record.edge.b === selected);
-    line.setAttribute("x1", a.px.toFixed(1));
-    line.setAttribute("y1", a.py.toFixed(1));
-    line.setAttribute("x2", b.px.toFixed(1));
-    line.setAttribute("y2", b.py.toFixed(1));
-    line.setAttribute("stroke-opacity", hot ? "1" : (0.3 + ((a.depth + b.depth) / 2) * 0.6).toFixed(3));
-    line.classList.toggle("hot", hot);
-  });
-
-  /* Draw far nodes first so a near frame always wins the overlap. */
-  const ordered = model.memories.slice().sort(function byDepth(a, b) {
-    return a.depth - b.depth;
-  });
-  ordered.forEach(function paintNode(node) {
-    const group = node.groupEl;
-    if (!group) return;
-    const hot = node.id === selected || state.pinned.has(node.id);
-    const size = node.size;
-    const half = size / 2;
-
-    group.setAttribute("transform", "translate(" + node.px.toFixed(1) + " " + node.py.toFixed(1) + ")");
-    group.setAttribute("opacity", (hot ? 1 : 0.74 + node.depth * 0.26).toFixed(3));
-
-    node.hitEl.setAttribute("r", String(Math.max(18, size * 0.72)));
-    node.frameEl.setAttribute("x", (-half).toFixed(1));
-    node.frameEl.setAttribute("y", (-half).toFixed(1));
-    node.frameEl.setAttribute("width", size.toFixed(1));
-    node.frameEl.setAttribute("height", size.toFixed(1));
-    node.frameEl.setAttribute("stroke-opacity", (0.85 + node.depth * 0.15).toFixed(3));
-
-    node.ringEl.setAttribute("x", (-half - 5).toFixed(1));
-    node.ringEl.setAttribute("y", (-half - 5).toFixed(1));
-    node.ringEl.setAttribute("width", (size + 10).toFixed(1));
-    node.ringEl.setAttribute("height", (size + 10).toFixed(1));
-
-    node.glyphEl.setAttribute("font-size", (size * 0.58).toFixed(1));
-    node.glyphEl.textContent = glyphFor(node.degree, node.depth);
-    node.pinEl.setAttribute("y", (-half - 4).toFixed(1));
-
-    svg.appendChild(group);
-  });
-
-  el.graphCaption.textContent =
-    "constellation · " + model.memories.length + " nodes · " + model.edges.length + " edges · depth by size";
-}
-
-function renderGraph() {
-  const svg = el.graph;
-  if (!svg) return;
-  layout(state.model);
-  if (state.model.viewBox) {
-    const box = state.model.viewBox;
-    svg.setAttribute("viewBox", [box.x, box.y, box.w, box.h].map(function round(n) { return Math.round(n); }).join(" "));
+function setZoomRatio(ratio, focusX, focusY) {
+  const target = clamp(ratio, 1, 8) * (state.model.fitScale || 1);
+  const previous = view.scale || target;
+  const factor = target / previous;
+  if (Number.isFinite(focusX) && Number.isFinite(focusY)) {
+    view.panX = focusX - (focusX - view.panX) * factor;
+    view.panY = focusY - (focusY - view.panY) * factor;
   }
-  camera.yaw = -0.42;
-  camera.pitch = 0.24;
-  camera.zoom = 1;
-  buildGraph();
-  paintGraph();
-  paintGraphSelection();
+  view.scale = target;
+  updateZoomControls();
+  drawGraph();
 }
 
-/* ---- orbit ------------------------------------------------------------- */
+function updateZoomControls() {
+  const ratio = clamp(zoomRatio(), 1, 8);
+  if (el.zoomSlider) el.zoomSlider.value = ratio.toFixed(1);
+}
 
-function settleOrbit() {
-  if (camera.timer) return;
-  const tick = function settleFrame() {
-    camera.yaw += camera.vYaw * 0.016;
-    camera.pitch = clamp(camera.pitch + camera.vPitch * 0.016, -1.15, 1.15);
-    camera.vYaw *= 0.9;
-    camera.vPitch *= 0.9;
-    paintGraph();
-    if (Math.abs(camera.vYaw) > 0.0004 || Math.abs(camera.vPitch) > 0.0004) {
-      camera.timer = window.setTimeout(settleFrame, 16);
-    } else {
-      camera.timer = 0;
-      camera.vYaw = 0;
-      camera.vPitch = 0;
+function drawEdges(ctx, lod) {
+  const model = state.model;
+  const selected = state.selectedId;
+  if (lod === "clusters") {
+    const strongest = Math.max(1, ...model.clusterEdges.map(function count(item) { return item.count; }));
+    model.clusterEdges.forEach(function draw(item) {
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(124,124,150," + (0.06 + (item.count / strongest) * 0.22).toFixed(3) + ")";
+      ctx.lineWidth = 0.6 + (item.count / strongest) * 1.2;
+      ctx.moveTo(item.a.px, item.a.py);
+      ctx.lineTo(item.b.px, item.b.py);
+      ctx.stroke();
+    });
+    return;
+  }
+  const margin = 80;
+  const cap = lod === "nodes" ? 900 : 1800;
+  let eligible = 0;
+  model.edges.forEach(function count(edge) {
+    const a = edge.aNode;
+    const b = edge.bNode;
+    if (!a || !b) return;
+    if ((a.px < -margin && b.px < -margin) || (a.px > view.width + margin && b.px > view.width + margin)) return;
+    if ((a.py < -margin && b.py < -margin) || (a.py > view.height + margin && b.py > view.height + margin)) return;
+    const hot = Boolean(selected) && (edge.a === selected || edge.b === selected);
+    if (lod === "mixed" && !hot && Math.min(a.depth, b.depth) < 0.18) return;
+    eligible += 1;
+  });
+  const step = Math.max(1, Math.ceil(eligible / cap));
+  const buckets = 6;
+  const span = 0.22;
+
+  /* Batch hairlines into a handful of depth buckets and stroke each bucket
+     once. Thousands of one-line strokes flush the canvas on every frame; six
+     paths keep the frame budget and still encode depth as opacity. */
+  ctx.strokeStyle = "#7c7c96";
+  ctx.lineWidth = 0.7;
+  for (let bucket = 0; bucket < buckets; bucket += 1) {
+    ctx.beginPath();
+    let seen = 0;
+    model.edges.forEach(function add(edge) {
+      const a = edge.aNode;
+      const b = edge.bNode;
+      if (!a || !b) return;
+      if ((a.px < -margin && b.px < -margin) || (a.px > view.width + margin && b.px > view.width + margin)) return;
+      if ((a.py < -margin && b.py < -margin) || (a.py > view.height + margin && b.py > view.height + margin)) return;
+      if (Boolean(selected) && (edge.a === selected || edge.b === selected)) return;
+      if (lod === "mixed" && Math.min(a.depth, b.depth) < 0.18) return;
+      seen += 1;
+      if (seen % step !== 0) return;
+      const depth = (a.depth + b.depth) / 2;
+      const index = Math.min(buckets - 1, Math.floor(depth * buckets));
+      if (index !== bucket) return;
+      ctx.moveTo(a.px, a.py);
+      ctx.lineTo(b.px, b.py);
+    });
+    ctx.globalAlpha = 0.08 + ((bucket + 0.5) / buckets) * span;
+    ctx.stroke();
+  }
+
+  if (selected) {
+    ctx.beginPath();
+    let any = false;
+    model.edges.forEach(function add(edge) {
+      if (edge.a !== selected && edge.b !== selected) return;
+      const a = edge.aNode;
+      const b = edge.bNode;
+      if (!a || !b) return;
+      any = true;
+      ctx.moveTo(a.px, a.py);
+      ctx.lineTo(b.px, b.py);
+    });
+    if (any) {
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = "#a78bfa";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
     }
-  };
-  camera.timer = window.setTimeout(tick, 16);
+  }
+  ctx.globalAlpha = 1;
 }
 
-function bindOrbit() {
-  const svg = el.graph;
-  if (!svg) return;
+function drawClusters(ctx, lod) {
+  if (lod === "nodes") return;
+  ctx.save();
+  ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+
+  const visible = [];
+  state.model.clusters.forEach(function collect(cluster) {
+    const radius = Math.max(18, Math.min(150, cluster.screenR));
+    if (cluster.px < -radius * 2 || cluster.px > view.width + radius * 2) return;
+    if (cluster.py < -radius * 2 || cluster.py > view.height + radius * 2) return;
+    visible.push({ cluster: cluster, radius: radius });
+  });
+
+  if (lod === "clusters") {
+    visible.forEach(function circle(item) {
+      ctx.beginPath();
+      ctx.setLineDash([1, 5]);
+      ctx.strokeStyle = "rgba(124,124,150,0.22)";
+      ctx.lineWidth = 1;
+      ctx.arc(item.cluster.px, item.cluster.py, item.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    });
+  }
+
+  const placed = [];
+  const ordered = visible.slice().sort(function byCount(a, b) {
+    return b.cluster.count - a.cluster.count;
+  }).slice(0, lod === "clusters" ? 18 : 8);
+  ctx.lineJoin = "round";
+  ordered.forEach(function label(item) {
+    const cluster = item.cluster;
+    const text = cluster.label + " · " + cluster.count;
+    const width = ctx.measureText(text).width;
+    const height = 12;
+    const candidates = [0, -15, 15, -30, 30, -45, 45].map(function offset(shift) {
+      return {
+        x: clamp(cluster.px - width / 2, 4, view.width - width - 4),
+        y: clamp(cluster.py + shift - height / 2, 8, view.height - 10),
+        width: width,
+        height: height,
+      };
+    });
+    let chosen = null;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const box = candidates[index];
+      const hit = placed.some(function overlap(other) {
+        return box.x < other.x + other.width + 8
+          && box.x + box.width + 8 > other.x
+          && box.y < other.y + other.height + 4
+          && box.y + box.height + 4 > other.y;
+      });
+      if (!hit) { chosen = box; break; }
+    }
+    chosen = chosen || candidates[candidates.length - 1];
+    placed.push(chosen);
+    /* A near-black halo keeps the label legible over the dot field without a
+       card, fill, or shadow. */
+    ctx.strokeStyle = "rgba(10,10,15,0.92)";
+    ctx.lineWidth = 3;
+    ctx.strokeText(text, chosen.x, chosen.y + height / 2);
+    ctx.fillStyle = lod === "clusters" ? "rgba(215,215,224,0.82)" : "rgba(215,215,224,0.52)";
+    ctx.fillText(text, chosen.x, chosen.y + height / 2);
+  });
+  ctx.restore();
+}
+
+function drawNodes(ctx, lod) {
+  const model = state.model;
+  const selected = state.selectedId;
+  const hovered = state.hoverId;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  if (lod === "nodes") {
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  }
+  model.memories.forEach(function draw(node) {
+    const radius = 1 + node.depth * 2.4;
+    if (node.px < -16 || node.px > view.width + 16 || node.py < -16 || node.py > view.height + 16) return;
+    const hot = node.id === selected || node.id === hovered;
+    const pinned = state.pinned.has(node.id);
+    if (lod === "clusters") {
+      ctx.fillStyle = hot || pinned ? "#a78bfa" : "#9696b4";
+      ctx.globalAlpha = hot || pinned ? 0.95 : 0.18 + node.depth * 0.30;
+      ctx.fillRect(node.px - radius / 2, node.py - radius / 2, radius, radius);
+      if (hot || pinned) {
+        ctx.strokeStyle = "#e9e4ff";
+        ctx.globalAlpha = 0.9;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(node.px - 4.5, node.py - 4.5, 9, 9);
+      }
+      return;
+    }
+    const size = lod === "mixed" ? 2 + node.depth * 2 : 10 + node.depth * 3;
+    ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#d7d7e0");
+    ctx.globalAlpha = hot ? 1 : 0.35 + node.depth * 0.50;
+    if (lod === "mixed") {
+      ctx.fillRect(node.px - size / 2, node.py - size / 2, size, size);
+    } else {
+      ctx.fillText(glyphFor(node.degree, node.depth), node.px, node.py);
+    }
+    if (hot || pinned) {
+      ctx.strokeStyle = hot ? "#ffffff" : "#a78bfa";
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(node.px - size * 0.62, node.py - size * 0.68, size * 1.24, size * 1.32);
+      if (pinned && lod === "nodes") {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#a78bfa";
+        ctx.font = '7px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        ctx.fillText("●", node.px, node.py - size * 1.05);
+        ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      }
+    }
+  });
+  ctx.globalAlpha = 1;
+  if (lod === "nodes") {
+    const labelNodes = (model.topNodes || []).slice();
+    [selected, hovered].forEach(function add(id) {
+      if (!id) return;
+      const node = model.nodeById ? model.nodeById.get(id) : null;
+      if (node && labelNodes.indexOf(node) === -1) labelNodes.push(node);
+    });
+    ctx.textAlign = "left";
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    labelNodes.forEach(function draw(node) {
+      const text = oneLine(node.title).slice(0, 42);
+      if (!text) return;
+      ctx.fillStyle = node.id === selected ? "rgba(233,228,255,0.95)" : "rgba(215,215,224,0.72)";
+      ctx.fillText(text, node.px + 10, node.py - 8);
+    });
+  }
+}
+
+function updateGraphCaption(lod) {
+  if (!el.graphCaption) return;
+  const model = state.model;
+  const clusters = model.clusters || [];
+  const caption = "constellation · " + model.memories.length
+    + " nodes · " + model.edges.length + " edges · clusters " + clusters.length;
+  if (el.graphCaption.textContent !== caption) el.graphCaption.textContent = caption;
+  if (el.lodState && el.lodState.textContent !== "lod: " + lod) {
+    el.lodState.textContent = "lod: " + lod;
+  }
+}
+
+function drawGraph() {
+  const canvas = el.graph;
+  if (!canvas) return;
+  const model = state.model;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const pixelW = Math.max(1, Math.round(rect.width * dpr));
+  const pixelH = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== pixelW || canvas.height !== pixelH) {
+    canvas.width = pixelW;
+    canvas.height = pixelH;
+  }
+  view.width = rect.width;
+  view.height = rect.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  if (!model.memories.length || !model.clusters) {
+    updateGraphCaption("clusters");
+    return;
+  }
+  project(model);
+  const lod = levelOfDetail();
+  drawEdges(ctx, lod);
+  drawClusters(ctx, lod);
+  drawNodes(ctx, lod);
+  updateGraphCaption(lod);
+  state.projected = model.memories;
+}
+
+function canvasPoint(event) {
+  const rect = el.graph.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function hitTest(x, y) {
+  const lod = levelOfDetail();
+  if (lod === "clusters") {
+    let found = null;
+    state.model.clusters.forEach(function candidate(cluster) {
+      const radius = Math.max(24, Math.min(150, cluster.screenR));
+      const distance = Math.hypot(x - cluster.px, y - cluster.py);
+      if (distance <= radius && (!found || cluster.depth > found.depth)) found = cluster;
+    });
+    return found ? { cluster: found } : null;
+  }
+  let best = null;
+  let bestDistance = 16;
+  state.model.memories.forEach(function candidate(node) {
+    const distance = Math.hypot(x - node.px, y - node.py);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = node;
+    }
+  });
+  return best ? { node: best } : null;
+}
+
+function bindCanvas() {
+  const canvas = el.graph;
+  if (!canvas) return;
   let drag = null;
 
-  svg.addEventListener("pointerdown", function down(event) {
+  canvas.addEventListener("pointerdown", function down(event) {
     if (event.button !== 0) return;
     drag = {
       x: event.clientX,
       y: event.clientY,
-      yaw: camera.yaw,
-      pitch: camera.pitch,
-      lastX: event.clientX,
-      lastY: event.clientY,
-      lastT: performance.now(),
+      yaw: view.yaw,
+      pitch: view.pitch,
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: false,
     };
-    camera.vYaw = 0;
-    camera.vPitch = 0;
-    camera.dragging = false;
-
-    function move(moveEvent) {
-      if (!drag) return;
-      const dx = moveEvent.clientX - drag.x;
-      const dy = moveEvent.clientY - drag.y;
-      if (!camera.dragging && Math.abs(dx) + Math.abs(dy) > 3) {
-        camera.dragging = true;
-        svg.classList.add("dragging");
-      }
-      if (!camera.dragging) return;
-      const now = performance.now();
-      const dt = Math.max(1, now - drag.lastT);
-      const yaw = drag.yaw + dx * 0.008;
-      const pitch = clamp(drag.pitch + dy * 0.006, -1.15, 1.15);
-      camera.vYaw = ((yaw - camera.yaw) / dt) * 1.6;
-      camera.vPitch = ((pitch - camera.pitch) / dt) * 1.6;
-      camera.yaw = yaw;
-      camera.pitch = pitch;
-      drag.lastT = now;
-      paintGraph();
-    }
-
-    function up() {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      const moved = camera.dragging;
-      camera.dragging = false;
-      svg.classList.remove("dragging");
-      if (moved) {
-        state.suppressClickUntil = performance.now() + 260;
-        if (Math.abs(camera.vYaw) > 0.0004 || Math.abs(camera.vPitch) > 0.0004) settleOrbit();
-      } else {
-        camera.vYaw = 0;
-        camera.vPitch = 0;
-      }
-      drag = null;
-    }
-
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    canvas.setPointerCapture(event.pointerId);
   });
 
-  svg.addEventListener("wheel", function wheel(event) {
+  canvas.addEventListener("pointermove", function move(event) {
+    if (drag) {
+      const dx = event.clientX - drag.x;
+      const dy = event.clientY - drag.y;
+      if (!drag.moved && Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) > 3) {
+        drag.moved = true;
+        view.dragging = true;
+        canvas.classList.add("dragging");
+      }
+      if (!drag.moved) return;
+      view.yaw = drag.yaw + (event.clientX - drag.startX) * 0.008;
+      view.pitch = clamp(drag.pitch + (event.clientY - drag.startY) * 0.006, -1.12, 1.12);
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      drawGraph();
+      return;
+    }
+    const point = canvasPoint(event);
+    const hit = hitTest(point.x, point.y);
+    const next = hit && hit.node ? hit.node.id : null;
+    if (next !== state.hoverId) {
+      state.hoverId = next;
+      if (levelOfDetail() === "nodes") drawGraph();
+    }
+  });
+
+  function release(event) {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    view.dragging = false;
+    canvas.classList.remove("dragging");
+    if (moved) {
+      state.suppressClickUntil = performance.now() + 220;
+      return;
+    }
+    const point = canvasPoint(event);
+    const hit = hitTest(point.x, point.y);
+    if (!hit) {
+      state.selectedId = null;
+      state.hoverId = null;
+      el.railBody.hidden = true;
+      el.railEmpty.hidden = false;
+      if (el.actPrune) el.actPrune.disabled = true;
+      drawGraph();
+      return;
+    }
+    if (hit.cluster) {
+      setZoomRatio(Math.max(3.8, zoomRatio() * 2.4), hit.cluster.px, hit.cluster.py);
+      return;
+    }
+    if (hit.node && performance.now() >= state.suppressClickUntil) select(hit.node.id);
+  }
+
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+
+  canvas.addEventListener("wheel", function wheel(event) {
     event.preventDefault();
-    const next = camera.zoom * Math.exp(-event.deltaY * 0.0012);
-    camera.zoom = clamp(next, 0.7, 1.3);
-    paintGraph();
+    const point = canvasPoint(event);
+    const factor = Math.exp(-event.deltaY * 0.0012);
+    setZoomRatio((view.scale * factor) / (state.model.fitScale || 1), point.x, point.y);
   }, { passive: false });
 
-  svg.addEventListener("keydown", function orbitKeys(event) {
+  canvas.addEventListener("keydown", function keys(event) {
     const step = 0.12;
     let handled = true;
-    if (event.key === "ArrowLeft") camera.yaw -= step;
-    else if (event.key === "ArrowRight") camera.yaw += step;
-    else if (event.key === "ArrowUp") camera.pitch = clamp(camera.pitch - step, -1.15, 1.15);
-    else if (event.key === "ArrowDown") camera.pitch = clamp(camera.pitch + step, -1.15, 1.15);
-    else if (event.key === "+" || event.key === "=") camera.zoom = clamp(camera.zoom * 1.12, 0.7, 1.3);
-    else if (event.key === "-" || event.key === "_") camera.zoom = clamp(camera.zoom / 1.12, 0.7, 1.3);
-    else handled = false;
+    if (event.key === "ArrowLeft") view.yaw -= step;
+    else if (event.key === "ArrowRight") view.yaw += step;
+    else if (event.key === "ArrowUp") view.pitch = clamp(view.pitch - step, -1.12, 1.12);
+    else if (event.key === "ArrowDown") view.pitch = clamp(view.pitch + step, -1.12, 1.12);
+    else if (event.key === "+" || event.key === "=") setZoomRatio(zoomRatio() * 1.16);
+    else if (event.key === "-" || event.key === "_") setZoomRatio(zoomRatio() / 1.16);
+    else if (event.key === "f" || event.key === "F") fitView();
+    else if (event.key === "Escape") {
+      state.selectedId = null;
+      state.hoverId = null;
+      el.railBody.hidden = true;
+      el.railEmpty.hidden = false;
+      if (el.actPrune) el.actPrune.disabled = true;
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const point = { x: view.width / 2, y: view.height / 2 };
+      const hit = hitTest(point.x, point.y);
+      if (hit && hit.node) select(hit.node.id);
+      else if (hit && hit.cluster) setZoomRatio(Math.max(3.8, zoomRatio() * 2.4), hit.cluster.px, hit.cluster.py);
+      return;
+    } else handled = false;
     if (handled) {
       event.preventDefault();
-      paintGraph();
+      drawGraph();
     }
   });
 }
 
-function paintGraphSelection() {
-  if (!el.graph) return;
-  const id = state.selectedId;
-  el.graph.querySelectorAll(".node").forEach(function nodeEl(group) {
-    const isSelected = group.dataset.id === id;
-    group.classList.toggle("selected", isSelected);
-    group.classList.toggle("hot", isSelected || state.pinned.has(group.dataset.id));
-    group.classList.toggle("pinned", state.pinned.has(group.dataset.id));
-  });
-  el.graph.querySelectorAll(".edge").forEach(function edgeEl(line) {
-    line.classList.toggle("hot", Boolean(id) && (line.dataset.a === id || line.dataset.b === id));
-  });
+function renderGraph() {
+  const canvas = el.graph;
+  if (!canvas) return;
+  layout(state.model);
+  view.yaw = -0.42;
+  view.pitch = 0.22;
+  view.scale = 1;
+  view.panX = 0;
+  view.panY = 0;
+  fitView();
+}
 
-  paintGraph();
+function paintGraphSelection() {
+  drawGraph();
   updateRailCue();
 }
 
@@ -903,7 +1144,6 @@ function select(id) {
   el.railBody.hidden = false;
   el.railQuote.textContent = '"' + memory.title + '"';
   el.railId.textContent = "id " + memory.id + " · " + memory.kind + " · " + memory.state;
-
   setMetricBlock(el.railRelevance, fmtScore(memory.relevance), "how well it fits now");
   setMetricBlock(
     el.railUsed,
@@ -911,7 +1151,6 @@ function select(id) {
     "last: " + relTime(memory.lastUsed, state.asOf.getTime())
   );
   setMetricBlock(el.railStrength, fmtScore(memory.strength), "decays without use");
-
   const relations = nodeRelations(memory.id);
   const RELATION_LABELS = {
     co_used: "co-use",
@@ -919,12 +1158,18 @@ function select(id) {
     sleep_replay: "sleep",
     related: "related",
     contradicts: "contradicts",
+    supports: "supports",
+    extends: "extends",
+    refines: "refines",
+    prerequisite: "prerequisite",
+    example_of: "example of",
+    generalizes: "generalizes",
+    vault_link: "vault link",
   };
   const breakdown = relations.slice(0, 2).map(function label(entry) {
     return entry[1] + " " + (RELATION_LABELS[entry[0]] || entry[0].replace(/_/g, " "));
   }).join(" · ");
   setMetricBlock(el.railEdges, String(memory.degree), breakdown || "no edges");
-
   el.actPin.setAttribute("aria-pressed", String(state.pinned.has(memory.id)));
   el.actPin.textContent = state.pinned.has(memory.id) ? "unpin" : "pin";
   el.railNote.textContent = "";
@@ -1103,6 +1348,7 @@ function updatePruneMore() {
 }
 
 function resetPrunePanel() {
+  if (el.pruneEyebrow) el.pruneEyebrow.textContent = "prune preview · nothing applied yet";
   if (el.pruneMore) el.pruneMore.hidden = true;
   if (el.pruneTarget) {
     el.pruneTarget.textContent = "";
@@ -1117,6 +1363,7 @@ function resetPrunePanel() {
     el.pruneVerify.textContent = "";
     el.pruneVerify.classList.remove("failed");
   }
+  if (el.pruneChecks) el.pruneChecks.textContent = "";
   if (el.pruneCancel) el.pruneCancel.textContent = "cancel · esc";
   if (el.pruneConfirm) {
     el.pruneConfirm.disabled = true;
@@ -1144,25 +1391,28 @@ function renderPrunePreview(preview, source, requestedId) {
     if (target) bits.push("target " + target.id);
     if (requestedId && target && target.id !== requestedId) bits.push("requested " + requestedId);
     if (preview && preview.run_id) bits.push("run " + preview.run_id);
-    bits.push(source === "live" ? "live preview" : "saved preview from fixtures.json");
+    bits.push(source === "live"
+      ? (preview && preview.mode === "sandbox" ? "sandbox preview · live snapshot unchanged" : "live preview")
+      : "saved preview from fixtures.json");
     if (candidates.length) bits.push(candidates.length + " candidates");
     el.pruneMode.textContent = bits.join(" · ");
   }
 
   let reason = "";
   if (source !== "live") {
-    reason = "GET /api/prune/preview is absent · fixtures payload · confirm disabled";
+    reason = "fixture preview · confirm disabled";
   } else if (preview.available === false) {
     reason = preview.reason || "server returned no preview · confirm disabled";
   } else if (!preview.run_id) {
     reason = "server returned no run id · confirm disabled";
   } else if (!candidates.length && preview.association_only) {
-    /* The cascade found neighbours but nothing whose text needs changing. Saying so
-       is the whole point; an empty list reads as a broken feature. */
+    /* Nothing needs text redaction, but the target itself can still be archived. */
     reason = "no text to redact · " + preview.association_only
-      + " associations left alone · confirm disabled";
+      + " associations left alone · confirm archives the target only";
   }
-  state.prune.blocked = Boolean(reason);
+  state.prune.blocked = Boolean(
+    source !== "live" || preview.available === false || !preview.run_id
+  );
 
   if (target && el.pruneTarget) {
     el.pruneTarget.hidden = false;
@@ -1202,23 +1452,24 @@ async function openPrunePreview() {
   resetPrunePanel();
   if (el.pruneLoading) {
     el.pruneLoading.hidden = false;
-    el.pruneLoading.textContent = "reading cascade…";
+    el.pruneLoading.textContent = "preparing sandbox and reading cascade…";
   }
   if (el.pruneTitle) el.pruneTitle.textContent = "prune " + id;
   if (el.pruneMode) el.pruneMode.textContent = "GET /api/prune/preview?id=" + encodeURIComponent(id);
   if (el.pruneCancel) el.pruneCancel.focus();
 
-  const live = await fetchJSON("/api/prune/preview?id=" + encodeURIComponent(id), 4000);
+  const live = await fetchJSON("/api/prune/preview?id=" + encodeURIComponent(id), 30000);
   if (!state.prune.open) return;
 
   let preview = null;
   let source = "live";
   if (live && live.target && Array.isArray(live.candidates)) {
     preview = live;
-  } else if (state.fixture && state.fixture.prune_previews && state.fixture.prune_previews[id]) {
+  } else if (state.source === "fixture" && state.fixture
+             && state.fixture.prune_previews && state.fixture.prune_previews[id]) {
     preview = state.fixture.prune_previews[id];
     source = "fixture";
-  } else if (state.fixture && state.fixture.prune_preview) {
+  } else if (state.source === "fixture" && state.fixture && state.fixture.prune_preview) {
     preview = state.fixture.prune_preview;
     source = "fixture";
   }
@@ -1228,7 +1479,9 @@ async function openPrunePreview() {
     state.prune.blocked = true;
     if (el.pruneMode) el.pruneMode.textContent = "no preview available";
     if (el.pruneReason) {
-      el.pruneReason.textContent = "GET /api/prune/preview returned nothing and no fixture preview is loaded · confirm disabled";
+      el.pruneReason.textContent = live && live.kind === "prune_unavailable"
+        ? (live.error || "sandbox not ready · close and reopen in a moment")
+        : "GET /api/prune/preview returned nothing · confirm disabled";
     }
     updatePruneEffect();
     return;
@@ -1255,6 +1508,23 @@ function renderVerification(data) {
   el.pruneVerify.textContent = parts.length
     ? prefix + " · " + parts.join(" · ")
     : prefix + " · server returned no verification fields";
+  if (el.pruneChecks) {
+    el.pruneChecks.textContent = "";
+    (verification.checks || []).forEach(function add(check) {
+      const row = document.createElement("li");
+      const mark = document.createElement("span");
+      mark.className = check.ok ? "ok" : "bad";
+      mark.textContent = check.ok ? "█" : "!";
+      const name = document.createElement("span");
+      name.textContent = String(check.name || "check").replace(/_/g, " ");
+      row.appendChild(mark);
+      row.appendChild(name);
+      el.pruneChecks.appendChild(row);
+    });
+  }
+  if (data && data.note && el.pruneMode) {
+    el.pruneMode.textContent = data.note;
+  }
 }
 
 async function confirmPrune() {
@@ -1277,7 +1547,8 @@ async function confirmPrune() {
   const result = await postJSON("/api/prune", {
     run_id: preview.run_id,
     candidate_ids: ids,
-  }, 6000);
+    confirm: true,
+  }, 20000);
   state.prune.busy = false;
 
   if (!result.ok || !result.data || result.data.ok === false) {
@@ -1298,6 +1569,7 @@ async function confirmPrune() {
     el.pruneConfirm.disabled = true;
     el.pruneConfirm.textContent = "applied";
   }
+  if (el.pruneEyebrow) el.pruneEyebrow.textContent = "prune applied · sandbox copy";
   if (el.pruneCancel) el.pruneCancel.textContent = "close · esc";
 }
 
@@ -1516,20 +1788,158 @@ function paintBrain() {
   if (el.brainLg) el.brainLg.textContent = frame;
 }
 
-function animateBrain() {
-  paintBrain();
-  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (reduced) return;
-  window.setInterval(function tick() {
-    state.brainFrame = (state.brainFrame + 1) % BRAIN_FRAMES.length;
-    paintBrain();
-  }, FRAME_MS);
+/* The brain mark is static. Idle animation was both a design-law breach and a
+   permanent timer wakeup; the constellation is the only thing that moves, and
+   only while the pointer is down. */
+
+/* ---- sources ----------------------------------------------------------- */
+
+function sourceAge(hours) {
+  if (hours === null || hours === undefined) return "never";
+  if (hours < 1) return "just now";
+  if (hours < 24) return Math.round(hours) + " h ago";
+  return Math.round(hours / 24) + " d ago";
 }
+
+function sourceGlyph(source) {
+  if (source.status === "blocked") return "!";
+  if (source.status === "running") return "▒";
+  if (source.stale) return "░";
+  return "█";
+}
+
+function renderSources(payload) {
+  state.sources = payload || null;
+  if (!el.sourcesList) return;
+  el.sourcesList.textContent = "";
+  const sources = payload && Array.isArray(payload.sources) ? payload.sources : [];
+  sources.forEach(function add(source) {
+    const row = document.createElement("li");
+    row.className = source.stale ? "stale" : "";
+    const name = document.createElement("span");
+    name.className = "name";
+    const glyph = document.createElement("span");
+    glyph.className = "glyph";
+    glyph.textContent = sourceGlyph(source);
+    name.appendChild(glyph);
+    name.appendChild(document.createTextNode(" " + String(source.label || source.name || "")));
+    const age = document.createElement("span");
+    age.className = "age";
+    age.textContent = source.stale
+      ? (source.status === "blocked" ? "blocked" : source.status === "missing" ? "missing" : "stale")
+      : sourceAge(source.age_hours);
+    row.appendChild(name);
+    row.appendChild(age);
+    el.sourcesList.appendChild(row);
+  });
+  if (!sources.length) {
+    const row = document.createElement("li");
+    row.textContent = "no sources configured";
+    el.sourcesList.appendChild(row);
+  }
+  if (el.sourcesNote) {
+    const collector = payload && payload.collector ? payload.collector : null;
+    if (collector && collector.last_error) {
+      el.sourcesNote.textContent = collector.last_error;
+      el.sourcesNote.classList.add("stale");
+    } else if (collector && collector.running && collector.backfill && collector.backfill.rows_total) {
+      el.sourcesNote.textContent = "collecting · " + fmtInt(collector.backfill.current_rowid)
+        + " / " + fmtInt(collector.backfill.rows_total) + " messages";
+      el.sourcesNote.classList.remove("stale");
+    } else if (collector && collector.staged_total) {
+      el.sourcesNote.textContent = fmtInt(collector.staged_total) + " proposals staged · "
+        + (collector.running ? "collector running" : "collector idle");
+      el.sourcesNote.classList.remove("stale");
+    } else {
+      el.sourcesNote.textContent = "collector has not staged anything yet";
+      el.sourcesNote.classList.remove("stale");
+    }
+  }
+}
+
+async function loadSources() {
+  const payload = await fetchJSON("/api/sources", 4000);
+  renderSources(payload);
+  return payload;
+}
+
+function scheduleSourcesPoll() {
+  if (state.sources && state.sources.collector
+      && (state.sources.collector.running || state.sources.collector.blocked)) {
+    window.setTimeout(function poll() {
+      loadSources().then(scheduleSourcesPoll);
+    }, 5000);
+  }
+}
+
+async function syncSources() {
+  if (el.sourcesNote) el.sourcesNote.textContent = "collector queued…";
+  const result = await postJSON("/api/sources/sync", { confirm: true }, 5000);
+  if (el.sourcesNote && !result.ok) {
+    el.sourcesNote.textContent = "sync failed · the app server did not accept the request";
+    el.sourcesNote.classList.add("stale");
+  }
+  window.setTimeout(function refresh() {
+    loadSources().then(scheduleSourcesPoll);
+  }, 1200);
+}
+
+/* Actions the native menu bar can invoke after opening the window. */
+window.cortexMenuAction = function cortexMenuAction(action) {
+  const name = String(action || "");
+  if (name === "constellation" || name === "open") {
+    setView("constellation");
+    return "constellation";
+  }
+  if (name === "sleep") {
+    setView("glance");
+    if (el.glanceNote) el.glanceNote.textContent = "sleep runs on the brain · not available in this read-only app";
+    return "glance";
+  }
+  if (name === "prune") {
+    setView("constellation");
+    if (state.selectedId) openPrunePreview();
+    else flashRailNote("select a memory first · prune preview");
+    return "prune";
+  }
+  if (name === "sync") {
+    syncSources();
+    return "sync";
+  }
+  return "unknown";
+};
 
 /* ---- bindings ---------------------------------------------------------- */
 
 function bindUI() {
-  bindOrbit();
+  bindCanvas();
+
+  if (el.zoomIn) {
+    el.zoomIn.addEventListener("click", function zoomIn() {
+      setZoomRatio(zoomRatio() * 1.25);
+    });
+  }
+  if (el.zoomOut) {
+    el.zoomOut.addEventListener("click", function zoomOut() {
+      setZoomRatio(zoomRatio() / 1.25);
+    });
+  }
+  if (el.zoomFit) {
+    el.zoomFit.addEventListener("click", function fit() {
+      fitView();
+    });
+  }
+  if (el.zoomSlider) {
+    el.zoomSlider.addEventListener("input", function slider() {
+      setZoomRatio(Number(el.zoomSlider.value) || 1);
+    });
+  }
+  if (el.sourcesSync) {
+    el.sourcesSync.addEventListener("click", function sync() {
+      syncSources();
+    });
+  }
+
   document.querySelectorAll(".tab").forEach(function bind(tab) {
     tab.addEventListener("click", function click() {
       setView(tab.dataset.view, { focus: tab.dataset.view === "ask" });
@@ -1684,7 +2094,10 @@ function bindUI() {
     });
   });
 
-  window.addEventListener("resize", updateRailCue);
+  window.addEventListener("resize", function resized() {
+    updateRailCue();
+    drawGraph();
+  });
 
   window.addEventListener("hashchange", function hash() {
     const name = window.location.hash.replace("#", "");
@@ -1720,7 +2133,13 @@ async function boot() {
   cacheElements();
   applyPlatformKeys();
   bindUI();
-  animateBrain();
+  paintBrain();
+  if (window.ResizeObserver && el.graph) {
+    new ResizeObserver(function resized() {
+      drawGraph();
+      updateRailCue();
+    }).observe(el.graph);
+  }
 
   const results = await Promise.all([
     fetchJSON("/api/pulse", 2000),
@@ -1745,7 +2164,9 @@ async function boot() {
     state.source = "fixture";
   }
 
-  const thresholdsSource = fixture && fixture.thresholds ? fixture.thresholds : (state.raw && state.raw.thresholds) || {};
+  const thresholdsSource = (state.raw && state.raw.thresholds)
+    || (state.source === "fixture" && fixture && fixture.thresholds)
+    || {};
   state.thresholds = thresholdsSource;
   state.asOf = state.raw && state.raw.generated_at && Number.isFinite(Date.parse(state.raw.generated_at))
     ? new Date(state.raw.generated_at)
@@ -1763,7 +2184,11 @@ async function boot() {
   });
   state.metrics = computeMetrics(state.raw, state.model, state.asOf.getTime());
 
-  const pulse = pulseOk ? livePulse : (fixture && fixture.pulse ? fixture.pulse : null);
+  /* A missing live pulse must not borrow fixture counts. That bug made the
+     header say 1,284 while the snapshot held 8,417. */
+  const pulse = pulseOk
+    ? livePulse
+    : (state.source === "fixture" && fixture && fixture.pulse ? fixture.pulse : null);
   renderSpark(pulse);
   const count = memoryCount(pulse, state.raw);
   if (el.memCount) el.memCount.textContent = fmtInt(count) + " memories";
@@ -1771,6 +2196,7 @@ async function boot() {
   renderMetrics();
   renderGraph();
   renderAsk();
+  loadSources().then(scheduleSourcesPoll);
 
   const ranked = state.model.memories.slice().sort(function rank(a, b) {
     const ad = a.degree; const bd = b.degree;
@@ -1782,6 +2208,21 @@ async function boot() {
   const hash = window.location.hash.replace("#", "");
   if (VIEWS.indexOf(hash) !== -1) setView(hash);
   document.body.dataset.ready = "true";
+
+  /* Local inspection hook for the performance/fit checks. No network, no
+     private data leaves the page. */
+  window.__cortex = {
+    state: state,
+    view: view,
+    fitView: fitView,
+    drawGraph: drawGraph,
+    layout: layout,
+    project: project,
+    zoomRatio: zoomRatio,
+    levelOfDetail: levelOfDetail,
+    graphBounds: graphBounds,
+    select: select,
+  };
 }
 
 document.addEventListener("DOMContentLoaded", boot);

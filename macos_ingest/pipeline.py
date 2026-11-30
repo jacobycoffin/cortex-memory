@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 from .entities import EntityResolver
 from .extract import ExtractedItem, MessageInput, extract_messages, make_item_from_sentence
@@ -81,6 +81,7 @@ class IngestRunner:
         limit: int | None = None,
         batch_size: int = 2000,
         llm: bool = False,
+        progress: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.snapshot = Path(snapshot_dir).expanduser()
         self.db_path = Path(db_path).expanduser() if db_path else self.snapshot.parent / DEFAULT_DB_NAME
@@ -88,6 +89,7 @@ class IngestRunner:
         self.limit = limit
         self.batch_size = max(1, int(batch_size))
         self.llm = bool(llm)
+        self.progress = progress
         self.resolver = EntityResolver.from_snapshot(self.snapshot)
         self.stats: list[SourceStats] = []
         self._store = None
@@ -117,13 +119,58 @@ class IngestRunner:
 
     # -- public -----------------------------------------------------------
     def run(self) -> list[SourceStats]:
+        """Run every source, recording a failure per source instead of aborting.
+
+        The app collector runs unattended. One unreadable database (usually a
+        missing Full Disk Access grant) must not stop the other sources, and the
+        panel must be able to say which one failed.
+        """
         self.stats = []
-        self.stats.append(self._run_messages())
-        self.stats.append(self._run_notes())
-        self.stats.append(self._run_reminders())
-        self.stats.append(self._run_counted_only("safari_history", self.snapshot / SAFARI_DB, iter_safari_visits))
-        self.stats.append(self._run_counted_only("mail", self.snapshot / MAIL_DB, iter_mail))
+        runners = (
+            ("messages", self._run_messages),
+            ("notes", self._run_notes),
+            ("reminders", self._run_reminders),
+            (
+                "safari_history",
+                lambda: self._run_counted_only(
+                    "safari_history", self.snapshot / SAFARI_DB, iter_safari_visits
+                ),
+            ),
+            (
+                "mail",
+                lambda: self._run_counted_only(
+                    "mail", self.snapshot / MAIL_DB, iter_mail
+                ),
+            ),
+        )
+        for source, runner in runners:
+            try:
+                self.stats.append(runner())
+            except Exception as exc:  # noqa: BLE001 - report, never abort the collector
+                self.stats.append(
+                    SourceStats(
+                        source=source,
+                        note="source failed",
+                        errors=[f"{type(exc).__name__}: {str(exc)[:300]}"],
+                    )
+                )
         return self.stats
+
+    def _emit(self, source: str, stats: SourceStats, **extra: Any) -> None:
+        if self.progress is None:
+            return
+        payload = {
+            "rows_seen": stats.rows_seen,
+            "rows_new": stats.rows_new,
+            "extracted": stats.extracted,
+            "proposals": stats.proposals,
+            "skipped": stats.skipped,
+        }
+        payload.update(extra)
+        try:
+            self.progress(source, payload)
+        except Exception:  # noqa: BLE001 - a status write must not stop ingestion
+            pass
 
     # -- messages ---------------------------------------------------------
     def _run_messages(self) -> SourceStats:
@@ -162,6 +209,7 @@ class IngestRunner:
             cursor = cursor_after
             if remaining is not None:
                 remaining -= len(messages)
+            self._emit("messages", stats, current_rowid=cursor_after)
         if self.llm:
             stats.note = "llm pass requested"
         return stats
@@ -337,6 +385,7 @@ class IngestRunner:
             cursor = cursor_after
             if remaining is not None:
                 remaining -= len(notes)
+            self._emit("notes", stats, current_rowid=cursor_after)
         return stats
 
     # -- reminders --------------------------------------------------------
@@ -390,6 +439,7 @@ class IngestRunner:
                 cursor = cursor_after
                 if remaining is not None:
                     remaining -= len(rows)
+                self._emit("reminders", stats, current_rowid=cursor_after)
         return stats
 
     # -- counted-only sources --------------------------------------------
@@ -416,5 +466,6 @@ class IngestRunner:
                     write_watermark(conn, source, last_rowid=cursor)
             if remaining is not None:
                 remaining -= len(rows)
+            self._emit(name, stats, current_rowid=cursor_after)
         stats.note = "counted only; no durable-fact policy for this source"
         return stats

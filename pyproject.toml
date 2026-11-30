@@ -22,7 +22,7 @@ Documentation = "https://github.com/jacobycoffin/cortex-memory#readme"
 Issues = "https://github.com/jacobycoffin/cortex-memory/issues"
 
 [tool.setuptools]
-packages = ["cortex", "cortex.benchmarks"]
+packages = ["cortex", "cortex.benchmarks", "cortex.macos_ingest"]
 package-dir = {cortex = "."}
 include-package-data = true
 

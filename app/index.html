@@ -34,11 +34,19 @@
         <div class="graph-head">
           <span id="graph-caption">constellation · loading</span>
           <span class="hint">select a node · drag to orbit · wheel to zoom</span>
+          <span class="graph-tools">
+            <button type="button" id="zoom-out" class="tool" aria-label="zoom out">−</button>
+            <input id="zoom-slider" type="range" min="1" max="8" step="0.1" value="1" aria-label="constellation zoom">
+            <button type="button" id="zoom-in" class="tool" aria-label="zoom in">+</button>
+            <button type="button" id="zoom-fit" class="tool" aria-label="fit constellation">fit</button>
+            <span id="lod-state" class="lod-state">lod: clusters</span>
+          </span>
         </div>
-        <svg id="graph" role="group" tabindex="0" aria-label="memory constellation · drag to rotate, wheel to zoom · arrow keys orbit"></svg>
+        <canvas id="graph" tabindex="0" role="img"
+                aria-label="memory constellation · drag to orbit, wheel to zoom · arrow keys orbit · enter selects the centre node"></canvas>
         <div class="graph-foot">
           <span id="graph-legend">· ░ ▒ ▓ █ — denser is nearer and better connected · ● pinned</span>
-          <span>hairlines fade with depth · co-use, sleep replay, relation</span>
+          <span>clusters at low zoom · individual memories at high zoom · hairlines fade with depth</span>
         </div>
       </div>
 
@@ -79,6 +87,13 @@
             <button class="btn prune-open" type="button" id="act-prune" disabled
                     aria-describedby="prune-hint">prune…</button>
             <p class="prune-hint" id="prune-hint">select a node to preview a cascade</p>
+          </div>
+
+          <div class="sources-entry" id="sources-entry">
+            <p class="eyebrow">sources</p>
+            <ul class="sources-list" id="sources-list" aria-label="collector sources"></ul>
+            <p class="sources-note" id="sources-note">collector starting…</p>
+            <button class="btn sources-sync" type="button" id="sources-sync">sync sources now</button>
           </div>
         </div>
         <p class="scroll-cue" id="rail-cue" aria-hidden="true" hidden>⌄</p>
@@ -155,7 +170,7 @@
   <aside class="prune-panel" id="prune-panel" role="dialog" aria-modal="true"
          aria-labelledby="prune-title" aria-describedby="prune-mode" hidden>
     <header class="prune-head">
-      <p class="eyebrow">prune preview · nothing applied yet</p>
+      <p class="eyebrow" id="prune-eyebrow">prune preview · nothing applied yet</p>
       <h2 id="prune-title">—</h2>
       <p class="prune-mode" id="prune-mode"></p>
     </header>
@@ -177,6 +192,7 @@
         <button class="btn primary" type="button" id="prune-confirm" disabled>confirm</button>
       </div>
       <p class="prune-verify" id="prune-verify" role="status"></p>
+      <ul class="prune-checks" id="prune-checks" aria-label="prune verification checks"></ul>
     </footer>
   </aside>
 

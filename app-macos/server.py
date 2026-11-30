@@ -1,40 +1,221 @@
 #!/usr/bin/env python3
 """Cortex app for macOS: serves the UI over a local snapshot and reports collector state.
 
-Two jobs, one process:
+Three jobs, one process:
   * the window you look at  — static app + read-only JSON API over cortex.db
-  * the local collector     — reports what it has ingested and when, so the app can
-                              say "3 sources fresh, 1 stale" instead of pretending
+  * the local collector     — watches the Mac's databases, stages proposals, and
+                              reports per-source freshness so the app can say
+                              "imessage fresh, mail stale" instead of pretending
+  * the prune sandbox       — previews and applies cascade prunes to a copy of
+                              the snapshot; the read-only brain is never written
 
-Everything binds 127.0.0.1. The database is opened read-only; the app can never
-mutate the brain, and applying a prune stays a separate, deliberate action.
+Everything binds 127.0.0.1. The brain snapshot is opened read-only. Applying a
+prune is a deliberate, click-only action against ``sandbox/cortex.db``.
 """
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+
+import collector as collector_module  # noqa: E402
+import prune_service as prune_module  # noqa: E402
+
 HOME = Path.home()
-APP_DIR = Path(os.environ.get("CORTEX_APP_DIR", HOME / "Cortex"))
-STATIC = Path(os.environ.get("CORTEX_APP_STATIC", APP_DIR / "app")).expanduser()
-DB_PATH = Path(os.environ.get("CORTEX_APP_DB", APP_DIR / "cortex.db")).expanduser()
-STATE_PATH = Path(os.environ.get("CORTEX_APP_STATE", APP_DIR / "collector-state.json")).expanduser()
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+# Cluster keys are deliberately a whitelist. The database carries vault
+# folder names, entity names, and hostnames; none of those belong on screen.
+SAFE_CLUSTERS = frozenset(
+    """
+    homelab research plans references daily projects finance environment services
+    tools people work faith lifelog manual engineering music logistics benchmarks
+    vault agent conversations builtin procedure preference episode operational
+    decision prospective identity other
+    """.split()
+)
+CLUSTER_LABELS = {
+    "homelab": "HOMELAB",
+    "research": "RESEARCH",
+    "plans": "PLANS",
+    "references": "REFERENCES",
+    "daily": "DAILY",
+    "projects": "PROJECTS",
+    "finance": "FINANCE",
+    "environment": "ENVIRONMENT",
+    "services": "SERVICES",
+    "tools": "TOOLS",
+    "people": "PEOPLE",
+    "work": "WORK",
+    "faith": "FAITH",
+    "lifelog": "LIFELOG",
+    "manual": "MANUAL",
+    "engineering": "ENGINEERING",
+    "music": "MUSIC",
+    "logistics": "LOGISTICS",
+    "benchmarks": "BENCHMARKS",
+    "vault": "VAULT",
+    "agent": "AGENT",
+    "conversations": "CONVERSATIONS",
+    "builtin": "BUILTIN",
+    "procedure": "PROCEDURE",
+    "preference": "PREFERENCE",
+    "episode": "EPISODE",
+    "operational": "OPERATIONAL",
+    "decision": "DECISION",
+    "prospective": "PROSPECTIVE",
+    "identity": "IDENTITY",
+    "other": "OTHER",
+}
+CLUSTER_ORDER = [
+    "homelab", "research", "plans", "references", "daily", "projects",
+    "finance", "environment", "tools", "people", "work", "faith",
+    "lifelog", "services", "manual", "engineering", "music", "logistics",
+    "benchmarks", "vault", "agent", "conversations", "builtin",
+    "procedure", "preference", "episode", "operational", "decision",
+    "prospective", "identity", "other",
+]
+
+APP_DIR = HOME / "Cortex"
+STATIC = APP_DIR / "app"
+DB_PATH = APP_DIR / "cortex.db"
+SANDBOX_PATH = APP_DIR / "sandbox" / "cortex.db"
+STAGING_PATH = APP_DIR / "staging.db"
+STATE_PATH = APP_DIR / "collector-state.json"
+SOURCE_ROOT = APP_DIR / "sources"
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("CORTEX_APP_PORT", "8787"))
-MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
-        ".js": "text/javascript; charset=utf-8", ".json": "application/json",
-        ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+PORT = 8787
+
+
+def configure() -> None:
+    """Re-read environment config. Tests call this after changing env."""
+    global APP_DIR, STATIC, DB_PATH, SANDBOX_PATH, STAGING_PATH, STATE_PATH, SOURCE_ROOT, PORT
+    APP_DIR = Path(os.environ.get("CORTEX_APP_DIR", HOME / "Cortex")).expanduser()
+    STATIC = Path(os.environ.get("CORTEX_APP_STATIC", APP_DIR / "app")).expanduser()
+    DB_PATH = Path(os.environ.get("CORTEX_APP_DB", APP_DIR / "cortex.db")).expanduser()
+    SANDBOX_PATH = Path(
+        os.environ.get("CORTEX_APP_SANDBOX", APP_DIR / "sandbox" / "cortex.db")
+    ).expanduser()
+    STAGING_PATH = Path(
+        os.environ.get("CORTEX_APP_STAGING", APP_DIR / "staging.db")
+    ).expanduser()
+    STATE_PATH = Path(
+        os.environ.get("CORTEX_APP_STATE", APP_DIR / "collector-state.json")
+    ).expanduser()
+    SOURCE_ROOT = Path(
+        os.environ.get("CORTEX_APP_SOURCES", APP_DIR / "sources")
+    ).expanduser()
+    PORT = int(os.environ.get("CORTEX_APP_PORT", "8787"))
+    prune_module.configure(DB_PATH, SANDBOX_PATH)
+    collector_module.configure(
+        state_path=STATE_PATH,
+        staging_db=STAGING_PATH,
+        source_root=SOURCE_ROOT,
+        port=PORT,
+    )
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def db() -> sqlite3.Connection:
     con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only=ON")
+    con.execute("PRAGMA busy_timeout=5000")
     return con
+
+
+def _counts(path: Path) -> dict:
+    if not path.is_file():
+        return {"total": 0, "active": 0, "cold": 0, "archived": 0, "edges": 0}
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        row = con.execute(
+            "SELECT COUNT(*) total,"
+            " SUM(state='active') active,"
+            " SUM(state='cold') cold,"
+            " SUM(state='archived') archived"
+            " FROM memories"
+        ).fetchone()
+        edges = con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+        return {
+            "total": int(row[0] or 0),
+            "active": int(row[1] or 0),
+            "cold": int(row[2] or 0),
+            "archived": int(row[3] or 0),
+            "edges": int(edges or 0),
+        }
+    finally:
+        con.close()
+
+
+def cluster_key(source_ref: str | None, source_type: str | None, kind: str | None) -> str:
+    """A safe, generic cluster key. Never echo a vault folder or entity name."""
+    ref = str(source_ref or "")
+    if ref.startswith("vault:"):
+        tail = ref[len("vault:"):]
+        segment = tail.split("/", 1)[0].strip().casefold()
+        if segment and segment != ":":
+            cleaned = "".join(ch for ch in segment if ch.isalnum() or ch in "_-")[:24]
+            if cleaned in SAFE_CLUSTERS:
+                return cleaned
+            return "other"
+        return "vault"
+    stype = str(source_type or "").casefold()
+    if stype in {"user_turn", "assistant_turn"}:
+        return "conversations"
+    if stype == "agent_tool_proposal":
+        return "agent"
+    if stype == "builtin_memory":
+        return "builtin"
+    if stype == "imessage":
+        return "conversations"
+    k = str(kind or "").casefold()
+    if k in {"procedure", "preference", "episode", "operational", "decision",
+             "prospective", "identity"}:
+        return k
+    return "other"
+
+
+def _memory_select(limit: int = 0) -> tuple[str, tuple]:
+    sql = (
+        "SELECT id, kind, substr(content,1,400) AS content, state, importance,"
+        " strength, confidence, used_count, validated_count, confirmed_count,"
+        " last_used_at, pinned, source_ref, source_type, created_at"
+        " FROM memories WHERE state IN ('active','cold')"
+        " ORDER BY (COALESCE(importance,0) * COALESCE(strength,0.5)) DESC, id"
+    )
+    if limit and limit > 0:
+        return sql + " LIMIT ?", (limit,)
+    return sql, ()
+
+
+def _p95(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))
+    return float(ordered[index])
 
 
 def api_summary() -> dict:
@@ -45,41 +226,145 @@ def api_summary() -> dict:
             " SUM(state='active') active,"
             " SUM(state='cold') cold,"
             " SUM(state='archived') archived"
-            " FROM memories").fetchone()
+            " FROM memories"
+        ).fetchone()
         edges = con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
         last = con.execute("SELECT MAX(created_at) FROM memories").fetchone()[0]
-        return {"memories_total": row["total"], "memories_active": row["active"],
-                "memories_cold": row["cold"], "memories_archived": row["archived"],
-                "edges": edges, "last_write": last, "source": "local snapshot"}
+        return {
+            "memories_total": int(row["total"] or 0),
+            "memories_active": int(row["active"] or 0),
+            "memories_cold": int(row["cold"] or 0),
+            "memories_archived": int(row["archived"] or 0),
+            "edges": int(edges or 0),
+            "last_write": last,
+            "source": "local snapshot",
+        }
     finally:
         con.close()
 
 
-def api_snapshot(limit: int = 200) -> dict:
+def api_snapshot(limit: int = 0) -> dict:
     con = db()
     try:
-        rows = con.execute(
-            "SELECT id, kind, content, state, importance, strength, confidence,"
-            " used_count, validated_count, confirmed_count, last_used_at, pinned"
-            " FROM memories WHERE state IN ('active','cold')"
-            " ORDER BY (COALESCE(importance,0) * COALESCE(strength,0.5)) DESC LIMIT ?",
-            (limit,)).fetchall()
-        ids = [r["id"] for r in rows]
+        sql, params = _memory_select(limit)
+        rows = con.execute(sql, params).fetchall()
+        ids = {str(row["id"]) for row in rows}
         edges = []
-        if ids:
-            marks = ",".join("?" * len(ids))
-            for e in con.execute(
-                    f"SELECT src_id, dst_id, relation, COALESCE(weight,1) weight FROM edges"
-                    f" WHERE src_id IN ({marks}) AND dst_id IN ({marks}) LIMIT 2500",
-                    ids + ids):
-                edges.append({"src_id": e["src_id"], "dst_id": e["dst_id"],
-                              "source": e["src_id"], "target": e["dst_id"],
-                              "relation": e["relation"], "weight": e["weight"]})
-        total = con.execute("SELECT COUNT(*) FROM memories WHERE state IN ('active','cold')").fetchone()[0]
-        return {"generated_at": datetime.now(timezone.utc).isoformat(),
-                "memories": [dict(r) for r in rows], "edges": edges,
-                "total": total,
-                "stats": {"memories": total, "nodes": len(rows), "edges": len(edges)}}
+        for edge in con.execute(
+            "SELECT src_id, dst_id, relation, COALESCE(weight,1) weight FROM edges"
+        ):
+            src = str(edge["src_id"])
+            dst = str(edge["dst_id"])
+            if src in ids and dst in ids and src != dst:
+                edges.append({
+                    "src_id": src,
+                    "dst_id": dst,
+                    "source": src,
+                    "target": dst,
+                    "relation": edge["relation"],
+                    "weight": float(edge["weight"] or 1),
+                })
+        memories = []
+        cluster_counts: dict[str, int] = {}
+        for row in rows:
+            item = dict(row)
+            key = cluster_key(item.pop("source_ref", None), item.pop("source_type", None), item.get("kind"))
+            item["cluster"] = key
+            item["cluster_label"] = CLUSTER_LABELS.get(key, "OTHER")
+            cluster_counts[key] = cluster_counts.get(key, 0) + 1
+            memories.append(item)
+        counts = con.execute(
+            "SELECT COUNT(*) total,"
+            " SUM(state='active') active,"
+            " SUM(state='cold') cold,"
+            " SUM(state='archived') archived"
+            " FROM memories"
+        ).fetchone()
+        kinds = {
+            str(row[0]): int(row[1])
+            for row in con.execute(
+                "SELECT kind, COUNT(*) FROM memories"
+                " WHERE state IN ('active','cold') GROUP BY kind"
+            )
+        }
+        sleep_pending = con.execute(
+            "SELECT COUNT(*) FROM sleep_proposals WHERE status='proposed'"
+        ).fetchone()[0]
+        sleep_runs = []
+        try:
+            for row in con.execute(
+                "SELECT run_id,status,started_at,completed_at,episodes_scanned,"
+                " applied_changes FROM sleep_runs ORDER BY started_at DESC LIMIT 5"
+            ):
+                sleep_runs.append({
+                    "run_id": row["run_id"],
+                    "status": row["status"],
+                    "started_at": row["started_at"],
+                    "finished_at": row["completed_at"],
+                    "episodes": int(row["episodes_scanned"] or 0),
+                    "changes": int(row["applied_changes"] or 0),
+                })
+        except sqlite3.Error:
+            sleep_runs = []
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        lifecycle = []
+        try:
+            for row in con.execute(
+                "SELECT to_state, created_at FROM lifecycle_events"
+                " WHERE created_at >= ? ORDER BY created_at DESC LIMIT 5000",
+                (cutoff,),
+            ):
+                lifecycle.append({
+                    "to_state": row["to_state"],
+                    "created_at": row["created_at"],
+                })
+        except sqlite3.Error:
+            lifecycle = []
+        latency = []
+        try:
+            for row in con.execute(
+                "SELECT prepare_ms FROM recall_runs WHERE prepare_ms IS NOT NULL"
+                " ORDER BY created_at DESC LIMIT 500"
+            ):
+                if row["prepare_ms"] is not None:
+                    latency.append(float(row["prepare_ms"]))
+        except sqlite3.Error:
+            latency = []
+        active_recallable = int(counts["active"] or 0) + int(counts["cold"] or 0)
+        return {
+            "generated_at": now_iso(),
+            "memories": memories,
+            "edges": edges,
+            "total": active_recallable,
+            "stats": {
+                "memories": int(counts["total"] or 0),
+                "active_recallable_memories": active_recallable,
+                "nodes": len(memories),
+                "edges": len(edges),
+                "active": int(counts["active"] or 0),
+                "cold": int(counts["cold"] or 0),
+                "archived": int(counts["archived"] or 0),
+                "sleep_proposals": int(sleep_pending or 0),
+                "kinds": kinds,
+            },
+            "clusters": [
+                {
+                    "key": key,
+                    "label": CLUSTER_LABELS.get(key, "OTHER"),
+                    "count": cluster_counts[key],
+                }
+                for key in CLUSTER_ORDER
+                if key in cluster_counts
+            ],
+            "sleep_runs": sleep_runs,
+            "lifecycle_events": lifecycle,
+            "recall_summary": {"p95_prepare_ms": _p95(latency), "samples": len(latency)},
+            "thresholds": {
+                "dreamStaleHours": 30,
+                "slowLatencyMs": 150,
+                "pruneWindowDays": 7,
+            },
+        }
     finally:
         con.close()
 
@@ -89,52 +374,111 @@ def api_memories(q: str, limit: int = 40) -> dict:
     try:
         if q:
             rows = con.execute(
-                "SELECT id, kind, substr(content,1,220) preview, state, importance, trust"
+                "SELECT id, kind, substr(content,1,220) preview, state, importance, trust,"
+                " source_ref, source_type"
                 " FROM memories WHERE state IN ('active','cold') AND content LIKE ?"
-                " ORDER BY COALESCE(importance,0) DESC LIMIT ?", (f"%{q}%", limit)).fetchall()
+                " ORDER BY COALESCE(importance,0) DESC LIMIT ?",
+                (f"%{q}%", limit),
+            ).fetchall()
         else:
             rows = con.execute(
-                "SELECT id, kind, substr(content,1,220) preview, state, importance, trust"
+                "SELECT id, kind, substr(content,1,220) preview, state, importance, trust,"
+                " source_ref, source_type"
                 " FROM memories WHERE state IN ('active','cold')"
-                " ORDER BY COALESCE(importance,0) DESC LIMIT ?", (limit,)).fetchall()
-        return {"query": q, "count": len(rows), "memories": [dict(r) for r in rows],
-                "generated_at": datetime.now(timezone.utc).isoformat()}
+                " ORDER BY COALESCE(importance,0) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        memories = []
+        for row in rows:
+            item = dict(row)
+            key = cluster_key(item.pop("source_ref", None), item.pop("source_type", None), item.get("kind"))
+            item["cluster"] = key
+            memories.append(item)
+        return {
+            "query": q,
+            "count": len(memories),
+            "memories": memories,
+            "generated_at": now_iso(),
+        }
+    finally:
+        con.close()
+
+
+def api_pulse() -> dict:
+    con = db()
+    try:
+        counts = con.execute(
+            "SELECT COUNT(*) total,"
+            " SUM(state='active') active,"
+            " SUM(state='cold') cold,"
+            " SUM(state='archived') archived"
+            " FROM memories"
+        ).fetchone()
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(hours=40)
+        buckets = [0] * 40
+        try:
+            for row in con.execute(
+                "SELECT created_at FROM access_log WHERE created_at >= ?",
+                (start.isoformat(),),
+            ):
+                try:
+                    stamp = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                hours = (now - stamp).total_seconds() / 3600.0
+                if 0 <= hours < 40:
+                    index = 39 - int(hours)
+                    if 0 <= index < 40:
+                        buckets[index] += 1
+        except sqlite3.Error:
+            pass
+        peak = max(buckets) if buckets else 0
+        if peak > 0:
+            buckets = [min(4, int(round(value / peak * 4))) for value in buckets]
+        return {
+            "schema_version": 1,
+            "observed_at": now.isoformat(),
+            "status": {
+                "memories": {
+                    "active": int(counts["active"] or 0),
+                    "cold": int(counts["cold"] or 0),
+                    "archived": int(counts["archived"] or 0),
+                    "other": 0,
+                }
+            },
+            "buckets": buckets,
+        }
     finally:
         con.close()
 
 
 def api_sources() -> dict:
-    """What the local collector has pulled, and when — the app's honesty panel."""
-    if not STATE_PATH.is_file():
-        return {"sources": [], "note": "collector has not run yet"}
+    return collector_module.status()
+
+
+def _json_body(handler: BaseHTTPRequestHandler) -> dict:
+    length = int(handler.headers.get("Content-Length") or 0)
+    if length <= 0 or length > 65_536:
+        raise ValueError("request body is missing or too large")
+    raw = handler.rfile.read(length)
     try:
-        state = json.loads(STATE_PATH.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        return {"sources": [], "error": f"{type(exc).__name__}: {exc}"}
-    now = datetime.now(timezone.utc)
-    out = []
-    for name, info in (state.get("sources") or {}).items():
-        last = info.get("last_run")
-        age_h = None
-        if last:
-            try:
-                age_h = round((now - datetime.fromisoformat(last.replace("Z", "+00:00"))).total_seconds() / 3600, 1)
-            except ValueError:
-                age_h = None
-        out.append({"name": name, "rows": info.get("rows", 0), "last_run": last,
-                    "age_hours": age_h, "stale": (age_h is None or age_h > 24),
-                    "note": info.get("note", "")})
-    return {"sources": sorted(out, key=lambda s: s["name"]), "generated_at": now.isoformat()}
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("request body must be JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("request body must be a JSON object")
+    return payload
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CortexMac/1.0"
+    server_version = "CortexMac/2.0"
 
     def log_message(self, fmt, *args):  # keep the log quiet; the app has its own state
         pass
 
     def _json(self, code, payload):
-        body = json.dumps(payload).encode()
+        body = json.dumps(payload, ensure_ascii=True).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -151,53 +495,156 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", MIME.get(path.suffix, "application/octet-stream"))
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
+
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        allowed = {
+            f"http://127.0.0.1:{PORT}",
+            f"http://localhost:{PORT}",
+        }
+        return origin in allowed
 
     def do_GET(self):  # noqa: N802
         parsed = urlparse(self.path)
         path, params = parsed.path, parse_qs(parsed.query)
         try:
             if path in ("/", "/index.html"):
-                self._file(STATIC / "index.html"); return
+                self._file(STATIC / "index.html")
+                return
             if path == "/api/summary":
-                self._json(200, api_summary()); return
+                self._json(200, api_summary())
+                return
             if path == "/api/snapshot":
-                self._json(200, api_snapshot()); return
+                try:
+                    limit = int(params.get("limit", ["0"])[0])
+                except ValueError:
+                    limit = 0
+                self._json(200, api_snapshot(limit))
+                return
+            if path == "/api/pulse":
+                self._json(200, api_pulse())
+                return
             if path == "/api/sources":
-                self._json(200, api_sources()); return
+                self._json(200, api_sources())
+                return
             if path == "/api/memories":
                 try:
                     limit = int(params.get("limit", ["40"])[0])
                 except ValueError:
                     limit = 40
-                self._json(200, api_memories((params.get("q", [""])[0] or "").strip(), limit)); return
+                self._json(200, api_memories((params.get("q", [""])[0] or "").strip(), limit))
+                return
+            if path == "/api/prune/preview":
+                memory_id = (params.get("id", [""])[0] or "").strip()
+                if not memory_id:
+                    self._json(400, {"error": "id is required"})
+                    return
+                self._json(200, prune_module.preview(memory_id))
+                return
+            if path == "/api/prune/verify":
+                run_id = (params.get("run_id", [""])[0] or "").strip()
+                if not run_id:
+                    self._json(400, {"error": "run_id is required"})
+                    return
+                self._json(200, prune_module.verify(run_id))
+                return
+            if path == "/api/sandbox":
+                self._json(200, prune_module.status())
+                return
             if path == "/api/health":
                 try:
-                    con = db(); con.execute("SELECT 1 FROM memories LIMIT 1").fetchone(); con.close()
-                    self._json(200, {"ok": True, "db": str(DB_PATH)})
+                    con = db()
+                    con.execute("SELECT 1 FROM memories LIMIT 1").fetchone()
+                    con.close()
+                    payload = {"ok": True, "db": str(DB_PATH)}
                 except sqlite3.Error as exc:
-                    self._json(500, {"ok": False, "error": str(exc)})
+                    payload = {"ok": False, "error": str(exc)}
+                payload["collector"] = collector_module.health()
+                payload["sandbox"] = prune_module.health()
+                self._json(200 if payload["ok"] else 500, payload)
                 return
             if not path.startswith("/api/"):
                 rel = path[len("/static/"):] if path.startswith("/static/") else path.lstrip("/")
                 target = (STATIC / rel).resolve()
                 if target.is_file() and STATIC.resolve() in target.parents:
-                    self._file(target); return
+                    self._file(target)
+                    return
             self._json(404, {"error": "not found", "path": path})
+        except prune_module.PruneUnavailable as exc:
+            self._json(503, {"error": str(exc), "kind": "prune_unavailable"})
+        except prune_module.PruneNotFound as exc:
+            self._json(404, {"error": str(exc), "kind": "prune_not_found"})
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
         except sqlite3.Error as exc:
             self._json(500, {"error": f"database: {exc}"})
         except Exception as exc:  # noqa: BLE001 - a broken endpoint must not kill the app
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
+    def do_POST(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if not self._origin_ok():
+            self._json(403, {"error": "origin not allowed"})
+            return
+        try:
+            if path == "/api/prune":
+                body = _json_body(self)
+                if body.get("confirm") is not True:
+                    raise ValueError('prune requires an explicit {"confirm": true}')
+                run_id = body.get("run_id")
+                candidate_ids = body.get("candidate_ids")
+                if not isinstance(run_id, str) or not run_id.strip():
+                    raise ValueError("run_id is required")
+                if not isinstance(candidate_ids, list) or not all(
+                    isinstance(value, str) for value in candidate_ids
+                ):
+                    raise ValueError("candidate_ids must be a list of memory ids")
+                self._json(200, prune_module.apply(run_id.strip(), candidate_ids))
+                return
+            if path == "/api/sources/sync":
+                started = collector_module.trigger()
+                self._json(202, {"ok": True, "started": bool(started)})
+                return
+            self._json(404, {"error": "not found", "path": path})
+        except prune_module.PruneUnavailable as exc:
+            self._json(503, {"error": str(exc), "kind": "prune_unavailable"})
+        except prune_module.PruneNotFound as exc:
+            self._json(404, {"error": str(exc), "kind": "prune_not_found"})
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
 
 def main() -> None:
+    configure()
     if not DB_PATH.is_file():
         raise SystemExit(f"no database at {DB_PATH}")
+    if not (STATIC / "index.html").is_file():
+        raise SystemExit(f"no app at {STATIC}")
+    prune_module.warmup_async()
+    collector_module.start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"cortex app on http://{HOST}:{PORT}/  db={DB_PATH}", flush=True)
-    server.serve_forever()
+    server.daemon_threads = True
+    print(
+        f"cortex app on http://{HOST}:{PORT}/  db={DB_PATH}  static={STATIC}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        collector_module.stop()
+        server.server_close()
 
+
+configure()
 
 if __name__ == "__main__":
     main()

@@ -106,47 +106,66 @@ class AppUiTests(unittest.TestCase):
         self.assertIn("if (event.key === \"Escape\")", js)
         self.assertIn('el.input.blur()', js)
 
-    def test_brain_is_four_frames_on_a_timed_cycle(self) -> None:
+    def test_brain_is_static_not_an_idle_timer(self) -> None:
         js = _text(JS)
         match = re.search(r"const BRAIN_FRAMES = \[(.*?)\];", js, re.DOTALL)
         if match is None:
             self.fail("BRAIN_FRAMES is missing from app.js")
         frames = re.findall(r"▄▄▄▄▄", match.group(1))
         self.assertEqual(len(frames), 4, "the brain must have exactly four frames")
-        cycle = re.search(r"const FRAME_MS = (\d+)", js)
-        if cycle is None:
-            self.fail("FRAME_MS is missing from app.js")
-        self.assertGreater(int(cycle.group(1)), 0)
-        self.assertIn("setInterval", js)
+        self.assertIn("paintBrain()", js)
+        self.assertNotIn("setInterval", js, "idle animation must not wake the page forever")
 
-    def test_graph_settles_once_instead_of_animating_forever(self) -> None:
+    def test_graph_is_canvas_with_a_frozen_layout(self) -> None:
         html = _text(INDEX)
         js = _text(JS)
-        self.assertIn('<svg id="graph"', html)
+        self.assertIn('<canvas id="graph"', html)
         self.assertIn("layout(state.model)", js)
-        self.assertIn("const steps = 520", js)
+        self.assertIn("function layout(model)", js)
+        self.assertNotIn("const steps = 520", js)
         self.assertNotIn("requestAnimationFrame", js)
-        self.assertIn("viewBox", js)
+        self.assertNotIn("node.vx", js)
+        self.assertIn("fitView", js)
+        self.assertIn("levelOfDetail", js)
 
-    def test_constellation_is_projected_in_three_dimensions(self) -> None:
+    def test_constellation_is_projected_and_zoomable(self) -> None:
         js = _text(JS)
-        for token in ("node.z", "node.vz", "projectNodes", "PERSPECTIVE",
-                      "camera.yaw", "camera.pitch", "camera.zoom"):
+        for token in ("node.z", "function project", "PERSPECTIVE",
+                      "view.yaw", "view.pitch", "view.scale"):
             self.assertIn(token, js, f"3D layout is missing {token}")
-        # pointer drag orbits, wheel zooms, and release eases to rest.
         for token in ("pointerdown", "pointermove", "pointerup", "wheel",
-                      "settleOrbit", "camera.vYaw"):
+                      "fitView", "setZoomRatio", "bindCanvas"):
             self.assertIn(token, js, f"orbit interaction is missing {token}")
-        self.assertIn('svg.addEventListener("wheel"', js)
+        self.assertIn('canvas.addEventListener("wheel"', js)
         self.assertIn("passive: false", js)
-        # depth must use the existing vocabulary, never shading or blur.
+        # depth must use size, glyph density and edge opacity, never shading.
         self.assertIn("glyphFor(node.degree, node.depth)", js)
-        self.assertIn("node.depth * 0.26", js)
-        self.assertIn("stroke-opacity", js)
-        self.assertIn('group.setAttribute("opacity"', js)
+        self.assertIn("node.depth * 0.50", js)
+        self.assertIn("ctx.strokeStyle", js)
+        self.assertIn("drawClusters", js)
+        self.assertIn("drawNodes", js)
         self.assertNotIn("filter:", _text(CSS))
         self.assertNotIn("backdrop-filter", _text(CSS))
         self.assertNotIn("box-shadow: inset 0 0", _text(CSS))
+
+    def test_zoom_controls_and_fit_exist(self) -> None:
+        html = _text(INDEX)
+        js = _text(JS)
+        for element in ("zoom-in", "zoom-out", "zoom-fit", "zoom-slider", "lod-state"):
+            self.assertIn(f'id="{element}"', html)
+        self.assertIn('el.zoomSlider.addEventListener("input"', js)
+        self.assertIn('el.zoomFit.addEventListener("click"', js)
+        self.assertIn("model.fitScale", js)
+
+    def test_sources_panel_reads_the_collector(self) -> None:
+        html = _text(INDEX)
+        js = _text(JS)
+        self.assertIn('id="sources-list"', html)
+        self.assertIn('id="sources-sync"', html)
+        self.assertIn('fetchJSON("/api/sources"', js)
+        self.assertIn('postJSON("/api/sources/sync"', js)
+        self.assertIn("sourceGlyph", js)
+        self.assertIn("collector.last_error", js)
 
     def test_prune_control_is_unavailable_until_a_node_is_selected(self) -> None:
         html = _text(INDEX)
@@ -200,16 +219,23 @@ class AppUiTests(unittest.TestCase):
         self.assertIn("prune-diff", _text(CSS))
         self.assertIn("text-decoration: line-through", _text(CSS))
 
-    def test_confirm_is_disabled_when_the_preview_endpoint_is_absent(self) -> None:
+    def test_live_mode_never_falls_back_to_fixture_prune_previews(self) -> None:
         data = json.loads(_text(FIXTURES))
         preview = data["prune_preview"]
         js = _text(JS)
         self.assertEqual(preview["mode"], "fixture")
-        self.assertIn('GET /api/prune/preview is absent', js)
-        self.assertIn("state.prune.blocked = Boolean(reason)", js)
+        self.assertIn('state.source === "fixture"', js)
+        self.assertIn('"fixture preview · confirm disabled"', js)
+        self.assertIn("state.prune.blocked = Boolean(", js)
         self.assertIn("el.pruneConfirm.disabled = state.prune.blocked || state.prune.busy", js)
         self.assertIn('id="prune-confirm" disabled', _text(INDEX))
         self.assertIn('id="prune-reason"', _text(INDEX))
+
+    def test_target_only_archive_is_not_disabled(self) -> None:
+        js = _text(JS)
+        self.assertIn("confirm archives the target only", js)
+        self.assertNotIn("associations left alone · confirm disabled", js)
+        self.assertIn("candidates.length === 0", js)
 
     def test_escape_cancels_and_enter_never_confirms(self) -> None:
         js = _text(JS)
@@ -228,6 +254,7 @@ class AppUiTests(unittest.TestCase):
         self.assertIn('postJSON("/api/prune", {', js)
         self.assertIn("run_id: preview.run_id", js)
         self.assertIn("candidate_ids: ids", js)
+        self.assertIn("confirm: true", js)
         self.assertIn("renderVerification(result.data)", js)
 
     def test_app_files_have_no_inline_event_handlers(self) -> None:
