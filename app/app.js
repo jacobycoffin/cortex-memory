@@ -1898,6 +1898,9 @@ window.cortexMenuAction = function cortexMenuAction(action) {
   }
   if (name === "prune") {
     setView("constellation");
+    if (!state.selectedId && state.model.topNodes && state.model.topNodes.length) {
+      select(state.model.topNodes[0].id);
+    }
     if (state.selectedId) openPrunePreview();
     else flashRailNote("select a memory first · prune preview");
     return "prune";
