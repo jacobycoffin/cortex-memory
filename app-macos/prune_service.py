@@ -95,7 +95,7 @@ def _backup_snapshot() -> None:
             stdlib.execute("PRAGMA busy_timeout=30000")
             dest = sqlite3.connect(str(tmp), timeout=30)
             try:
-                stdlib.backup(dest, pages=4096, sleep=0.001)
+                stdlib.backup(dest, pages=8192)
                 dest.execute("PRAGMA integrity_check").fetchone()
             finally:
                 dest.close()

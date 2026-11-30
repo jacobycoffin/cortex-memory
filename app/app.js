@@ -1865,7 +1865,7 @@ async function loadSources() {
 
 function scheduleSourcesPoll() {
   if (state.sources && state.sources.collector
-      && (state.sources.collector.running || state.sources.collector.blocked)) {
+      && state.sources.collector.running) {
     window.setTimeout(function poll() {
       loadSources().then(scheduleSourcesPoll);
     }, 5000);
