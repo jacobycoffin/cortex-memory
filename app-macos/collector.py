@@ -45,6 +45,7 @@ _WAKE = threading.Event()
 _RUNNING = False
 _LAST_FINGERPRINT: dict[str, Any] | None = None
 _LAST_PROGRESS_WRITE = 0.0
+_RUN_TOTALS: dict[str, int] = {}
 
 
 def configure(*, state_path: str | Path, staging_db: str | Path, source_root: str | Path, port: int = 8787) -> None:
@@ -233,6 +234,10 @@ def _progress(_source: str, payload: dict[str, Any]) -> None:
         source["current_rowid"] = int(payload.get("current_rowid") or 0)
         state["running"] = True
         state["status"] = "collecting"
+        state["backfill"] = {
+            "current_rowid": int(payload.get("current_rowid") or 0),
+            **_RUN_TOTALS,
+        }
     if time.time() - _LAST_PROGRESS_WRITE >= PROGRESS_WRITE_SECONDS:
         _write_state()
 
@@ -347,7 +352,7 @@ def _apply_stats(stats: list[Any]) -> None:
 
 
 def run_once(*, force: bool = False, reason: str = "schedule") -> bool:
-    global _RUNNING, _LAST_FINGERPRINT
+    global _RUNNING, _LAST_FINGERPRINT, _RUN_TOTALS
     with _LOCK:
         if _RUNNING:
             return False
@@ -366,6 +371,7 @@ def run_once(*, force: bool = False, reason: str = "schedule") -> bool:
             )
             return True
         _LAST_FINGERPRINT = fingerprint
+        _RUN_TOTALS = _chat_totals()
         from cortex.macos_ingest.pipeline import IngestRunner
 
         runner = IngestRunner(
