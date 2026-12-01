@@ -458,7 +458,7 @@ function drawWire(ctx, level) {
       ctx.moveTo(edge.ax, edge.ay);
       ctx.lineTo(edge.bx, edge.by);
     });
-    ctx.globalAlpha = (0.10 + ((bucket + 1) / buckets) * 0.22) * alphaScale;
+    ctx.globalAlpha = (0.075 + ((bucket + 1) / buckets) * 0.17) * alphaScale;
     ctx.stroke();
   }
   ctx.globalAlpha = 1;
@@ -639,9 +639,9 @@ function drawNodes(ctx, level) {
     const alphaScale = node.region ? regionAlpha(node.region) : 1;
     if (alphaScale < 0.3 && node.id !== selected && node.id !== hovered) return;
     const hot = node.id === selected || node.id === hovered;
-    const alpha = (hot ? 1 : 0.10 + node.depth * 0.18) * alphaScale;
+    const alpha = (hot ? 1 : 0.22 + node.depth * 0.30) * alphaScale;
     if (level === "regions") {
-      const dot = 1.0 + (num(node.strength) || 0.5) * 0.9;
+      const dot = 1.3 + (num(node.strength) || 0.5) * 1.0;
       ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#9696b4");
       ctx.globalAlpha = alpha;
       ctx.fillRect(node.px - dot / 2, node.py - dot / 2, dot, dot);
