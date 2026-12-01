@@ -152,6 +152,33 @@ class AppServerTests(unittest.TestCase):
         self.assertIn('src="brain.js"', body)
 
 
+class DbWatcherTests(unittest.TestCase):
+    def test_new_rows_become_live_events(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="cortex-db-watcher-")
+        try:
+            path = Path(tmp) / "watch.db"
+            store = CortexStore(path)
+            first, _ = store.add_memory("Fictional watcher seed memory.")
+            bus = server.LiveBus()
+            watcher = server.DbWatcher(path, bus)
+            watcher._prime()
+            second, _ = store.add_memory("Fictional watcher follow-up memory.")
+            store.add_edge(first, second, "supports")
+            store.set_state(second, "archived", reason="test")
+            store.close()
+            watcher.poll()
+            events = bus.replay()
+            names = [event["event"] for event in events]
+            self.assertIn("write.commit", names)
+            self.assertIn("link.create", names)
+            self.assertIn("prune.apply", names)
+            writes = [event for event in events if event["event"] == "write.commit"]
+            self.assertTrue(any(event["memory_ids"] == [second] for event in writes))
+            self.assertTrue(all("content" not in event for event in events))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class PruneServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

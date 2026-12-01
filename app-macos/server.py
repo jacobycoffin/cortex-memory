@@ -568,6 +568,123 @@ def _json_body(handler: BaseHTTPRequestHandler) -> dict:
     return payload
 
 
+class DbWatcher(threading.Thread):
+    """Turn new rows in the snapshot into live events, without agent changes."""
+
+    daemon = True
+
+    def __init__(self, path: Path, bus: "LiveBus") -> None:
+        super().__init__(name="cortex-db-watcher", daemon=True)
+        self.path = path
+        self.bus = bus
+        self.stop_event = threading.Event()
+        self.seq = 0
+        self.last_memory = ""
+        self.last_edge = ""
+        self.last_lifecycle = 0
+
+    def _next(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    def _emit(self, event: str, **fields) -> None:
+        payload = {
+            "schema_version": 1,
+            "trace_id": "db",
+            "span_id": "db",
+            "seq": self._next(),
+            "ts": int(datetime.now(timezone.utc).timestamp() * 1000),
+            "event": event,
+            "memory_ids": [],
+            "edge": None,
+            "score": None,
+            "latency_ms": None,
+            "query_hash": None,
+            "session_id": None,
+        }
+        payload.update(fields)
+        self.bus.publish(payload)
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=3)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=3000")
+        return con
+
+    def _prime(self) -> None:
+        con = self._connect()
+        try:
+            self.last_memory = (con.execute("SELECT MAX(created_at) FROM memories").fetchone()[0] or "")
+            self.last_edge = (con.execute("SELECT MAX(created_at) FROM edges").fetchone()[0] or "")
+            self.last_lifecycle = int(con.execute("SELECT COALESCE(MAX(event_id),0) FROM lifecycle_events").fetchone()[0] or 0)
+        finally:
+            con.close()
+
+    def poll(self) -> None:
+        con = self._connect()
+        try:
+            rows = con.execute(
+                "SELECT id, kind, source_ref, source_type, importance, created_at"
+                " FROM memories WHERE created_at > ? ORDER BY created_at LIMIT 20",
+                (self.last_memory,),
+            ).fetchall()
+            for row in rows:
+                self.last_memory = max(self.last_memory, str(row["created_at"] or ""))
+                self._emit(
+                    "write.commit",
+                    memory_ids=[str(row["id"])],
+                    kind=str(row["kind"] or "semantic"),
+                    cluster=cluster_key(row["source_ref"], row["source_type"], row["kind"]),
+                    score=row["importance"],
+                )
+
+            rows = con.execute(
+                "SELECT src_id, dst_id, relation, created_at FROM edges"
+                " WHERE created_at > ? ORDER BY created_at LIMIT 20",
+                (self.last_edge,),
+            ).fetchall()
+            for row in rows:
+                self.last_edge = max(self.last_edge, str(row["created_at"] or ""))
+                self._emit(
+                    "link.create",
+                    memory_ids=[str(row["src_id"]), str(row["dst_id"])],
+                    edge={
+                        "src_id": str(row["src_id"]),
+                        "dst_id": str(row["dst_id"]),
+                        "relation": str(row["relation"] or "related"),
+                    },
+                )
+
+            rows = con.execute(
+                "SELECT event_id, memory_id, from_state, to_state FROM lifecycle_events"
+                " WHERE event_id > ? ORDER BY event_id LIMIT 20",
+                (self.last_lifecycle,),
+            ).fetchall()
+            for row in rows:
+                self.last_lifecycle = max(self.last_lifecycle, int(row["event_id"]))
+                if str(row["to_state"] or "") not in {"archived", "cold"}:
+                    continue
+                self._emit(
+                    "prune.apply" if str(row["to_state"]) == "archived" else "archive",
+                    memory_ids=[str(row["memory_id"])],
+                    from_state=str(row["from_state"] or ""),
+                    to_state=str(row["to_state"] or ""),
+                )
+        finally:
+            con.close()
+
+    def run(self) -> None:
+        try:
+            self._prime()
+        except Exception:
+            return
+        while not self.stop_event.wait(1.0):
+            try:
+                self.poll()
+            except Exception:
+                continue
+
+
 class QuietServer(ThreadingHTTPServer):
     """Keep dropped browser connections out of the app log."""
 
@@ -806,6 +923,8 @@ def main() -> None:
     except BlockingIOError:
         print(f"cortex is already running; lock held at {LOCK_PATH}", flush=True)
         return
+    watcher = DbWatcher(DB_PATH, LIVE)
+    watcher.start()
     if not DB_PATH.is_file():
         raise SystemExit(f"no database at {DB_PATH}")
     if not (STATIC / "index.html").is_file():

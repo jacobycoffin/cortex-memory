@@ -824,6 +824,18 @@ function addMemoryNode(memory) {
   return node;
 }
 
+function hydrateNode(id) {
+  fetchJSON("/api/memory?id=" + encodeURIComponent(id), 3000).then(function got(memory) {
+    const node = state.model && state.model.byId.get(id);
+    if (!node || !memory) return;
+    if (memory.content) node.title = oneLine(memory.content) || node.title;
+    if (memory.kind) node.kind = String(memory.kind);
+    if (memory.importance != null) node.strength = num(memory.importance);
+    if (state.selectedId === id) select(id);
+    else draw();
+  });
+}
+
 function flyTo(node) {
   if (!node) return;
   if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -1088,6 +1100,7 @@ function handleLiveEvent(event) {
     ids.slice(0, 12).forEach(function written(id) {
       if (!state.model.byId.has(id)) {
         addMemoryNode({ id: id, kind: event.kind || "semantic", cluster: event.cluster || "other", content: "", state: "active", importance: event.score });
+        hydrateNode(id);
       }
       flashNode(id, "birth", 1100);
     });
@@ -1107,6 +1120,34 @@ function handleLiveEvent(event) {
     wave("sleep");
   }
   draw();
+}
+
+function reportRender() {
+  const shell = window.CortexShell && window.CortexShell.state;
+  let renderer = "";
+  try {
+    const gl = shell && shell.gl;
+    if (gl) {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      renderer = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "") : "";
+    }
+  } catch (error) {
+    renderer = "";
+  }
+  fetch("/api/events", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      schema_version: 1,
+      event: "render.ready",
+      trace_id: "boot",
+      seq: 1,
+      memory_ids: [],
+      shell_ready: Boolean(shell && shell.ready),
+      triangles: shell ? shell.count : 0,
+      renderer: renderer.slice(0, 120),
+    }),
+  }).catch(function ignore() {});
 }
 
 function connectLive() {
@@ -1161,6 +1202,11 @@ function renderRegions() {
 }
 
 function startInertia() {
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    view.vYaw = 0;
+    view.vPitch = 0;
+    return;
+  }
   if (state.inertiaFrame) return;
   const step = function step() {
     view.yaw += view.vYaw;
@@ -1346,6 +1392,7 @@ async function load() {
   renderRegions();
   fit();
   connectLive();
+  reportRender();
   document.body.dataset.ready = "true";
   window.__brain = {
     state: state,

@@ -74,6 +74,7 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("function focusMemory", js)
         self.assertIn("function flyTo", js)
         self.assertIn("recall.candidates", js)
+        self.assertIn("function hydrateNode", js)
         self.assertNotIn("setInterval", js)
 
     def test_brain_shell_is_a_shaded_webgl_surface(self) -> None:
