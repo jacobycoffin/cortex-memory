@@ -73,7 +73,7 @@ const REGION_BY_KEY = new Map(REGION_DEFS.map(function map(region) { return [reg
 
 const state = {
   model: null,
-  shell: [],
+  wire: [],
   slots: {},
   slotCursor: {},
   selectedId: null,
@@ -184,18 +184,25 @@ function decodeBase64(b64) {
   return new Int16Array(bytes.buffer);
 }
 
-function buildShellFromAsset() {
-  const values = decodeBase64(BRAIN_SHELL_B64);
-  const points = [];
-  const count = values.length / 3;
+function buildWireFromAsset() {
+  const values = decodeBase64(BRAIN_WIRE_B64);
+  const edges = [];
+  const count = values.length / 6;
   for (let index = 0; index < count; index += 1) {
-    const x = values[index * 3] / BRAIN_SCALE;
-    const y = values[index * 3 + 1] / BRAIN_SCALE;
-    const z = values[index * 3 + 2] / BRAIN_SCALE;
-    const alpha = 0.09 + ((hashString(index + "s") % 1000) / 1000) * 0.12;
-    points.push({ x: x, y: y, z: z, alpha: alpha });
+    const base = index * 6;
+    const a = {
+      x: values[base] / BRAIN_SCALE,
+      y: values[base + 1] / BRAIN_SCALE,
+      z: values[base + 2] / BRAIN_SCALE,
+    };
+    const b = {
+      x: values[base + 3] / BRAIN_SCALE,
+      y: values[base + 4] / BRAIN_SCALE,
+      z: values[base + 5] / BRAIN_SCALE,
+    };
+    edges.push({ a: a, b: b, alpha: 0.045 + ((hashString(index + "w") % 1000) / 1000) * 0.075 });
   }
-  return points;
+  return edges;
 }
 
 function buildSlots() {
@@ -329,13 +336,13 @@ function projectPoint(x, y, z) {
 function projectAll() {
   let near = -Infinity;
   let far = Infinity;
-  state.shell.forEach(function place(point) {
-    const screen = projectPoint(point.x, point.y, point.z);
-    point.px = screen.x;
-    point.py = screen.y;
-    point.persp = screen.depth;
-    near = Math.max(near, screen.depth);
-    far = Math.min(far, screen.depth);
+  state.wire.forEach(function place(edge) {
+    const a = projectPoint(edge.a.x, edge.a.y, edge.a.z);
+    const b = projectPoint(edge.b.x, edge.b.y, edge.b.z);
+    edge.ax = a.x; edge.ay = a.y; edge.bx = b.x; edge.by = b.y;
+    edge.persp = (a.depth + b.depth) / 2;
+    near = Math.max(near, edge.persp);
+    far = Math.min(far, edge.persp);
   });
   state.model.nodes.forEach(function place(node) {
     const screen = projectPoint(node.x, node.y, node.z);
@@ -346,8 +353,8 @@ function projectAll() {
     far = Math.min(far, screen.depth);
   });
   const span = Math.max(0.0001, near - far);
-  state.shell.forEach(function depth(point) {
-    point.depth = clamp((point.persp - far) / span, 0, 1);
+  state.wire.forEach(function depth(edge) {
+    edge.depth = clamp((edge.persp - far) / span, 0, 1);
   });
   state.model.nodes.forEach(function depth(node) {
     node.depth = clamp((node.persp - far) / span, 0, 1);
@@ -364,11 +371,11 @@ function bounds() {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  state.shell.forEach(function include(point) {
-    minX = Math.min(minX, point.px);
-    minY = Math.min(minY, point.py);
-    maxX = Math.max(maxX, point.px);
-    maxY = Math.max(maxY, point.py);
+  state.wire.forEach(function include(edge) {
+    minX = Math.min(minX, edge.ax, edge.bx);
+    minY = Math.min(minY, edge.ay, edge.by);
+    maxX = Math.max(maxX, edge.ax, edge.bx);
+    maxY = Math.max(maxY, edge.ay, edge.by);
   });
   if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 1, maxY: 1 };
   return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
@@ -436,15 +443,24 @@ function regionAlpha(region) {
   return state.focusRegion && state.focusRegion !== region.key ? 0.20 : 1;
 }
 
-function drawShell(ctx, level) {
+function drawWire(ctx, level) {
+  const buckets = 5;
   const alphaScale = level === "memories" ? 0.55 : 1;
-  ctx.fillStyle = "#9696b4";
-  state.shell.forEach(function draw(point) {
-    if (point.px < -2 || point.px > view.width + 2 || point.py < -2 || point.py > view.height + 2) return;
-    ctx.globalAlpha = point.alpha * alphaScale * (1.15 + point.depth * 0.65);
-    const size = 1.1;
-    ctx.fillRect(point.px, point.py, size, size);
-  });
+  ctx.strokeStyle = "#9696b4";
+  ctx.lineWidth = 0.55;
+  for (let bucket = 0; bucket < buckets; bucket += 1) {
+    ctx.beginPath();
+    state.wire.forEach(function add(edge) {
+      const index = Math.min(buckets - 1, Math.floor(edge.depth * buckets));
+      if (index !== bucket) return;
+      if ((edge.ax < -40 && edge.bx < -40) || (edge.ax > view.width + 40 && edge.bx > view.width + 40)) return;
+      if ((edge.ay < -40 && edge.by < -40) || (edge.ay > view.height + 40 && edge.by > view.height + 40)) return;
+      ctx.moveTo(edge.ax, edge.ay);
+      ctx.lineTo(edge.bx, edge.by);
+    });
+    ctx.globalAlpha = (0.10 + ((bucket + 1) / buckets) * 0.22) * alphaScale;
+    ctx.stroke();
+  }
   ctx.globalAlpha = 1;
 }
 
@@ -454,11 +470,13 @@ function drawContour(ctx, level) {
   const cols = Math.max(1, Math.ceil(view.width / cell));
   const rows = Math.max(1, Math.ceil(view.height / cell));
   const occupied = new Uint8Array(cols * rows);
-  state.shell.forEach(function mark(point) {
-    if (point.px < 0 || point.px >= view.width || point.py < 0 || point.py >= view.height) return;
-    const col = Math.min(cols - 1, Math.floor(point.px / cell));
-    const row = Math.min(rows - 1, Math.floor(point.py / cell));
-    occupied[row * cols + col] = 1;
+  state.wire.forEach(function mark(edge) {
+    [ [edge.ax, edge.ay], [edge.bx, edge.by] ].forEach(function point(pair) {
+      if (pair[0] < 0 || pair[0] >= view.width || pair[1] < 0 || pair[1] >= view.height) return;
+      const col = Math.min(cols - 1, Math.floor(pair[0] / cell));
+      const row = Math.min(rows - 1, Math.floor(pair[1] / cell));
+      occupied[row * cols + col] = 1;
+    });
   });
   const filled = new Uint8Array(cols * rows);
   for (let row = 1; row < rows - 1; row += 1) {
@@ -473,14 +491,14 @@ function drawContour(ctx, level) {
     }
   }
   ctx.save();
-  ctx.fillStyle = "#a7a3bc";
-  ctx.globalAlpha = level === "regions" ? 0.55 : 0.35;
+  ctx.fillStyle = "#b8b4c8";
+  ctx.globalAlpha = level === "regions" ? 0.7 : 0.4;
   for (let row = 1; row < rows - 1; row += 1) {
     for (let col = 1; col < cols - 1; col += 1) {
       const index = row * cols + col;
       if (!filled[index]) continue;
       if (filled[index - 1] && filled[index + 1] && filled[index - cols] && filled[index + cols]) continue;
-      ctx.fillRect(col * cell + cell / 2, row * cell + cell / 2, 1.3, 1.3);
+      ctx.fillRect(col * cell + cell / 2, row * cell + cell / 2, 1.4, 1.4);
     }
   }
   ctx.restore();
@@ -621,7 +639,7 @@ function drawNodes(ctx, level) {
     const alphaScale = node.region ? regionAlpha(node.region) : 1;
     if (alphaScale < 0.3 && node.id !== selected && node.id !== hovered) return;
     const hot = node.id === selected || node.id === hovered;
-    const alpha = (hot ? 1 : 0.13 + node.depth * 0.24) * alphaScale;
+    const alpha = (hot ? 1 : 0.10 + node.depth * 0.18) * alphaScale;
     if (level === "regions") {
       const dot = 1.0 + (num(node.strength) || 0.5) * 0.9;
       ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#9696b4");
@@ -708,7 +726,7 @@ function draw() {
   projectAll();
   const level = lod();
   updateCaption(level);
-  drawShell(ctx, level);
+  drawWire(ctx, level);
   drawContour(ctx, level);
   drawEdges(ctx, level);
   drawRegionLabels(ctx, level);
@@ -867,7 +885,7 @@ async function load() {
     return;
   }
   state.slots = buildSlots();
-  state.shell = buildShellFromAsset();
+  state.wire = buildWireFromAsset();
   state.model = buildModel(raw);
   if (el.state) el.state.textContent = "static 3d";
   if (el.source) {
