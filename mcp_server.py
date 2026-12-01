@@ -437,7 +437,8 @@ def _call_tool(service: CortexService, name: str, args: dict[str, Any]) -> Any:
                 latency_ms=(time.perf_counter() - started) * 1000,
                 query_hash=digest,
             )
-            return {"results": results}
+            context = live_trace.current_trace()
+            return {"results": results, "trace_id": context.trace_id if context else None}
     if name == "context_brief":
         task = str(args.get("task") or "")
         text = service.brief(task, project=args.get("project"), limit=int(args.get("limit") or 8))
@@ -458,6 +459,9 @@ def _call_tool(service: CortexService, name: str, args: dict[str, Any]) -> Any:
                 memory_ids=[stored_id] if stored_id else [],
                 created=stored.get("created") if isinstance(stored.get("created"), bool) else None,
             )
+            if isinstance(result, dict):
+                context = live_trace.current_trace()
+                result.setdefault("trace_id", context.trace_id if context else None)
             return result
     if name == "forget":
         with live_trace.trace_context(session_id=_trace_session(args)):
@@ -469,6 +473,9 @@ def _call_tool(service: CortexService, name: str, args: dict[str, Any]) -> Any:
                 memory_ids=[stored_id] if stored_id else [],
                 archived=stored.get("archived") if isinstance(stored.get("archived"), bool) else None,
             )
+            if isinstance(result, dict):
+                context = live_trace.current_trace()
+                result.setdefault("trace_id", context.trace_id if context else None)
             return result
     if name == "stats":
         return service.stats()

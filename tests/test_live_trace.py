@@ -252,9 +252,12 @@ class InstrumentationTests(unittest.TestCase):
                 return {"id": memory_id, "archived": True, "reason": reason}
 
         with mock.patch.object(live_trace, "emit", side_effect=collector):
-            _call_tool(FakeService(), "memory_search", {"query": query_text, "limit": 2})
-            _call_tool(FakeService(), "remember", {"content": content_text, "session_id": "s"})
-            _call_tool(FakeService(), "forget", {"id": "memory-two", "reason": content_text})
+            search = _call_tool(FakeService(), "memory_search", {"query": query_text, "limit": 2})
+            written = _call_tool(FakeService(), "remember", {"content": content_text, "session_id": "s"})
+            forgotten = _call_tool(FakeService(), "forget", {"id": "memory-two", "reason": content_text})
+        self.assertEqual(len(search["trace_id"]), 32)
+        self.assertEqual(len(written["trace_id"]), 32)
+        self.assertEqual(len(forgotten["trace_id"]), 32)
 
         self.assertEqual(
             collector.names,
