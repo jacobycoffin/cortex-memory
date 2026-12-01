@@ -545,6 +545,16 @@ def _json_body(handler: BaseHTTPRequestHandler) -> dict:
     return payload
 
 
+class QuietServer(ThreadingHTTPServer):
+    """Keep dropped browser connections out of the app log."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "CortexMac/2.0"
 
@@ -779,7 +789,7 @@ def main() -> None:
         raise SystemExit(f"no app at {STATIC}")
     prune_module.warmup_async()
     collector_module.start()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server = QuietServer((HOST, PORT), Handler)
     server.daemon_threads = True
     print(
         f"cortex app on http://{HOST}:{PORT}/  db={DB_PATH}  static={STATIC}",

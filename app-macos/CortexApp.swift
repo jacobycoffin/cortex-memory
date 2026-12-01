@@ -49,8 +49,8 @@ final class MenuController: NSViewController {
         root.addSubview(statusLabel)
 
         let actions: [(String, String)] = [
-            ("open constellation", "constellation"),
             ("open brain", "brain"),
+            ("open constellation", "constellation"),
             ("start sleep cycle", "sleep"),
             ("prune preview", "prune"),
             ("sync sources", "sync"),

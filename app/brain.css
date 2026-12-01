@@ -142,11 +142,21 @@ body {
   letter-spacing: .06em;
 }
 
-#brain {
+.canvas-wrap {
+  position: relative;
   flex: 1 1 auto;
-  width: 100%;
   min-height: 0;
+}
+#brain-shell,
+#brain {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   display: block;
+}
+#brain-shell { pointer-events: none; }
+#brain {
   cursor: grab;
   touch-action: none;
   background: transparent;

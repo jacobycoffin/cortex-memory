@@ -22,7 +22,10 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("<title>cortex brain</title>", html)
         self.assertIn('href="brain.css"', html)
         self.assertIn('src="brain-mesh.js"', html)
+        self.assertIn('src="brain-surface.js"', html)
+        self.assertIn('src="brain-shell.js"', html)
         self.assertIn('src="brain.js"', html)
+        self.assertIn('<canvas id="brain-shell"', html)
         self.assertIn('<canvas id="brain"', html)
         self.assertIn('id="region-list"', html)
         self.assertIn('id="brain-selected"', html)
@@ -68,7 +71,32 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("/api/events/stream", js)
         self.assertIn("ensureAnimations", js)
         self.assertIn("brain-search", _text(HTML))
+        self.assertIn("function focusMemory", js)
+        self.assertIn("function flyTo", js)
+        self.assertIn("recall.candidates", js)
         self.assertNotIn("setInterval", js)
+
+    def test_brain_shell_is_a_shaded_webgl_surface(self) -> None:
+        shell = _text(APP / "brain-shell.js")
+        surface = _text(APP / "brain-surface.js")
+        self.assertIn("webgl", shell)
+        self.assertIn("gl_Position", shell)
+        self.assertIn("BRAIN_SURFACE", shell)
+        self.assertIn("positions", surface)
+        self.assertIn("triangleCount", surface)
+        self.assertIn("Grab3D", surface)
+        self.assertGreater(len(surface), 200000)
+
+    def test_brain_camera_is_full_orbit_and_has_reduced_motion(self) -> None:
+        js = _text(JS)
+        self.assertIn("view.yaw += dYaw", js)
+        self.assertIn("clamp(view.pitch + dPitch, -1.45, 1.45)", js)
+        self.assertIn("prefers-reduced-motion", js)
+        self.assertIn("startInertia", js)
+
+    def test_installer_prevents_duplicate_instances(self) -> None:
+        installer = _text(ROOT / "app-macos" / "install_mac_app.sh")
+        self.assertIn("LSMultipleInstancesProhibited", installer)
 
 
 if __name__ == "__main__":

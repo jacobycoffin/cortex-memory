@@ -25,7 +25,7 @@
     <h1 class="sr" id="brain-title">brain</h1>
     <div class="canvas-head">
       <span id="brain-caption">brain · loading</span>
-      <span class="hint">drag to turn · wheel to zoom · click a memory</span>
+      <span class="hint">drag to orbit · shift-drag to pan · wheel to zoom · double-click to fit</span>
       <span class="tools">
         <button type="button" id="brain-zoom-out" class="tool" aria-label="zoom out">−</button>
         <input id="brain-zoom" type="range" min="1" max="6" step="0.1" value="1" aria-label="brain zoom">
@@ -34,11 +34,14 @@
         <span id="brain-lod" class="lod">lod: regions</span>
       </span>
     </div>
-    <canvas id="brain" tabindex="0" role="img"
-            aria-label="a hollow brain filled with memories · drag to turn, wheel to zoom, click a memory"></canvas>
+    <div class="canvas-wrap">
+      <canvas id="brain-shell" aria-hidden="true"></canvas>
+      <canvas id="brain" tabindex="0" role="img"
+              aria-label="a hollow brain filled with memories · drag to turn, wheel to zoom, click a memory"></canvas>
+    </div>
     <div class="canvas-foot">
       <span id="brain-legend">· shell: structure · ░ ▒ ▓ █: memory density · hairline: edge</span>
-      <span>limited orbit · no idle motion</span>
+      <span>full orbit · zero idle motion</span>
     </div>
   </section>
 
@@ -72,7 +75,7 @@
     </div>
 
     <div class="rail-foot">
-      <p>live 3d · watching</p>
+      <p>live 3d · event feed</p>
       <p>click a region to focus · click a memory to inspect</p>
       <button class="tool constellation-link" type="button" id="open-constellation">open constellation</button>
       <p class="credit">model: Grab3D Human Brain · CC0 1.0</p>
@@ -80,6 +83,8 @@
   </aside>
 </main>
 
+<script src="brain-surface.js" defer></script>
+<script src="brain-shell.js" defer></script>
 <script src="brain-mesh.js" defer></script>
 <script src="brain.js" defer></script>
 </body>

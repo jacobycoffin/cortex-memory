@@ -105,6 +105,7 @@ const el = {};
 
 function cache() {
   el.canvas = document.getElementById("brain");
+  el.shell = document.getElementById("brain-shell");
   el.caption = document.getElementById("brain-caption");
   el.count = document.getElementById("brain-count");
   el.state = document.getElementById("brain-state");
@@ -457,7 +458,7 @@ function drawWire(ctx, level) {
   const buckets = 5;
   const alphaScale = level === "memories" ? 0.55 : 1;
   ctx.strokeStyle = "#9696b4";
-  ctx.lineWidth = 0.55;
+  ctx.lineWidth = 0.7;
   for (let bucket = 0; bucket < buckets; bucket += 1) {
     ctx.beginPath();
     state.wire.forEach(function add(edge) {
@@ -468,7 +469,7 @@ function drawWire(ctx, level) {
       ctx.moveTo(edge.ax, edge.ay);
       ctx.lineTo(edge.bx, edge.by);
     });
-    ctx.globalAlpha = (0.075 + ((bucket + 1) / buckets) * 0.17) * alphaScale;
+    ctx.globalAlpha = (0.11 + ((bucket + 1) / buckets) * 0.30) * alphaScale;
     ctx.stroke();
   }
   ctx.globalAlpha = 1;
@@ -502,7 +503,7 @@ function drawContour(ctx, level) {
   }
   ctx.save();
   ctx.fillStyle = "#b8b4c8";
-  ctx.globalAlpha = level === "regions" ? 0.7 : 0.4;
+  ctx.globalAlpha = level === "regions" ? 0.34 : 0.26;
   for (let row = 1; row < rows - 1; row += 1) {
     for (let col = 1; col < cols - 1; col += 1) {
       const index = row * cols + col;
@@ -650,9 +651,9 @@ function drawNodes(ctx, level) {
     if (alphaScale < 0.3 && node.id !== selected && node.id !== hovered) return;
     const hot = node.id === selected || node.id === hovered;
     const archived = state.archived.has(node.id);
-    const alpha = (hot ? 1 : 0.22 + node.depth * 0.30) * alphaScale * (archived ? 0.22 : 1);
+    const alpha = (hot ? 1 : 0.12 + node.depth * 0.20) * alphaScale * (archived ? 0.22 : 1);
     if (level === "regions") {
-      const dot = 1.3 + (num(node.strength) || 0.5) * 1.0;
+      const dot = 1.1 + (num(node.strength) || 0.5) * 0.8;
       ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#9696b4");
       ctx.globalAlpha = alpha;
       ctx.fillRect(node.px - dot / 2, node.py - dot / 2, dot, dot);
@@ -737,8 +738,13 @@ function draw() {
   projectAll();
   const level = lod();
   updateCaption(level);
-  drawWire(ctx, level);
-  drawContour(ctx, level);
+  const shell = window.CortexShell && window.CortexShell.state;
+  if (shell && shell.ready) {
+    window.CortexShell.draw(view);
+  } else {
+    drawWire(ctx, level);
+    drawContour(ctx, level);
+  }
   drawEdges(ctx, level);
   drawRegionLabels(ctx, level);
   drawNodes(ctx, level);
@@ -1044,7 +1050,7 @@ function handleLiveEvent(event) {
   const name = event.event;
   if (name === "recall.start") {
     wave("recall");
-  } else if (name === "recall.candidate") {
+  } else if (name === "recall.candidate" || name === "recall.candidates") {
     ids.slice(0, 80).forEach(function candidate(id) { flashNode(id, "candidate", 420); });
   } else if (name === "recall.hop") {
     const edge = event.edge || {};
@@ -1071,7 +1077,7 @@ function handleLiveEvent(event) {
     flightBetween(src, dst, "link");
     flashNode(src, "link", 700);
     flashNode(dst, "link", 700);
-  } else if (name === "prune.apply" || name === "prune.archive") {
+  } else if (name === "prune.apply" || name === "prune.archive" || name === "archive") {
     ids.forEach(function pruned(id) {
       state.archived.add(id);
       flashNode(id, "prune", 900);
@@ -1306,6 +1312,7 @@ async function load() {
     return;
   }
   state.slots = buildSlots();
+  if (el.shell && window.CortexShell) window.CortexShell.init(el.shell);
   state.wire = buildWireFromAsset();
   state.model = buildModel(raw);
   if (el.state) el.state.textContent = "static 3d";
