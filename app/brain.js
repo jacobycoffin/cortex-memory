@@ -438,8 +438,10 @@ function setRatio(value, focusX, focusY) {
   const previous = view.scale || target;
   const factor = target / previous;
   if (Number.isFinite(focusX) && Number.isFinite(focusY)) {
-    view.panX = focusX - (focusX - view.panX) * factor;
-    view.panY = focusY - (focusY - view.panY) * factor;
+    const originX = view.width / 2;
+    const originY = view.height / 2;
+    view.panX = (focusX - originX) - ((focusX - originX) - view.panX) * factor;
+    view.panY = (focusY - originY) - ((focusY - originY) - view.panY) * factor;
   }
   view.scale = target;
   updateZoom();
@@ -643,42 +645,78 @@ function drawNodes(ctx, level) {
   const hovered = state.hoverId;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  if (level === "memories") {
-    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-  }
+
   model.nodes.forEach(function draw(node) {
     if (node.px < -12 || node.px > view.width + 12 || node.py < -12 || node.py > view.height + 12) return;
     const alphaScale = node.region ? regionAlpha(node.region) : 1;
     if (alphaScale < 0.3 && node.id !== selected && node.id !== hovered) return;
     const hot = node.id === selected || node.id === hovered;
     const archived = state.archived.has(node.id);
-    const alpha = (hot ? 1 : 0.12 + node.depth * 0.20) * alphaScale * (archived ? 0.22 : 1);
-    if (level === "regions") {
-      const dot = 1.1 + (num(node.strength) || 0.5) * 0.8;
-      ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#9696b4");
-      ctx.globalAlpha = alpha;
-      ctx.fillRect(node.px - dot / 2, node.py - dot / 2, dot, dot);
-      if (hot) {
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 1;
-        ctx.strokeRect(node.px - 4, node.py - 4, 8, 8);
-      }
-      return;
+    const strength = clamp(num(node.strength) || 0.5, 0, 1);
+    const depth = clamp(node.depth || 0.5, 0, 1);
+    const alpha = (hot ? 1 : 0.12 + depth * 0.28) * alphaScale * (archived ? 0.20 : 1);
+    if (alpha < 0.02) return;
+
+    let radius;
+    if (level === "regions") radius = 0.55 + strength * 0.60;
+    else if (level === "mixed") radius = 1.2 + strength * 1.2;
+    else radius = 2.0 + strength * 1.8;
+    radius *= 0.78 + depth * 0.44;
+
+    const strong = (num(node.degree) || 0) >= 8;
+    const baseColor = archived ? "#55556a" : strong ? "#c4b5fd" : "#b9b5d2";
+
+    if (level !== "regions") {
+      ctx.beginPath();
+      ctx.globalAlpha = alpha * 0.10;
+      ctx.fillStyle = archived ? "#444455" : "#a78bfa";
+      ctx.arc(node.px, node.py, radius * 2.2, 0, Math.PI * 2);
+      ctx.fill();
     }
-    const size = level === "mixed" ? 2 + node.depth * 2 : 10 + node.depth * 3;
-    ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#d7d7e0");
+
+    ctx.beginPath();
     ctx.globalAlpha = alpha;
-    if (level === "mixed") {
-      ctx.fillRect(node.px - size / 2, node.py - size / 2, size, size);
-    } else {
-      ctx.fillText(glyphFor(node.degree, node.depth), node.px, node.py);
+    ctx.fillStyle = hot ? "#ffffff" : baseColor;
+    ctx.arc(node.px, node.py, radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (level !== "regions" && radius > 1.4) {
+      ctx.beginPath();
+      ctx.globalAlpha = alpha * 0.72;
+      ctx.fillStyle = "#ffffff";
+      ctx.arc(node.px - radius * 0.28, node.py - radius * 0.30, radius * 0.34, 0, Math.PI * 2);
+      ctx.fill();
     }
+
+    if (strong && level === "memories") {
+      ctx.beginPath();
+      ctx.globalAlpha = alpha * 0.42;
+      ctx.strokeStyle = "#a78bfa";
+      ctx.lineWidth = 0.8;
+      ctx.arc(node.px, node.py, radius + 1.2, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
     if (hot) {
       ctx.globalAlpha = 1;
       ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 1.2;
-      ctx.strokeRect(node.px - size * 0.62, node.py - size * 0.68, size * 1.24, size * 1.32);
+      ctx.beginPath();
+      ctx.arc(node.px, node.py, radius + 3.2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(233,228,255,0.72)";
+      ctx.lineWidth = 0.8;
+      const tick = radius + 6.4;
+      ctx.beginPath();
+      ctx.moveTo(node.px - tick, node.py);
+      ctx.lineTo(node.px - tick + 2.6, node.py);
+      ctx.moveTo(node.px + tick - 2.6, node.py);
+      ctx.lineTo(node.px + tick, node.py);
+      ctx.moveTo(node.px, node.py - tick);
+      ctx.lineTo(node.px, node.py - tick + 2.6);
+      ctx.moveTo(node.px, node.py + tick - 2.6);
+      ctx.lineTo(node.px, node.py + tick);
+      ctx.stroke();
     }
   });
   ctx.globalAlpha = 1;
@@ -697,7 +735,7 @@ function drawNodes(ctx, level) {
       if (!text) return;
       ctx.globalAlpha = node.id === selected ? 0.96 : 0.66;
       ctx.fillStyle = node.id === selected ? "#e9e4ff" : "rgba(215,215,224,0.76)";
-      ctx.fillText(text, node.px + 9, node.py - 8);
+      ctx.fillText(text, node.px + 12, node.py - 10);
     });
     ctx.globalAlpha = 1;
   }

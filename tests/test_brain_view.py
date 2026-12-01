@@ -88,6 +88,22 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("Grab3D", surface)
         self.assertGreater(len(surface), 200000)
 
+    def test_zoom_keeps_the_cursor_point_fixed(self) -> None:
+        js = _text(JS)
+        self.assertIn("const originX = view.width / 2;", js)
+        self.assertIn("const originY = view.height / 2;", js)
+        self.assertIn("view.panX = (focusX - originX)", js)
+        self.assertIn("view.panY = (focusY - originY)", js)
+
+    def test_memory_nodes_are_circular_marks(self) -> None:
+        js = _text(JS)
+        start = js.index("function drawNodes(ctx, level)")
+        end = js.index("function updateCaption(level)", start)
+        body = js[start:end]
+        self.assertIn("ctx.arc(node.px, node.py, radius", body)
+        self.assertNotIn("fillRect(node.px", body)
+        self.assertNotIn("fillText(glyphFor", body)
+
     def test_brain_camera_is_full_orbit_and_has_reduced_motion(self) -> None:
         js = _text(JS)
         self.assertIn("view.yaw += dYaw", js)
