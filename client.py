@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+from . import live_trace
 from .metacognition import assess_retrieval
 from .preload import BackgroundPreloader
 from .retrieval import MemoryRetriever, RetrievalContext
@@ -369,6 +370,57 @@ class RecallBatch:
         return affected
 
 
+def _trace_pairs(results: Sequence[Any]) -> tuple[list[str], list[float]]:
+    """Return ids and scores from retrieval results, never their text."""
+
+    ids: list[str] = []
+    scores: list[float] = []
+    for result in results or ():
+        memory = getattr(result, "memory", None)
+        if not isinstance(memory, dict):
+            continue
+        memory_id = memory.get("id")
+        if not memory_id:
+            continue
+        try:
+            score = float(getattr(result, "score", None))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        ids.append(str(memory_id))
+        scores.append(score)
+        if len(ids) >= live_trace.MAX_MEMORY_IDS:
+            break
+    return ids, scores
+
+
+def _trace_candidate_pairs(
+    candidates: Sequence[dict[str, Any]],
+) -> tuple[list[str], list[float]]:
+    """Return ids and scores from diagnostics, dropping every other key."""
+
+    ids: list[str] = []
+    scores: list[float] = []
+    for candidate in candidates or ():
+        if not isinstance(candidate, dict):
+            continue
+        memory_id = candidate.get("memory_id")
+        if not memory_id:
+            continue
+        try:
+            score = float(candidate.get("score"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        ids.append(str(memory_id))
+        scores.append(score)
+        if len(ids) >= live_trace.MAX_MEMORY_IDS:
+            break
+    return ids, scores
+
+
 class CortexMemory:
     """Framework-independent facade over Cortex storage, recall, and Sleep."""
 
@@ -494,123 +546,146 @@ class CortexMemory:
     ) -> RecallBatch:
         """Retrieve bounded evidence and open an outcome-tracking batch."""
 
-        prepare_start = time.perf_counter()
-        retrieval_scope = dict(scope or {})
-        retrieval_scope.setdefault("task_type", task_type)
-        retrieval_context = RetrievalContext(
-            active_project=active_project,
-            goal=query,
-            entities=tuple(str(item) for item in entities),
-            scope=retrieval_scope,
-            system_state=dict(system_state or {}),
-            applicable_systems=tuple(str(item) for item in applicable_systems),
-            applicable_versions=tuple(str(item) for item in applicable_versions),
-        )
-        results, diagnostics = self.retriever.search_cached(
-            query,
-            limit=limit,
-            token_budget=token_budget,
-            include_archived=include_archived,
-            temporal_mode=temporal_mode,
-            as_of=as_of,
-            graph_depth=graph_depth,
-            threshold=threshold,
-            context=retrieval_context,
-        )
-        assessments = []
-        for result in results:
-            prior = assess_retrieval(result)
-            learned = self.store.calibrate_metacognitive_probability(
-                prior.raw_probability,
-                task_type=task_type,
-                source_category=prior.source_category,
+        digest = live_trace.hash_query(query)
+        with live_trace.trace_context(session_id=session_id):
+            live_trace.emit("recall.start", query_hash=digest, session_id=session_id)
+            prepare_start = time.perf_counter()
+            retrieval_scope = dict(scope or {})
+            retrieval_scope.setdefault("task_type", task_type)
+            retrieval_context = RetrievalContext(
+                active_project=active_project,
+                goal=query,
+                entities=tuple(str(item) for item in entities),
+                scope=retrieval_scope,
+                system_state=dict(system_state or {}),
+                applicable_systems=tuple(str(item) for item in applicable_systems),
+                applicable_versions=tuple(str(item) for item in applicable_versions),
             )
-            assessments.append(assess_retrieval(result, calibration=learned))
-        items = [(str(result.memory["id"]), float(result.score)) for result in results]
-        with self.store.transaction():
-            task_id = self.store.create_usage_batch(
-                items,
-                query=query,
+            results, diagnostics = self.retriever.search_cached(
+                query,
+                limit=limit,
+                token_budget=token_budget,
+                include_archived=include_archived,
+                temporal_mode=temporal_mode,
+                as_of=as_of,
+                graph_depth=graph_depth,
+                threshold=threshold,
+                context=retrieval_context,
+            )
+            candidate_ids, candidate_scores = _trace_candidate_pairs(
+                diagnostics.candidate_decisions
+            )
+            live_trace.emit(
+                "recall.candidates",
+                memory_ids=candidate_ids,
+                score=candidate_scores,
+                query_hash=digest,
                 session_id=session_id,
-                task_type=task_type,
-                recall_mode="external_adapter",
-                requested_budget=token_budget,
-                estimated_tokens=sum(int(result.estimated_tokens) for result in results),
-                metacognitive_assessments=[assessment.as_record() for assessment in assessments],
-                metacognition_mode="shadow",
             )
-            memories = [result.as_dict() for result in results]
-            assessment_by_id = {assessment.memory_id: assessment for assessment in assessments}
-            trace_candidates: list[dict[str, Any]] = []
-            for raw in diagnostics.candidate_decisions:
-                candidate = dict(raw)
-                assessment = assessment_by_id.get(str(candidate.get("memory_id") or ""))
-                if assessment:
-                    candidate["metacognition"] = {
-                        "decision": assessment.decision,
-                        "calibrated_probability": assessment.calibrated_probability,
-                        "reason": assessment.reason,
-                        "applied": False,
-                    }
-                trace_candidates.append(candidate)
-            for memory in memories:
-                assessment = assessment_by_id.get(str(memory["id"]))
-                if assessment:
-                    memory["metacognition"] = assessment.as_record()
-                self.store.log_access(
-                    str(memory["id"]),
-                    "selected",
+            assessments = []
+            for result in results:
+                prior = assess_retrieval(result)
+                learned = self.store.calibrate_metacognitive_probability(
+                    prior.raw_probability,
+                    task_type=task_type,
+                    source_category=prior.source_category,
+                )
+                assessments.append(assess_retrieval(result, calibration=learned))
+            items = [(str(result.memory["id"]), float(result.score)) for result in results]
+            with self.store.transaction():
+                task_id = self.store.create_usage_batch(
+                    items,
                     query=query,
                     session_id=session_id,
-                    score=float(memory["score"]),
+                    task_type=task_type,
+                    recall_mode="external_adapter",
+                    requested_budget=token_budget,
+                    estimated_tokens=sum(int(result.estimated_tokens) for result in results),
+                    metacognitive_assessments=[assessment.as_record() for assessment in assessments],
+                    metacognition_mode="shadow",
                 )
-            estimated_tokens = sum(int(result.estimated_tokens) for result in results)
-            self.store.record_recall_run(
+                memories = [result.as_dict() for result in results]
+                assessment_by_id = {assessment.memory_id: assessment for assessment in assessments}
+                trace_candidates: list[dict[str, Any]] = []
+                for raw in diagnostics.candidate_decisions:
+                    candidate = dict(raw)
+                    assessment = assessment_by_id.get(str(candidate.get("memory_id") or ""))
+                    if assessment:
+                        candidate["metacognition"] = {
+                            "decision": assessment.decision,
+                            "calibrated_probability": assessment.calibrated_probability,
+                            "reason": assessment.reason,
+                            "applied": False,
+                        }
+                    trace_candidates.append(candidate)
+                for memory in memories:
+                    assessment = assessment_by_id.get(str(memory["id"]))
+                    if assessment:
+                        memory["metacognition"] = assessment.as_record()
+                    self.store.log_access(
+                        str(memory["id"]),
+                        "selected",
+                        query=query,
+                        session_id=session_id,
+                        score=float(memory["score"]),
+                    )
+                estimated_tokens = sum(int(result.estimated_tokens) for result in results)
+                self.store.record_recall_run(
+                    session_id=session_id,
+                    query=query,
+                    mode="external_adapter",
+                    reason="adapter requested bounded memory retrieval",
+                    requested_limit=limit,
+                    token_budget=token_budget,
+                    candidate_count=diagnostics.candidate_count,
+                    selected_count=len(results),
+                    estimated_tokens=estimated_tokens,
+                    prepare_ms=(time.perf_counter() - prepare_start) * 1000,
+                    abstained=not results,
+                    task_id=task_id,
+                    stage_ms=dict(diagnostics.stage_ms),
+                )
+                self.store.record_memory_trace_decision(
+                    task_id=task_id,
+                    session_id=session_id,
+                    goal=query,
+                    context_summary=(
+                        f"task_type={task_type}; session_scope={session_id or 'unspecified'}; "
+                        f"active_project={active_project or 'unavailable'}; adapter=framework_neutral; "
+                        f"requested_limit={limit}; token_budget={token_budget}; "
+                        f"temporal_mode={temporal_mode}; as_of={as_of or 'unspecified'}; "
+                        f"graph_depth={graph_depth}; threshold={threshold}"
+                    ),
+                    task_type=task_type,
+                    recall_mode="external_adapter",
+                    retrieval_used=bool(results),
+                    retrieval_reason=(
+                        "adapter requested bounded memory retrieval; candidates selected"
+                        if results
+                        else "adapter requested bounded memory retrieval; Cortex abstained"
+                    ),
+                    queries=[query],
+                    candidate_memories=trace_candidates,
+                    retrieval_context=retrieval_context.as_record(),
+                )
+            selected_ids, selected_scores = _trace_pairs(results)
+            elapsed_ms = (time.perf_counter() - prepare_start) * 1000
+            self._last_recall_ms = elapsed_ms
+            live_trace.emit(
+                "recall.end",
+                memory_ids=selected_ids,
+                score=selected_scores,
+                latency_ms=elapsed_ms,
+                query_hash=digest,
                 session_id=session_id,
+            )
+            return RecallBatch(
+                task_id=task_id,
                 query=query,
-                mode="external_adapter",
-                reason="adapter requested bounded memory retrieval",
-                requested_limit=limit,
+                memories=memories,
+                _store=self.store,
                 token_budget=token_budget,
-                candidate_count=diagnostics.candidate_count,
-                selected_count=len(results),
-                estimated_tokens=estimated_tokens,
-                prepare_ms=(time.perf_counter() - prepare_start) * 1000,
-                abstained=not results,
-                task_id=task_id,
-                stage_ms=dict(diagnostics.stage_ms),
             )
-            self.store.record_memory_trace_decision(
-                task_id=task_id,
-                session_id=session_id,
-                goal=query,
-                context_summary=(
-                    f"task_type={task_type}; session_scope={session_id or 'unspecified'}; "
-                    f"active_project={active_project or 'unavailable'}; adapter=framework_neutral; "
-                    f"requested_limit={limit}; token_budget={token_budget}; "
-                    f"temporal_mode={temporal_mode}; as_of={as_of or 'unspecified'}; "
-                    f"graph_depth={graph_depth}; threshold={threshold}"
-                ),
-                task_type=task_type,
-                recall_mode="external_adapter",
-                retrieval_used=bool(results),
-                retrieval_reason=(
-                    "adapter requested bounded memory retrieval; candidates selected"
-                    if results
-                    else "adapter requested bounded memory retrieval; Cortex abstained"
-                ),
-                queries=[query],
-                candidate_memories=trace_candidates,
-                retrieval_context=retrieval_context.as_record(),
-            )
-        self._last_recall_ms = (time.perf_counter() - prepare_start) * 1000
-        return RecallBatch(
-            task_id=task_id,
-            query=query,
-            memories=memories,
-            _store=self.store,
-            token_budget=token_budget,
-        )
 
     def preload(self, query: str, *, task_type: str = "general", **options: Any) -> bool:
         """Warm a likely next recall in the background, without usage credit.

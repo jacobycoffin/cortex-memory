@@ -33,6 +33,7 @@ started by this server.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -40,6 +41,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+from . import live_trace
 
 SERVER_NAME = "cortex"
 # Same kinds the Hermes cortex_memory tool accepts.
@@ -385,24 +388,88 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _trace_session(args: dict[str, Any]) -> str | None:
+    value = args.get("session_id")
+    return str(value) if value else None
+
+
+def _evidence_pairs(results: Any) -> tuple[list[str], list[float]]:
+    """Extract ids and scores without touching the rest of each result."""
+
+    ids: list[str] = []
+    scores: list[float] = []
+    if not isinstance(results, list):
+        return ids, scores
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        memory_id = item.get("id")
+        if not memory_id:
+            continue
+        try:
+            score = float(item.get("score"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        ids.append(str(memory_id))
+        scores.append(score)
+        if len(ids) >= live_trace.MAX_MEMORY_IDS:
+            break
+    return ids, scores
+
+
 def _call_tool(service: CortexService, name: str, args: dict[str, Any]) -> Any:
     if name == "memory_search":
-        return {"results": service.search(str(args.get("query") or ""), limit=int(args.get("limit") or 6),
-                                          project=args.get("project"),
-                                          include_archived=bool(args.get("include_archived", False)))}
+        query = str(args.get("query") or "")
+        digest = live_trace.hash_query(query)
+        with live_trace.trace_context(session_id=_trace_session(args)):
+            started = time.perf_counter()
+            live_trace.emit("recall.start", query_hash=digest)
+            results = service.search(query, limit=int(args.get("limit") or 6),
+                                     project=args.get("project"),
+                                     include_archived=bool(args.get("include_archived", False)))
+            ids, scores = _evidence_pairs(results)
+            live_trace.emit(
+                "recall.end",
+                memory_ids=ids,
+                score=scores,
+                latency_ms=(time.perf_counter() - started) * 1000,
+                query_hash=digest,
+            )
+            return {"results": results}
     if name == "context_brief":
         task = str(args.get("task") or "")
         text = service.brief(task, project=args.get("project"), limit=int(args.get("limit") or 8))
         return text
     if name == "remember":
-        return service.remember(
-            str(args.get("content") or ""), kind=str(args.get("kind") or "semantic"),
-            source=str(args.get("source") or "agent"), importance=float(args.get("importance", 0.6)),
-            pinned=bool(args.get("pinned", False)), project=args.get("project"),
-            entities=list(args.get("entities") or []),
-        )
+        with live_trace.trace_context(session_id=_trace_session(args)):
+            live_trace.emit("write.propose")
+            result = service.remember(
+                str(args.get("content") or ""), kind=str(args.get("kind") or "semantic"),
+                source=str(args.get("source") or "agent"), importance=float(args.get("importance", 0.6)),
+                pinned=bool(args.get("pinned", False)), project=args.get("project"),
+                entities=list(args.get("entities") or []),
+            )
+            stored = result if isinstance(result, dict) else {}
+            stored_id = stored.get("id")
+            live_trace.emit(
+                "write.commit",
+                memory_ids=[stored_id] if stored_id else [],
+                created=stored.get("created") if isinstance(stored.get("created"), bool) else None,
+            )
+            return result
     if name == "forget":
-        return service.forget(str(args.get("id") or ""), str(args.get("reason") or "forget"))
+        with live_trace.trace_context(session_id=_trace_session(args)):
+            result = service.forget(str(args.get("id") or ""), str(args.get("reason") or "forget"))
+            stored = result if isinstance(result, dict) else {}
+            stored_id = stored.get("id")
+            live_trace.emit(
+                "archive",
+                memory_ids=[stored_id] if stored_id else [],
+                archived=stored.get("archived") if isinstance(stored.get("archived"), bool) else None,
+            )
+            return result
     if name == "stats":
         return service.stats()
     raise KeyError(name)
