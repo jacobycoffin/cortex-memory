@@ -125,6 +125,7 @@ function cache() {
   el.edges = document.getElementById("brain-edges");
   el.kind = document.getElementById("brain-kind");
   el.constellation = document.getElementById("open-constellation");
+  el.liveLine = document.getElementById("brain-live");
   el.search = document.getElementById("brain-search");
   el.results = document.getElementById("brain-results");
 }
@@ -683,7 +684,7 @@ function drawNodes(ctx, level) {
   ctx.globalAlpha = 1;
 
   if (level === "memories") {
-    const labels = model.nodes.slice().sort(function byDegree(a, b) { return b.degree - a.degree; }).slice(0, 8);
+    const labels = [];
     [selected, hovered].forEach(function add(id) {
       if (!id) return;
       const node = model.byId.get(id);
@@ -740,6 +741,7 @@ function draw() {
   updateCaption(level);
   const shell = window.CortexShell && window.CortexShell.state;
   if (shell && shell.ready) {
+    shell.opacity = clamp(1 - (ratio() - 1.5) / 1.9, 0.08, 1);
     window.CortexShell.draw(view);
   } else {
     drawWire(ctx, level);
@@ -842,7 +844,7 @@ function flyTo(node) {
   view.vYaw = 0;
   view.vPitch = 0;
   const start = { scale: view.scale, panX: view.panX, panY: view.panY };
-  const targetScale = clamp(state.fitScale * 3.8, view.scale, state.fitScale * 6);
+  const targetScale = clamp(state.fitScale * 2.2, view.scale, state.fitScale * 4);
   view.scale = targetScale;
   view.panX = 0;
   view.panY = 0;
@@ -939,6 +941,7 @@ async function focusMemory(id) {
   }
   if (!node) return;
   state.search.rows = [];
+  state.search.q = "";
   if (el.search) el.search.value = "";
   renderSearch();
   flyTo(node);
@@ -989,16 +992,22 @@ function drawAnimations(ctx) {
     const node = state.model.byId.get(id);
     if (!node) return;
     const progress = (at - anim.start) / (anim.until - anim.start);
-    const radius = 4 + progress * 20;
+    const radius = 5 + progress * 30;
+    const hot = anim.kind === "select" || anim.kind === "birth" || anim.kind === "link";
     ctx.beginPath();
-    ctx.globalAlpha = (1 - progress) * 0.9;
-    ctx.strokeStyle = anim.kind === "select" || anim.kind === "birth" ? "#ffffff" : "#a78bfa";
-    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = (1 - progress) * 0.95;
+    ctx.strokeStyle = hot ? "#ffffff" : "#c4b5fd";
+    ctx.lineWidth = hot ? 2 : 1.4;
     ctx.arc(node.px, node.py, radius, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.globalAlpha = (1 - progress) * 0.7;
-    ctx.fillStyle = "#a78bfa";
-    ctx.fillRect(node.px - 1.5, node.py - 1.5, 3, 3);
+    ctx.beginPath();
+    ctx.globalAlpha = (1 - progress) * 0.30;
+    ctx.fillStyle = hot ? "#ffffff" : "#a78bfa";
+    ctx.arc(node.px, node.py, radius * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = (1 - progress) * 0.95;
+    ctx.fillStyle = hot ? "#ffffff" : "#c4b5fd";
+    ctx.fillRect(node.px - 2, node.py - 2, 4, 4);
   });
 
   state.anims.flights = state.anims.flights.filter(function active(flight) {
@@ -1012,18 +1021,26 @@ function drawAnimations(ctx) {
     const x = a.px + (b.px - a.px) * progress;
     const y = a.py + (b.py - a.py) * progress;
     ctx.beginPath();
-    ctx.globalAlpha = 0.28;
+    ctx.globalAlpha = 0.45;
     ctx.strokeStyle = "#a78bfa";
-    ctx.lineWidth = 0.8;
+    ctx.lineWidth = 1.1;
     ctx.moveTo(a.px, a.py);
     ctx.lineTo(b.px, b.py);
     ctx.stroke();
-    ctx.globalAlpha = 0.95;
-    ctx.fillStyle = "#e9e4ff";
-    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(progress < 0.34 ? "·" : progress < 0.67 ? "░" : "▒", x, y);
+    const tailX = a.px + (b.px - a.px) * Math.max(0, progress - 0.16);
+    const tailY = a.py + (b.py - a.py) * Math.max(0, progress - 0.16);
+    ctx.beginPath();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = "#e9e4ff";
+    ctx.lineWidth = 2;
+    ctx.moveTo(tailX, tailY);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#ffffff";
+    ctx.arc(x, y, 3.4, 0, Math.PI * 2);
+    ctx.fill();
   });
 
   state.anims.waves = state.anims.waves.filter(function active(item) {
@@ -1033,9 +1050,9 @@ function drawAnimations(ctx) {
     const progress = (at - item.start) / (item.until - item.start);
     const radius = 20 + progress * Math.min(view.width, view.height) * 0.52;
     ctx.beginPath();
-    ctx.globalAlpha = (1 - progress) * 0.18;
-    ctx.strokeStyle = item.kind === "sleep" ? "#a78bfa" : "#7c7c96";
-    ctx.lineWidth = 1;
+    ctx.globalAlpha = (1 - progress) * 0.34;
+    ctx.strokeStyle = item.kind === "sleep" ? "#a78bfa" : "#b8b4c8";
+    ctx.lineWidth = 1.6;
     ctx.arc(view.width / 2, view.height / 2, radius, 0, Math.PI * 2);
     ctx.stroke();
   });
@@ -1045,6 +1062,10 @@ function drawAnimations(ctx) {
 function handleLiveEvent(event) {
   if (!event || typeof event.event !== "string") return;
   state.live = "live";
+  if (el.liveLine) {
+    const count = Array.isArray(event.memory_ids) ? event.memory_ids.length : 0;
+    el.liveLine.textContent = event.event + (count ? " · " + count + (count === 1 ? " node" : " nodes") : "");
+  }
   if (el.state) el.state.textContent = "live 3d";
   const ids = Array.isArray(event.memory_ids) ? event.memory_ids.map(String) : [];
   const name = event.event;

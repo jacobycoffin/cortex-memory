@@ -157,6 +157,15 @@ class AppUiTests(unittest.TestCase):
         self.assertIn('el.zoomFit.addEventListener("click"', js)
         self.assertIn("model.fitScale", js)
 
+    def test_brain_is_the_launch_surface_and_constellation_is_lazy(self) -> None:
+        swift = (ROOT / "app-macos" / "CortexApp.swift").read_text(encoding="utf-8")
+        self.assertIn("showBrainWindow()", swift)
+        self.assertIn("if webView.url == nil { loadApp() }", swift)
+        self.assertIn("applicationShouldHandleReopen", swift)
+        self.assertIn('config.userContentController.add(self, name: "cortex")', swift)
+        installer = (ROOT / "app-macos" / "install_mac_app.sh").read_text(encoding="utf-8")
+        self.assertIn("LSMultipleInstancesProhibited", installer)
+
     def test_brain_button_opens_the_separate_surface(self) -> None:
         html = _text(INDEX)
         js = _text(JS)

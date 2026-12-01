@@ -152,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
+            config.userContentController.add(self, name: "cortex")
             let view = WKWebView(frame: brain.contentView?.bounds ?? frame, configuration: config)
             view.autoresizingMask = [.width, .height]
             view.underPageBackgroundColor = brain.backgroundColor
@@ -271,7 +272,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView.underPageBackgroundColor = window.backgroundColor
         webView.allowsMagnification = false
         window.contentView?.addSubview(webView)
-        loadApp()
     }
 
     private func loadApp() {
@@ -357,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func showWindow(path: String? = nil) {
         if window == nil { buildWindow() }
+        if webView.url == nil { loadApp() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         if let path, !path.isEmpty {

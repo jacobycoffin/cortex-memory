@@ -319,6 +319,7 @@ body {
   line-height: 1.6;
 }
 .rail-foot p { margin: 0 0 4px; }
+.rail-foot .live-line { color: var(--violet); font-size: 9px; letter-spacing: .04em; min-height: 12px; }
 .rail-foot .credit { color: #444455; font-size: 8px; letter-spacing: .04em; margin-top: 8px; }
 .constellation-link { width: 100%; margin-top: 10px; height: 26px; }
 

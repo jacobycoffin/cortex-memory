@@ -92,6 +92,7 @@
     count: 0,
     canvas: null,
     uniforms: {},
+    opacity: 1,
   };
 
   function init(canvas) {
@@ -197,12 +198,12 @@
     // back faces first, then front faces, for a soft volumetric read
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.FRONT);
-    gl.uniform1f(shell.uniforms.alpha, 0.16);
+    gl.uniform1f(shell.uniforms.alpha, 0.16 * shell.opacity);
     gl.uniform3f(shell.uniforms.color, 0.26, 0.24, 0.44);
     gl.drawElements(gl.TRIANGLES, shell.count, gl.UNSIGNED_SHORT, 0);
 
     gl.cullFace(gl.BACK);
-    gl.uniform1f(shell.uniforms.alpha, 0.78);
+    gl.uniform1f(shell.uniforms.alpha, 0.78 * shell.opacity);
     gl.uniform3f(shell.uniforms.color, 0.40, 0.37, 0.64);
     gl.drawElements(gl.TRIANGLES, shell.count, gl.UNSIGNED_SHORT, 0);
   }
