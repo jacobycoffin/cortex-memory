@@ -75,6 +75,7 @@ function cacheElements() {
   el.spark = document.getElementById("spark");
   el.memCount = document.getElementById("mem-count");
   el.source = document.getElementById("source");
+  el.openBrain = document.getElementById("open-brain");
   el.graph = document.getElementById("graph");
   el.graphCaption = document.getElementById("graph-caption");
   el.zoomIn = document.getElementById("zoom-in");
@@ -1940,6 +1941,16 @@ function bindUI() {
   if (el.sourcesSync) {
     el.sourcesSync.addEventListener("click", function sync() {
       syncSources();
+    });
+  }
+  if (el.openBrain) {
+    el.openBrain.addEventListener("click", function brain() {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cortex) {
+        window.webkit.messageHandlers.cortex.postMessage("brain");
+        return;
+      }
+      const opened = window.open("/brain", "_blank");
+      if (!opened) window.location.href = "/brain";
     });
   }
 

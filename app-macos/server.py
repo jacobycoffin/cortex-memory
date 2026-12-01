@@ -14,11 +14,14 @@ prune is a deliberate, click-only action against ``sandbox/cortex.db``.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import queue
 import sqlite3
 import sys
 import threading
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -103,6 +106,52 @@ STATE_PATH = APP_DIR / "collector-state.json"
 SOURCE_ROOT = APP_DIR / "sources"
 HOST = "127.0.0.1"
 PORT = 8787
+LIVE_TOKEN = ""
+LOCK_PATH = HOME / "Cortex" / "server.lock"
+_LOCK_HANDLE = None
+
+
+class LiveBus:
+    """Small in-memory event bus for the brain view. No memory text."""
+
+    def __init__(self, maxlen: int = 2000) -> None:
+        self._lock = threading.Lock()
+        self._events = deque(maxlen=maxlen)
+        self._subscribers: set[queue.Queue] = set()
+
+    def publish(self, event: dict) -> None:
+        with self._lock:
+            self._events.append(event)
+            subscribers = list(self._subscribers)
+        for subscriber in subscribers:
+            try:
+                subscriber.put_nowait(event)
+            except queue.Full:
+                pass
+
+    def subscribe(self) -> queue.Queue:
+        subscriber: queue.Queue = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.add(subscriber)
+        return subscriber
+
+    def unsubscribe(self, subscriber: queue.Queue) -> None:
+        with self._lock:
+            self._subscribers.discard(subscriber)
+
+    def replay(self, since: int | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            events = list(self._events)
+        if since is not None:
+            events = [event for event in events if int(event.get("seq") or 0) > since]
+        return events[-limit:]
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._events)
+
+
+LIVE = LiveBus()
 
 
 def configure() -> None:
@@ -123,7 +172,11 @@ def configure() -> None:
     SOURCE_ROOT = Path(
         os.environ.get("CORTEX_APP_SOURCES", APP_DIR / "sources")
     ).expanduser()
+    global LOCK_PATH
+    LOCK_PATH = APP_DIR / "server.lock"
     PORT = int(os.environ.get("CORTEX_APP_PORT", "8787"))
+    global LIVE_TOKEN
+    LIVE_TOKEN = os.environ.get("CORTEX_LIVE_TOKEN", "")
     prune_module.configure(DB_PATH, SANDBOX_PATH)
     collector_module.configure(
         state_path=STATE_PATH,
@@ -404,6 +457,27 @@ def api_memories(q: str, limit: int = 40) -> dict:
         con.close()
 
 
+def api_memory(memory_id: str) -> dict:
+    con = db()
+    try:
+        row = con.execute(
+            "SELECT id, kind, substr(content,1,420) AS content, state, importance,"
+            " strength, confidence, used_count, validated_count, confirmed_count,"
+            " last_used_at, pinned, source_ref, source_type, created_at"
+            " FROM memories WHERE id=?",
+            (memory_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError("unknown memory")
+        item = dict(row)
+        key = cluster_key(item.pop("source_ref", None), item.pop("source_type", None), item.get("kind"))
+        item["cluster"] = key
+        item["cluster_label"] = CLUSTER_LABELS.get(key, "OTHER")
+        return item
+    finally:
+        con.close()
+
+
 def api_pulse() -> dict:
     con = db()
     try:
@@ -509,6 +583,32 @@ class Handler(BaseHTTPRequestHandler):
         }
         return origin in allowed
 
+    def _stream_events(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        subscriber = LIVE.subscribe()
+        try:
+            self.wfile.write(b"retry: 2000\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    event = subscriber.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                body = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+                self.wfile.write(("data: " + body + "\n\n").encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            LIVE.unsubscribe(subscriber)
+
     def do_GET(self):  # noqa: N802
         parsed = urlparse(self.path)
         path, params = parsed.path, parse_qs(parsed.query)
@@ -558,6 +658,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/sandbox":
                 self._json(200, prune_module.status())
+                return
+            if path == "/api/events/stream":
+                self._stream_events()
+                return
+            if path == "/api/events/replay":
+                try:
+                    since = int(params.get("since", ["0"])[0]) or None
+                except ValueError:
+                    since = None
+                self._json(200, {"schema_version": 1, "events": LIVE.replay(since, 500)})
+                return
+            if path == "/api/live":
+                self._json(200, {"schema_version": 1, "events": LIVE.count()})
+                return
+            if path == "/api/memory":
+                memory_id = (params.get("id", [""])[0] or "").strip()
+                if not memory_id:
+                    self._json(400, {"error": "id is required"})
+                    return
+                try:
+                    self._json(200, api_memory(memory_id))
+                except KeyError:
+                    self._json(404, {"error": "unknown memory"})
                 return
             if path == "/api/health":
                 try:
@@ -609,6 +732,22 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("candidate_ids must be a list of memory ids")
                 self._json(200, prune_module.apply(run_id.strip(), candidate_ids))
                 return
+            if path == "/api/events":
+                body = _json_body(self)
+                if LIVE_TOKEN:
+                    header = self.headers.get("Authorization") or ""
+                    scheme, _, token = header.partition(" ")
+                    if scheme.casefold() != "bearer" or token.strip() != LIVE_TOKEN:
+                        self._json(401, {"error": "unauthorized"})
+                        return
+                if body.get("schema_version") != 1 or not isinstance(body.get("event"), str):
+                    raise ValueError("event payload must carry schema_version 1 and an event name")
+                forbidden = {"content", "query", "text", "preview", "message", "body"}
+                if forbidden.intersection(body):
+                    raise ValueError("live events must not carry memory or query text")
+                LIVE.publish(body)
+                self._json(202, {"ok": True, "events": LIVE.count()})
+                return
             if path == "/api/sources/sync":
                 started = collector_module.trigger()
                 self._json(202, {"ok": True, "started": bool(started)})
@@ -625,7 +764,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global _LOCK_HANDLE
     configure()
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _LOCK_HANDLE = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(_LOCK_HANDLE, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"cortex is already running; lock held at {LOCK_PATH}", flush=True)
+        return
     if not DB_PATH.is_file():
         raise SystemExit(f"no database at {DB_PATH}")
     if not (STATIC / "index.html").is_file():

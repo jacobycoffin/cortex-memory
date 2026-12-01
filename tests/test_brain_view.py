@@ -64,9 +64,11 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("setRatio", js)
         self.assertIn("pointerdown", js)
         self.assertIn("wheel", js)
+        self.assertIn("EventSource", js)
+        self.assertIn("/api/events/stream", js)
+        self.assertIn("ensureAnimations", js)
+        self.assertIn("brain-search", _text(HTML))
         self.assertNotIn("setInterval", js)
-        self.assertNotIn("requestAnimationFrame", js)
-        self.assertNotIn("motion when idle", js)
 
 
 if __name__ == "__main__":

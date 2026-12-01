@@ -104,7 +104,7 @@ final class MenuController: NSViewController {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate, WKScriptMessageHandler {
     static let port = ProcessInfo.processInfo.environment["CORTEX_APP_PORT"] ?? "8787"
     static var baseURL: URL { URL(string: "http://127.0.0.1:\(port)/")! }
 
@@ -123,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         buildMainMenu()
         buildWindow()
         buildStatusItem()
-        showWindow()
+        showBrainWindow()
         scheduleDebugSnapshots()
         if ProcessInfo.processInfo.environment["CORTEX_UI_OPEN_BRAIN"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showWindow()
+        showBrainWindow()
         return true
     }
 
@@ -222,6 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         main.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Cortex", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let brainItem = NSMenuItem(title: "Open Brain", action: #selector(openBrainMenu), keyEquivalent: "b")
+        brainItem.keyEquivalentModifierMask = [.command, .shift]
+        brainItem.target = self
+        appMenu.addItem(brainItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Quit Cortex", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
@@ -260,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        config.userContentController.add(self, name: "cortex")
         webView = WKWebView(frame: window.contentView?.bounds ?? frame, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
@@ -332,7 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             showPopover()
         } else {
-            showWindow()
+            showBrainWindow()
         }
     }
 
@@ -357,6 +362,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let path, !path.isEmpty {
             pendingAction = path
             runPendingAction()
+        }
+    }
+
+    @objc private func openBrainMenu() {
+        showBrainWindow()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "cortex" else { return }
+        let action = message.body as? String
+        if action == "brain" {
+            showBrainWindow()
+        } else if action == "constellation" {
+            showWindow(path: "constellation")
         }
     }
 

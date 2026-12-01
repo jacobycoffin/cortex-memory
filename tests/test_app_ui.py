@@ -157,6 +157,13 @@ class AppUiTests(unittest.TestCase):
         self.assertIn('el.zoomFit.addEventListener("click"', js)
         self.assertIn("model.fitScale", js)
 
+    def test_brain_button_opens_the_separate_surface(self) -> None:
+        html = _text(INDEX)
+        js = _text(JS)
+        self.assertIn('id="open-brain"', html)
+        self.assertIn("messageHandlers.cortex", js)
+        self.assertIn('window.open("/brain"', js)
+
     def test_sources_panel_reads_the_collector(self) -> None:
         html = _text(INDEX)
         js = _text(JS)

@@ -143,6 +143,20 @@ button, input { font: inherit; color: inherit; }
 }
 .tab .key { color: var(--faint); margin-right: 6px; }
 
+.brain-link {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.brain-link:hover { border-color: var(--violet-dim); color: var(--ink); }
+.brain-link:focus-visible { outline: 1px solid var(--violet); outline-offset: 1px; }
+
 .source {
   color: var(--dim);
   font-size: 12px;

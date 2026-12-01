@@ -327,6 +327,23 @@ class HandlerContractTests(unittest.TestCase):
                 prune_service._STORE_PATH = None
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    def test_live_events_are_accepted_and_text_is_rejected(self) -> None:
+        status, body = _json_post(
+            self.base + "/api/events",
+            {"schema_version": 1, "event": "recall.start", "trace_id": "t1", "seq": 1},
+        )
+        self.assertEqual(status, 202)
+        self.assertTrue(body["ok"])
+        status, replay = _json_get(self.base + "/api/events/replay")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(item.get("trace_id") == "t1" for item in replay["events"]))
+        status, body = _json_post(
+            self.base + "/api/events",
+            {"schema_version": 1, "event": "recall.start", "content": "private"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("must not carry", body["error"])
+
     def test_confirm_flag_and_origin_are_required(self) -> None:
         status, preview = _json_get(self.base + f"/api/prune/preview?id={self.target}")
         self.assertEqual(status, 200)

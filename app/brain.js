@@ -5,8 +5,6 @@
 
 const BASE_YAW = -0.61;
 const BASE_PITCH = 0.26;
-const YAW_LIMIT = 0.32;
-const PITCH_LIMIT = 0.18;
 const GLYPHS = ["·", "░", "▒", "▓", "█"];
 const PARIETAL = new Set(["homelab", "projects", "environment", "finance", "services"]);
 const TEMPORAL = new Set(["conversations", "people", "faith"]);
@@ -81,6 +79,13 @@ const state = {
   focusRegion: null,
   source: "live",
   fitScale: 1,
+  live: "connecting",
+  search: { q: "", rows: [], active: 0, timer: 0 },
+  anims: { flashes: new Map(), flights: [], waves: [] },
+  archived: new Set(),
+  cameraFrame: 0,
+  inertiaFrame: 0,
+  animFrame: 0,
 };
 
 const view = {
@@ -92,6 +97,8 @@ const view = {
   width: 0,
   height: 0,
   dragging: false,
+  vYaw: 0,
+  vPitch: 0,
 };
 
 const el = {};
@@ -116,6 +123,9 @@ function cache() {
   el.strength = document.getElementById("brain-strength");
   el.edges = document.getElementById("brain-edges");
   el.kind = document.getElementById("brain-kind");
+  el.constellation = document.getElementById("open-constellation");
+  el.search = document.getElementById("brain-search");
+  el.results = document.getElementById("brain-results");
 }
 
 function num(value) {
@@ -248,7 +258,7 @@ function buildModel(raw) {
   const nodes = memories.map(function map(memory, index) {
     return {
       id: String(memory.id == null ? "memory-" + index : memory.id),
-      title: oneLine(memory.content || ""),
+      title: oneLine(memory.content || "") || ("new memory " + String(memory.id || "").slice(0, 8)),
       kind: String(memory.kind || "memory"),
       cluster: String(memory.cluster || "other"),
       state: String(memory.state || "active"),
@@ -639,7 +649,8 @@ function drawNodes(ctx, level) {
     const alphaScale = node.region ? regionAlpha(node.region) : 1;
     if (alphaScale < 0.3 && node.id !== selected && node.id !== hovered) return;
     const hot = node.id === selected || node.id === hovered;
-    const alpha = (hot ? 1 : 0.22 + node.depth * 0.30) * alphaScale;
+    const archived = state.archived.has(node.id);
+    const alpha = (hot ? 1 : 0.22 + node.depth * 0.30) * alphaScale * (archived ? 0.22 : 1);
     if (level === "regions") {
       const dot = 1.3 + (num(node.strength) || 0.5) * 1.0;
       ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#9696b4");
@@ -731,6 +742,7 @@ function draw() {
   drawEdges(ctx, level);
   drawRegionLabels(ctx, level);
   drawNodes(ctx, level);
+  drawAnimations(ctx);
 }
 
 function canvasPoint(event) {
@@ -771,6 +783,330 @@ function clearSelection() {
   draw();
 }
 
+function addMemoryNode(memory) {
+  if (!state.model || !memory || !memory.id) return null;
+  const id = String(memory.id);
+  if (state.model.byId.has(id)) return state.model.byId.get(id);
+  const cluster = String(memory.cluster || "other");
+  const def = regionFor({ id: id, cluster: cluster });
+  const region = state.model.regionByKey.get(def.key);
+  const pool = state.slots[def.key] || [{ x: 0, y: 0, z: 0 }];
+  const cursor = state.slotCursor[def.key] || 0;
+  const slot = pool[cursor % pool.length];
+  state.slotCursor[def.key] = cursor + 1;
+  const node = {
+    id: id,
+    title: oneLine(memory.content || "") || ("new memory " + String(memory.id || "").slice(0, 8)),
+    kind: String(memory.kind || "memory"),
+    cluster: cluster,
+    state: String(memory.state || "active"),
+    strength: num(memory.strength != null ? memory.strength : memory.importance),
+    degree: 0,
+    region: region,
+    x: slot.x, y: slot.y, z: slot.z,
+    px: 0, py: 0, depth: 0.5,
+  };
+  state.model.nodes.push(node);
+  state.model.byId.set(id, node);
+  region.nodes.push(node);
+  region.count += 1;
+  state.model.stats.nodes = state.model.nodes.length;
+  state.model.stats.memories = (num(state.model.stats.memories) || state.model.nodes.length - 1) + 1;
+  renderRegions();
+  return node;
+}
+
+function flyTo(node) {
+  if (!node) return;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    view.scale = state.fitScale * 3.8;
+    view.panX = 0;
+    view.panY = 0;
+    projectAll();
+    view.panX = -(node.px - view.width / 2);
+    view.panY = -(node.py - view.height / 2);
+    updateZoom();
+    select(node.id);
+    return;
+  }
+  if (state.cameraFrame) cancelAnimationFrame(state.cameraFrame);
+  if (state.inertiaFrame) cancelAnimationFrame(state.inertiaFrame);
+  state.cameraFrame = 0;
+  state.inertiaFrame = 0;
+  view.vYaw = 0;
+  view.vPitch = 0;
+  const start = { scale: view.scale, panX: view.panX, panY: view.panY };
+  const targetScale = clamp(state.fitScale * 3.8, view.scale, state.fitScale * 6);
+  view.scale = targetScale;
+  view.panX = 0;
+  view.panY = 0;
+  projectAll();
+  const targetPanX = -(node.px - view.width / 2);
+  const targetPanY = -(node.py - view.height / 2);
+  view.scale = start.scale;
+  view.panX = start.panX;
+  view.panY = start.panY;
+  projectAll();
+  const started = performance.now();
+  const duration = 780;
+  const step = function step(now) {
+    const t = clamp((now - started) / duration, 0, 1);
+    const ease = 1 - Math.pow(1 - t, 3);
+    view.scale = start.scale + (targetScale - start.scale) * ease;
+    view.panX = start.panX + (targetPanX - start.panX) * ease;
+    view.panY = start.panY + (targetPanY - start.panY) * ease;
+    updateZoom();
+    draw();
+    if (t < 1) {
+      state.cameraFrame = requestAnimationFrame(step);
+    } else {
+      state.cameraFrame = 0;
+      select(node.id);
+    }
+  };
+  state.cameraFrame = requestAnimationFrame(step);
+}
+
+function renderSearch() {
+  if (!el.results) return;
+  el.results.textContent = "";
+  const rows = state.search.rows || [];
+  if (!rows.length) {
+    if (state.search.q.trim().length >= 2) {
+      const empty = document.createElement("li");
+      empty.className = "empty";
+      empty.textContent = "no matching memories";
+      el.results.appendChild(empty);
+    }
+    return;
+  }
+  rows.forEach(function add(row, index) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "option");
+    button.setAttribute("aria-selected", String(index === state.search.active));
+    button.className = index === state.search.active ? "active" : "";
+    button.dataset.id = row.id;
+    const score = document.createElement("span");
+    score.className = "score";
+    score.textContent = fmtScore(num(row.importance));
+    const text = document.createElement("span");
+    text.textContent = oneLine(row.preview || row.id).slice(0, 72);
+    const kind = document.createElement("span");
+    kind.className = "kind";
+    kind.textContent = String(row.kind || "");
+    button.appendChild(score);
+    button.appendChild(text);
+    button.appendChild(kind);
+    button.addEventListener("click", function pick() {
+      focusMemory(row.id);
+    });
+    item.appendChild(button);
+    el.results.appendChild(item);
+  });
+}
+
+function searchMemories(query) {
+  state.search.q = query;
+  state.search.active = 0;
+  if (state.search.timer) clearTimeout(state.search.timer);
+  if (query.trim().length < 2) {
+    state.search.rows = [];
+    renderSearch();
+    return;
+  }
+  state.search.timer = setTimeout(function fire() {
+    fetchJSON("/api/memories?limit=8&q=" + encodeURIComponent(query.trim()), 3000).then(function got(payload) {
+      state.search.rows = payload && Array.isArray(payload.memories) ? payload.memories : [];
+      state.search.active = 0;
+      renderSearch();
+    });
+  }, 140);
+}
+
+async function focusMemory(id) {
+  let node = state.model && state.model.byId.get(id);
+  if (!node) {
+    const memory = await fetchJSON("/api/memory?id=" + encodeURIComponent(id), 3000);
+    if (memory) node = addMemoryNode(memory);
+  }
+  if (!node) return;
+  state.search.rows = [];
+  if (el.search) el.search.value = "";
+  renderSearch();
+  flyTo(node);
+}
+
+function hasAnimations() {
+  return state.anims.flashes.size > 0 || state.anims.flights.length > 0 || state.anims.waves.length > 0;
+}
+
+function ensureAnimations() {
+  if (state.animFrame) return;
+  const step = function step() {
+    draw();
+    if (hasAnimations()) {
+      state.animFrame = requestAnimationFrame(step);
+    } else {
+      state.animFrame = 0;
+    }
+  };
+  state.animFrame = requestAnimationFrame(step);
+}
+
+function flashNode(id, kind, duration) {
+  if (!state.model || !state.model.byId.has(id)) return;
+  if (state.anims.flashes.size > 180) state.anims.flashes.clear();
+  const at = performance.now();
+  state.anims.flashes.set(id, { start: at, until: at + (duration || 650), kind: kind || "candidate" });
+  ensureAnimations();
+}
+
+function flightBetween(srcId, dstId, kind) {
+  if (!state.model || !state.model.byId.has(srcId) || !state.model.byId.has(dstId)) return;
+  const at = performance.now();
+  state.anims.flights.push({ src: srcId, dst: dstId, start: at, until: at + 760, kind: kind || "hop" });
+  ensureAnimations();
+}
+
+function wave(kind) {
+  const at = performance.now();
+  state.anims.waves.push({ start: at, until: at + 1200, kind: kind || "recall" });
+  ensureAnimations();
+}
+
+function drawAnimations(ctx) {
+  const at = performance.now();
+  state.anims.flashes.forEach(function draw(anim, id) {
+    if (at >= anim.until) { state.anims.flashes.delete(id); return; }
+    const node = state.model.byId.get(id);
+    if (!node) return;
+    const progress = (at - anim.start) / (anim.until - anim.start);
+    const radius = 4 + progress * 20;
+    ctx.beginPath();
+    ctx.globalAlpha = (1 - progress) * 0.9;
+    ctx.strokeStyle = anim.kind === "select" || anim.kind === "birth" ? "#ffffff" : "#a78bfa";
+    ctx.lineWidth = 1.2;
+    ctx.arc(node.px, node.py, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = (1 - progress) * 0.7;
+    ctx.fillStyle = "#a78bfa";
+    ctx.fillRect(node.px - 1.5, node.py - 1.5, 3, 3);
+  });
+
+  state.anims.flights = state.anims.flights.filter(function active(flight) {
+    return at < flight.until;
+  });
+  state.anims.flights.forEach(function draw(flight) {
+    const a = state.model.byId.get(flight.src);
+    const b = state.model.byId.get(flight.dst);
+    if (!a || !b) return;
+    const progress = (at - flight.start) / (flight.until - flight.start);
+    const x = a.px + (b.px - a.px) * progress;
+    const y = a.py + (b.py - a.py) * progress;
+    ctx.beginPath();
+    ctx.globalAlpha = 0.28;
+    ctx.strokeStyle = "#a78bfa";
+    ctx.lineWidth = 0.8;
+    ctx.moveTo(a.px, a.py);
+    ctx.lineTo(b.px, b.py);
+    ctx.stroke();
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = "#e9e4ff";
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(progress < 0.34 ? "·" : progress < 0.67 ? "░" : "▒", x, y);
+  });
+
+  state.anims.waves = state.anims.waves.filter(function active(item) {
+    return at < item.until;
+  });
+  state.anims.waves.forEach(function draw(item) {
+    const progress = (at - item.start) / (item.until - item.start);
+    const radius = 20 + progress * Math.min(view.width, view.height) * 0.52;
+    ctx.beginPath();
+    ctx.globalAlpha = (1 - progress) * 0.18;
+    ctx.strokeStyle = item.kind === "sleep" ? "#a78bfa" : "#7c7c96";
+    ctx.lineWidth = 1;
+    ctx.arc(view.width / 2, view.height / 2, radius, 0, Math.PI * 2);
+    ctx.stroke();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function handleLiveEvent(event) {
+  if (!event || typeof event.event !== "string") return;
+  state.live = "live";
+  if (el.state) el.state.textContent = "live 3d";
+  const ids = Array.isArray(event.memory_ids) ? event.memory_ids.map(String) : [];
+  const name = event.event;
+  if (name === "recall.start") {
+    wave("recall");
+  } else if (name === "recall.candidate") {
+    ids.slice(0, 80).forEach(function candidate(id) { flashNode(id, "candidate", 420); });
+  } else if (name === "recall.hop") {
+    const edge = event.edge || {};
+    const src = String(edge.src_id || ids[0] || "");
+    const dst = String(edge.dst_id || ids[1] || "");
+    flightBetween(src, dst, "hop");
+    flashNode(src, "hop", 500);
+    flashNode(dst, "hop", 500);
+  } else if (name === "recall.select" || name === "recall.inject") {
+    ids.slice(0, 24).forEach(function selected(id) { flashNode(id, "select", 900); });
+  } else if (name === "recall.end") {
+    wave("recall");
+  } else if (name === "write.commit" || name === "write.propose") {
+    ids.slice(0, 12).forEach(function written(id) {
+      if (!state.model.byId.has(id)) {
+        addMemoryNode({ id: id, kind: event.kind || "semantic", cluster: event.cluster || "other", content: "", state: "active", importance: event.score });
+      }
+      flashNode(id, "birth", 1100);
+    });
+  } else if (name === "link.create") {
+    const edge = event.edge || {};
+    const src = String(edge.src_id || ids[0] || "");
+    const dst = String(edge.dst_id || ids[1] || "");
+    flightBetween(src, dst, "link");
+    flashNode(src, "link", 700);
+    flashNode(dst, "link", 700);
+  } else if (name === "prune.apply" || name === "prune.archive") {
+    ids.forEach(function pruned(id) {
+      state.archived.add(id);
+      flashNode(id, "prune", 900);
+    });
+  } else if (name === "sleep.start" || name === "sleep.end") {
+    wave("sleep");
+  }
+  draw();
+}
+
+function connectLive() {
+  if (!window.EventSource) {
+    state.live = "offline";
+    if (el.state) el.state.textContent = "offline";
+    return;
+  }
+  const source = new EventSource("/api/events/stream");
+  state.liveSource = source;
+  source.onopen = function open() {
+    state.live = "live";
+    if (el.state) el.state.textContent = "live 3d";
+  };
+  source.onerror = function error() {
+    state.live = "reconnecting";
+    if (el.state) el.state.textContent = "reconnecting";
+  };
+  source.onmessage = function message(payload) {
+    try {
+      handleLiveEvent(JSON.parse(payload.data));
+    } catch (error) {
+      /* a malformed event must not kill the view */
+    }
+  };
+}
+
 function renderRegions() {
   if (!el.regions || !state.model) return;
   el.regions.textContent = "";
@@ -797,12 +1133,38 @@ function renderRegions() {
   });
 }
 
+function startInertia() {
+  if (state.inertiaFrame) return;
+  const step = function step() {
+    view.yaw += view.vYaw;
+    view.pitch = clamp(view.pitch + view.vPitch, -1.45, 1.45);
+    view.vYaw *= 0.93;
+    view.vPitch *= 0.93;
+    draw();
+    if (Math.abs(view.vYaw) > 0.0008 || Math.abs(view.vPitch) > 0.0008) {
+      state.inertiaFrame = requestAnimationFrame(step);
+    } else {
+      state.inertiaFrame = 0;
+      view.vYaw = 0;
+      view.vPitch = 0;
+    }
+  };
+  state.inertiaFrame = requestAnimationFrame(step);
+}
+
 function bind() {
   const canvas = el.canvas;
   let drag = null;
   canvas.addEventListener("pointerdown", function down(event) {
     if (event.button !== 0) return;
-    drag = { x: event.clientX, y: event.clientY, moved: false };
+    if (state.cameraFrame) cancelAnimationFrame(state.cameraFrame);
+    if (state.inertiaFrame) cancelAnimationFrame(state.inertiaFrame);
+    state.cameraFrame = 0;
+    state.inertiaFrame = 0;
+    drag = {
+      x: event.clientX, y: event.clientY, moved: false,
+      pan: event.shiftKey, vx: 0, vy: 0,
+    };
     canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener("pointermove", function move(event) {
@@ -815,8 +1177,17 @@ function bind() {
         canvas.classList.add("dragging");
       }
       if (!drag.moved) return;
-      view.yaw = BASE_YAW + clamp(view.yaw - BASE_YAW - dx * 0.004, -YAW_LIMIT, YAW_LIMIT);
-      view.pitch = BASE_PITCH + clamp(view.pitch - BASE_PITCH - dy * 0.003, -PITCH_LIMIT, PITCH_LIMIT);
+      if (drag.pan) {
+        view.panX += dx;
+        view.panY += dy;
+      } else {
+        const dYaw = -dx * 0.004;
+        const dPitch = -dy * 0.003;
+        view.yaw += dYaw;
+        view.pitch = clamp(view.pitch + dPitch, -1.45, 1.45);
+        drag.vx = dYaw;
+        drag.vy = dPitch;
+      }
       drag.x = event.clientX;
       drag.y = event.clientY;
       draw();
@@ -833,10 +1204,20 @@ function bind() {
   function release(event) {
     if (!drag) return;
     const moved = drag.moved;
+    const pan = drag.pan;
+    const vx = drag.vx;
+    const vy = drag.vy;
     drag = null;
     view.dragging = false;
     canvas.classList.remove("dragging");
-    if (moved) return;
+    if (moved) {
+      if (!pan) {
+        view.vYaw = vx;
+        view.vPitch = vy;
+        startInertia();
+      }
+      return;
+    }
     const point = canvasPoint(event);
     const hit = hitTest(point.x, point.y);
     if (hit) select(hit.id);
@@ -844,6 +1225,7 @@ function bind() {
   }
   canvas.addEventListener("pointerup", release);
   canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("dblclick", function reset() { fit(); });
   canvas.addEventListener("wheel", function wheel(event) {
     event.preventDefault();
     const point = canvasPoint(event);
@@ -851,10 +1233,10 @@ function bind() {
   }, { passive: false });
   canvas.addEventListener("keydown", function keys(event) {
     let handled = true;
-    if (event.key === "ArrowLeft") view.yaw = BASE_YAW + clamp(view.yaw - BASE_YAW - 0.04, -YAW_LIMIT, YAW_LIMIT);
-    else if (event.key === "ArrowRight") view.yaw = BASE_YAW + clamp(view.yaw - BASE_YAW + 0.04, -YAW_LIMIT, YAW_LIMIT);
-    else if (event.key === "ArrowUp") view.pitch = BASE_PITCH + clamp(view.pitch - BASE_PITCH - 0.03, -PITCH_LIMIT, PITCH_LIMIT);
-    else if (event.key === "ArrowDown") view.pitch = BASE_PITCH + clamp(view.pitch - BASE_PITCH + 0.03, -PITCH_LIMIT, PITCH_LIMIT);
+    if (event.key === "ArrowLeft") view.yaw -= 0.04;
+    else if (event.key === "ArrowRight") view.yaw += 0.04;
+    else if (event.key === "ArrowUp") view.pitch = clamp(view.pitch - 0.03, -1.45, 1.45);
+    else if (event.key === "ArrowDown") view.pitch = clamp(view.pitch + 0.03, -1.45, 1.45);
     else if (event.key === "+" || event.key === "=") setRatio(ratio() * 1.16);
     else if (event.key === "-" || event.key === "_") setRatio(ratio() / 1.16);
     else if (event.key === "f" || event.key === "F") fit();
@@ -865,6 +1247,45 @@ function bind() {
       draw();
     }
   });
+  if (el.search) {
+    el.search.addEventListener("input", function input() {
+      searchMemories(el.search.value);
+    });
+    el.search.addEventListener("keydown", function key(event) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (!state.search.rows.length) return;
+        event.preventDefault();
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        state.search.active = (state.search.active + delta + state.search.rows.length) % state.search.rows.length;
+        renderSearch();
+        return;
+      }
+      if (event.key === "Enter") {
+        const row = state.search.rows[state.search.active];
+        if (row) {
+          event.preventDefault();
+          focusMemory(row.id);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        state.search.rows = [];
+        el.search.value = "";
+        renderSearch();
+        el.search.blur();
+      }
+    });
+  }
+  if (el.constellation) {
+    el.constellation.addEventListener("click", function constellation() {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cortex) {
+        window.webkit.messageHandlers.cortex.postMessage("constellation");
+        return;
+      }
+      window.location.href = "/";
+    });
+  }
   if (el.zoomIn) el.zoomIn.addEventListener("click", function zoomIn() { setRatio(ratio() * 1.24); });
   if (el.zoomOut) el.zoomOut.addEventListener("click", function zoomOut() { setRatio(ratio() / 1.24); });
   if (el.fit) el.fit.addEventListener("click", fit);
@@ -896,6 +1317,7 @@ async function load() {
   }
   renderRegions();
   fit();
+  connectLive();
   document.body.dataset.ready = "true";
   window.__brain = {
     state: state,

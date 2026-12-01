@@ -48,6 +48,12 @@
     <p class="lede">A hollow map of the brain, filled with the memories the agent can recall. The constellation is the analytical view. This is the theatre.</p>
     <p class="stat-line" id="brain-stat">— recallable · — edges</p>
 
+    <div class="search">
+      <p class="eyebrow">find</p>
+      <input id="brain-search" type="search" placeholder="search memories…" autocomplete="off" spellcheck="false" aria-label="search memories">
+      <ul id="brain-results" class="results" role="listbox" aria-label="memory results"></ul>
+    </div>
+
     <div class="regions">
       <p class="eyebrow">regions</p>
       <ul id="region-list"></ul>
@@ -66,8 +72,9 @@
     </div>
 
     <div class="rail-foot">
-      <p>static 3d · animations next</p>
+      <p>live 3d · watching</p>
       <p>click a region to focus · click a memory to inspect</p>
+      <button class="tool constellation-link" type="button" id="open-constellation">open constellation</button>
       <p class="credit">model: Grab3D Human Brain · CC0 1.0</p>
     </div>
   </aside>
