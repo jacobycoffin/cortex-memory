@@ -183,6 +183,11 @@ fi
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/$UI_LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# Let the server bind before the brain window loads, so login never shows a dead page.
+for _ in $(seq 1 40); do
+  if curl -sf -o /dev/null --max-time 1 "http://127.0.0.1:$PORT/api/health"; then break; fi
+  sleep 0.25
+done
 launchctl bootstrap "gui/$(id -u)" "$UI_PLIST" 2>/dev/null || true
 printf '6/7 installed launch agents\n'
 

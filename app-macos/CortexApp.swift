@@ -117,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var menuController: MenuController!
     var pendingAction: String?
     var retries = 0
+    var brainRetries = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -157,10 +158,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             view.autoresizingMask = [.width, .height]
             view.underPageBackgroundColor = brain.backgroundColor
             view.allowsMagnification = false
+            view.navigationDelegate = self
             brain.contentView?.addSubview(view)
-            view.load(URLRequest(url: AppDelegate.baseURL.appendingPathComponent("brain")))
             brainWindow = brain
             brainWebView = view
+            loadBrain()
+        } else if brainWebView?.url == nil {
+            loadBrain()
         }
         brainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -277,6 +281,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func loadApp() {
         retries += 1
         webView.load(URLRequest(url: AppDelegate.baseURL))
+    }
+
+    private func loadBrain() {
+        brainRetries += 1
+        brainWebView?.load(URLRequest(url: AppDelegate.baseURL.appendingPathComponent("brain")))
     }
 
     private func buildStatusItem() {
@@ -413,16 +422,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === brainWebView {
+            brainRetries = 0
+            return
+        }
         retries = 0
         runPendingAction()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if webView === brainWebView {
+            retryBrain()
+            return
+        }
         retryOrExplain()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if webView === brainWebView {
+            retryBrain()
+            return
+        }
         retryOrExplain()
+    }
+
+    private func retryBrain() {
+        guard brainRetries < 30 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.loadBrain()
+        }
     }
 
     private func retryOrExplain() {
