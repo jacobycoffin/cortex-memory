@@ -67,6 +67,7 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("setRatio", js)
         self.assertIn("pointerdown", js)
         self.assertIn("wheel", js)
+        self.assertIn("gesturechange", js)
         self.assertIn("EventSource", js)
         self.assertIn("/api/events/stream", js)
         self.assertIn("ensureAnimations", js)

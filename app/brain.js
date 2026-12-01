@@ -1342,6 +1342,24 @@ function bind() {
     const point = canvasPoint(event);
     setRatio(ratio() * Math.exp(-event.deltaY * 0.0012), point.x, point.y);
   }, { passive: false });
+  let gesture = null;
+  canvas.addEventListener("gesturestart", function gestureStart(event) {
+    event.preventDefault();
+    const point = canvasPoint(event);
+    gesture = { ratio: ratio(), x: point.x, y: point.y };
+  });
+  canvas.addEventListener("gesturechange", function gestureChange(event) {
+    if (!gesture) return;
+    event.preventDefault();
+    const point = canvasPoint(event);
+    gesture.x = point.x;
+    gesture.y = point.y;
+    setRatio(gesture.ratio * (event.scale || 1), point.x, point.y);
+  });
+  canvas.addEventListener("gestureend", function gestureEnd(event) {
+    event.preventDefault();
+    gesture = null;
+  });
   canvas.addEventListener("keydown", function keys(event) {
     let handled = true;
     if (event.key === "ArrowLeft") view.yaw -= 0.04;
