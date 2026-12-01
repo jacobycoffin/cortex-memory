@@ -1,17 +1,10 @@
-"use strict";
-
 /* Cortex brain — a separate viewing surface.
-   The silhouette is Font Awesome Free's brain mark (CC BY 4.0,
-   https://fontawesome.com/license/free), extruded into a hollow 3D volume.
-   Memories fill functional regions inside it. Layout is deterministic and
-   computed once; idle is still, only input redraws. */
+   Brain mesh: Grab3D "Human Brain" (CC0 1.0), surface-sampled for Cortex.
+   The shell is a real 3D brain; memories fill functional regions inside it.
+   Layout is deterministic and computed once; idle is still, only input redraws. */
 
-const BRAIN_PATH = "M184 0c30.9 0 56 25.1 56 56l0 400c0 30.9-25.1 56-56 56c-28.9 0-52.7-21.9-55.7-50.1c-5.2 1.4-10.7 2.1-16.3 2.1c-35.3 0-64-28.7-64-64c0-7.4 1.3-14.6 3.6-21.2C21.4 367.4 0 338.2 0 304c0-31.9 18.7-59.5 45.8-72.3C37.1 220.8 32 207 32 192c0-30.7 21.6-56.3 50.4-62.6C80.8 123.9 80 118 80 112c0-29.9 20.6-55.1 48.3-62.1C131.3 21.9 155.1 0 184 0zM328 0c28.9 0 52.6 21.9 55.7 49.9c27.8 7 48.3 32.1 48.3 62.1c0 6-.8 11.9-2.4 17.4c28.8 6.2 50.4 31.9 50.4 62.6c0 15-5.1 28.8-13.8 39.7C493.3 244.5 512 272.1 512 304c0 34.2-21.4 63.4-51.6 74.8c2.3 6.6 3.6 13.8 3.6 21.2c0 35.3-28.7 64-64 64c-5.6 0-11.1-.7-16.3-2.1c-3 28.2-26.8 50.1-55.7 50.1c-30.9 0-56-25.1-56-56l0-400c0-30.9 25.1-56 56-56z";
-const MASK = 512;
-const CENTER = 256;
-const MAX_DEPTH = 120;
-const BASE_YAW = -0.44;
-const BASE_PITCH = 0.18;
+const BASE_YAW = -0.55;
+const BASE_PITCH = 0.20;
 const YAW_LIMIT = 0.32;
 const PITCH_LIMIT = 0.18;
 const GLYPHS = ["·", "░", "▒", "▓", "█"];
@@ -77,15 +70,12 @@ const REGION_DEFS = [
 ];
 const REGION_BY_KEY = new Map(REGION_DEFS.map(function map(region) { return [region.key, region]; }));
 
-const path = new Path2D(BRAIN_PATH);
-const probe = document.createElement("canvas").getContext("2d");
-const FIELD_N = 128;
-const FIELD_CELL = MASK / FIELD_N;
 
 const state = {
   model: null,
   shell: [],
-  field: null,
+  slots: {},
+  slotCursor: {},
   selectedId: null,
   hoverId: null,
   focusRegion: null,
@@ -169,10 +159,6 @@ function mulberry32(seed) {
   };
 }
 
-function insideBrain(x, y) {
-  return probe.isPointInPath(path, x, y);
-}
-
 async function fetchJSON(url, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(function abort() { controller.abort(); }, timeoutMs || 5000);
@@ -191,101 +177,46 @@ async function fetchJSON(url, timeoutMs) {
   }
 }
 
-function buildField() {
-  const inside = new Uint8Array(FIELD_N * FIELD_N);
-  for (let row = 0; row < FIELD_N; row += 1) {
-    for (let col = 0; col < FIELD_N; col += 1) {
-      const x = (col + 0.5) * FIELD_CELL;
-      const y = (row + 0.5) * FIELD_CELL;
-      inside[row * FIELD_N + col] = insideBrain(x, y) ? 1 : 0;
-    }
-  }
-  const dist = new Int16Array(FIELD_N * FIELD_N).fill(-1);
-  const queue = new Int32Array(FIELD_N * FIELD_N);
-  let head = 0;
-  let tail = 0;
-  for (let row = 0; row < FIELD_N; row += 1) {
-    for (let col = 0; col < FIELD_N; col += 1) {
-      const index = row * FIELD_N + col;
-      if (!inside[index]) continue;
-      const edge = row === 0 || col === 0 || row === FIELD_N - 1 || col === FIELD_N - 1
-        || !inside[index - 1] || !inside[index + 1]
-        || !inside[index - FIELD_N] || !inside[index + FIELD_N];
-      if (!edge) continue;
-      dist[index] = 0;
-      queue[tail] = index;
-      tail += 1;
-    }
-  }
-  while (head < tail) {
-    const index = queue[head];
-    head += 1;
-    const row = Math.floor(index / FIELD_N);
-    const col = index % FIELD_N;
-    const next = dist[index] + 1;
-    const neighbours = [
-      col > 0 ? index - 1 : -1,
-      col + 1 < FIELD_N ? index + 1 : -1,
-      row > 0 ? index - FIELD_N : -1,
-      row + 1 < FIELD_N ? index + FIELD_N : -1,
-    ];
-    for (let k = 0; k < neighbours.length; k += 1) {
-      const other = neighbours[k];
-      if (other < 0 || !inside[other] || dist[other] !== -1) continue;
-      dist[other] = next;
-      queue[tail] = other;
-      tail += 1;
-    }
-  }
-  let maxD = 1;
-  for (let index = 0; index < dist.length; index += 1) maxD = Math.max(maxD, dist[index]);
-  return { inside: inside, dist: dist, maxD: maxD };
+function decodeBase64(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return new Int16Array(bytes.buffer);
 }
 
-function thicknessAt(x, y) {
-  if (!state.field) return 30;
-  const col = clamp(Math.floor(x / FIELD_CELL), 0, FIELD_N - 1);
-  const row = clamp(Math.floor(y / FIELD_CELL), 0, FIELD_N - 1);
-  const d = state.field.dist[row * FIELD_N + col];
-  if (d < 0) return 0;
-  return MAX_DEPTH * Math.sqrt(d / state.field.maxD);
-}
-
-function buildShell() {
-  const random = mulberry32(0x0b4a1);
+function buildShellFromAsset() {
+  const values = decodeBase64(BRAIN_SHELL_B64);
   const points = [];
-  let attempts = 0;
-  while (points.length < 12000 && attempts < 70000) {
-    attempts += 1;
-    const x = random() * MASK;
-    const y = random() * MASK;
-    if (!insideBrain(x, y)) continue;
-    const h = thicknessAt(x, y);
-    if (h < 2) continue;
-    const fold = 1 + 0.05 * Math.sin(x * 0.12 + y * 0.03) * Math.cos(y * 0.10);
-    const z = h * fold;
-    const sulci = 0.5 + 0.5 * Math.sin(x * 0.075 + 1.2) * Math.cos(y * 0.065 - 0.6);
-    const alpha = (0.08 + random() * 0.10) * (0.55 + sulci * 0.75);
-    points.push({ x: x, y: y, z: z, alpha: alpha, rim: false });
-    points.push({ x: x, y: y, z: -z, alpha: alpha * 0.78, rim: false });
-  }
-  for (let row = 1; row < FIELD_N - 1; row += 1) {
-    for (let col = 1; col < FIELD_N - 1; col += 1) {
-      const index = row * FIELD_N + col;
-      if (!state.field.inside[index]) continue;
-      const edge = !state.field.inside[index - 1] || !state.field.inside[index + 1]
-        || !state.field.inside[index - FIELD_N] || !state.field.inside[index + FIELD_N];
-      if (!edge) continue;
-      points.push({
-        x: (col + 0.5) * FIELD_CELL,
-        y: (row + 0.5) * FIELD_CELL,
-        z: 0,
-        alpha: 0.20 + random() * 0.12,
-        rim: true,
-      });
-    }
+  const count = values.length / 3;
+  for (let index = 0; index < count; index += 1) {
+    const x = values[index * 3] / BRAIN_SCALE;
+    const y = values[index * 3 + 1] / BRAIN_SCALE;
+    const z = values[index * 3 + 2] / BRAIN_SCALE;
+    const alpha = 0.09 + ((hashString(index + "s") % 1000) / 1000) * 0.12;
+    points.push({ x: x, y: y, z: z, alpha: alpha });
   }
   return points;
+}
+
+function buildSlots() {
+  const values = decodeBase64(BRAIN_SLOTS_B64);
+  const slots = {};
+  let offset = 0;
+  BRAIN_REGION_ORDER.forEach(function region(key, regionIndex) {
+    const count = BRAIN_REGION_COUNTS[regionIndex];
+    const points = [];
+    for (let index = 0; index < count; index += 1) {
+      const base = (offset + index) * 3;
+      points.push({
+        x: values[base] / BRAIN_SCALE,
+        y: values[base + 1] / BRAIN_SCALE,
+        z: values[base + 2] / BRAIN_SCALE,
+      });
+    }
+    slots[key] = points;
+    offset += count;
+  });
+  return slots;
 }
 
 function regionFor(node) {
@@ -302,17 +233,6 @@ function regionFor(node) {
     }
   }
   return REGION_BY_KEY.get(FALLBACK_REGIONS[hashString(node.id) % FALLBACK_REGIONS.length]);
-}
-
-function sampleRegion(def, node) {
-  const random = mulberry32(hashString(node.id));
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const zone = def.zones[Math.floor(random() * def.zones.length)];
-    const x = zone[0] + random() * zone[2];
-    const y = zone[1] + random() * zone[3];
-    if (insideBrain(x, y)) return { x: x, y: y };
-  }
-  return { x: def.center[0], y: def.center[1] };
 }
 
 function buildModel(raw) {
@@ -354,9 +274,13 @@ function buildModel(raw) {
     stats: raw.stats || {},
     fitScale: 1,
     regions: REGION_DEFS.map(function region(def) {
+      const pool = state.slots[def.key] || [{ x: 0, y: 0, z: 0 }];
+      const center = pool.reduce(function sum(total, point) {
+        return [total[0] + point.x, total[1] + point.y, total[2] + point.z];
+      }, [0, 0, 0]).map(function mean(value) { return value / pool.length; });
       return {
         key: def.key, label: def.label, count: 0, nodes: [],
-        center: def.center, side: def.side || null,
+        center: center, side: def.side || null,
         px: 0, py: 0,
       };
     }),
@@ -365,12 +289,15 @@ function buildModel(raw) {
   nodes.forEach(function assign(node) {
     const def = regionFor(node);
     const region = model.regionByKey.get(def.key);
-    const point = sampleRegion(def, node);
-    const random = mulberry32(hashString(node.id + "z"));
+    const pool = state.slots[def.key] || [{ x: 0, y: 0, z: 0 }];
+    const cursor = state.slotCursor[def.key] || 0;
+    const slot = pool[cursor % pool.length];
+    state.slotCursor[def.key] = cursor + 1;
+    const jitter = (hashString(node.id + "j") / 4294967296 - 0.5) * 0.0018;
     node.region = region;
-    node.x = point.x;
-    node.y = point.y;
-    node.z = (random() * 2 - 1) * thicknessAt(point.x, point.y) * 0.86;
+    node.x = slot.x + jitter;
+    node.y = slot.y - jitter * 0.6;
+    node.z = slot.z;
     node.depth = (hashString(node.id + "d") / 4294967296) * 0.7 + 0.15;
     region.nodes.push(node);
     region.count += 1;
@@ -383,15 +310,15 @@ function projectPoint(x, y, z) {
   const sy = Math.sin(view.yaw);
   const cp = Math.cos(view.pitch);
   const sp = Math.sin(view.pitch);
-  const wx = x - CENTER;
-  const wy = CENTER - y;
+  const wx = x;
+  const wy = y;
   const wz = z;
   const x1 = wx * cy + wz * sy;
   const z1 = -wx * sy + wz * cy;
   const y1 = wy * cp - z1 * sp;
   const z2 = wy * sp + z1 * cp;
-  const persp = 3.4 / (3.4 + z2 / 260);
-  const base = Math.min(view.width, view.height) * 0.92 * view.scale / MASK;
+  const persp = 3.4 / (3.4 + z2 * 0.9);
+  const base = Math.min(view.width, view.height) * 0.92 * view.scale;
   return {
     x: view.width / 2 + x1 * base * persp + view.panX,
     y: view.height / 2 - y1 * base * persp + view.panY,
@@ -514,9 +441,8 @@ function drawShell(ctx, level) {
   ctx.fillStyle = "#9696b4";
   state.shell.forEach(function draw(point) {
     if (point.px < -2 || point.px > view.width + 2 || point.py < -2 || point.py > view.height + 2) return;
-    ctx.globalAlpha = point.alpha * alphaScale * (point.rim ? 1.35 : 0.72 + point.depth * 0.4);
-    const size = point.rim ? 1.5 : 1;
-    ctx.fillRect(point.px, point.py, size, size);
+    ctx.globalAlpha = point.alpha * alphaScale * (0.65 + point.depth * 0.55);
+    ctx.fillRect(point.px, point.py, 1, 1);
   });
   ctx.globalAlpha = 1;
 }
@@ -900,9 +826,9 @@ async function load() {
     if (el.state) el.state.textContent = "offline";
     return;
   }
-  state.field = buildField();
+  state.slots = buildSlots();
+  state.shell = buildShellFromAsset();
   state.model = buildModel(raw);
-  state.shell = buildShell();
   if (el.state) el.state.textContent = "static 3d";
   if (el.source) {
     el.source.textContent = "◉";

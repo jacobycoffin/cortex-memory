@@ -21,6 +21,7 @@ class BrainViewTests(unittest.TestCase):
         html = _text(HTML)
         self.assertIn("<title>cortex brain</title>", html)
         self.assertIn('href="brain.css"', html)
+        self.assertIn('src="brain-mesh.js"', html)
         self.assertIn('src="brain.js"', html)
         self.assertIn('<canvas id="brain"', html)
         self.assertIn('id="region-list"', html)
@@ -43,9 +44,11 @@ class BrainViewTests(unittest.TestCase):
 
     def test_brain_has_a_real_silhouette_and_functional_regions(self) -> None:
         js = _text(JS)
-        self.assertIn("Font Awesome Free", js)
-        self.assertIn("const BRAIN_PATH", js)
-        self.assertIn("Path2D", js)
+        self.assertIn("Grab3D", js)
+        self.assertIn("CC0", js)
+        self.assertIn("BRAIN_SHELL_B64", js)
+        self.assertIn("BRAIN_SLOTS_B64", js)
+        self.assertIn("buildShellFromAsset", js)
         self.assertIn("PREFRONTAL", js)
         self.assertIn("HIPPOCAMPUS", js)
         self.assertIn("CEREBELLUM", js)
