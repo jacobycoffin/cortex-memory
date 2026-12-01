@@ -950,6 +950,8 @@ def main() -> None:
     except BlockingIOError:
         print(f"cortex is already running; lock held at {LOCK_PATH}", flush=True)
         return
+    _write_live_discovery()
+    atexit.register(_cleanup_live_discovery)
     watcher = DbWatcher(DB_PATH, LIVE)
     watcher.start()
     if not DB_PATH.is_file():
