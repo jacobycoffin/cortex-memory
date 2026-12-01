@@ -134,6 +134,16 @@ class AppServerTests(unittest.TestCase):
         self.assertIn("IMESSAGE", names)
         self.assertTrue(all(item["stale"] for item in sources["sources"]))
 
+    def test_memory_search_uses_fts_and_returns_ids(self) -> None:
+        status, body = _json_get(self.base + "/api/memories?q=workshop&limit=5")
+        self.assertEqual(status, 200)
+        self.assertGreater(body["count"], 0)
+        self.assertLessEqual(body["count"], 5)
+        self.assertTrue(body["memories"][0]["id"])
+        status, body = _json_get(self.base + "/api/memories?q=zzzznotfound&limit=5")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["count"], 0)
+
     def test_brain_surface_is_served(self) -> None:
         with urlopen(self.base + "/brain", timeout=10) as response:  # noqa: S310
             body = response.read().decode()

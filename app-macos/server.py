@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -422,17 +423,39 @@ def api_snapshot(limit: int = 0) -> dict:
         con.close()
 
 
+def _fts_query(q: str) -> str:
+    tokens = [token for token in re.findall(r"[A-Za-z0-9_]+", q) if len(token) > 1]
+    if not tokens:
+        return ""
+    return " AND ".join('"' + token.replace('"', '""') + '"' for token in tokens[:8])
+
+
 def api_memories(q: str, limit: int = 40) -> dict:
     con = db()
     try:
+        rows = None
         if q:
-            rows = con.execute(
-                "SELECT id, kind, substr(content,1,220) preview, state, importance, trust,"
-                " source_ref, source_type"
-                " FROM memories WHERE state IN ('active','cold') AND content LIKE ?"
-                " ORDER BY COALESCE(importance,0) DESC LIMIT ?",
-                (f"%{q}%", limit),
-            ).fetchall()
+            match = _fts_query(q)
+            if match:
+                try:
+                    rows = con.execute(
+                        "SELECT m.id, m.kind, substr(m.content,1,220) preview, m.state,"
+                        " m.importance, m.trust, m.source_ref, m.source_type"
+                        " FROM memory_fts f JOIN memories m ON m.id = f.memory_id"
+                        " WHERE memory_fts MATCH ? AND m.state IN ('active','cold')"
+                        " ORDER BY bm25(memory_fts), COALESCE(m.importance,0) DESC LIMIT ?",
+                        (match, limit),
+                    ).fetchall()
+                except sqlite3.Error:
+                    rows = None
+            if rows is None:
+                rows = con.execute(
+                    "SELECT id, kind, substr(content,1,220) preview, state, importance, trust,"
+                    " source_ref, source_type"
+                    " FROM memories WHERE state IN ('active','cold') AND content LIKE ?"
+                    " ORDER BY COALESCE(importance,0) DESC LIMIT ?",
+                    (f"%{q}%", limit),
+                ).fetchall()
         else:
             rows = con.execute(
                 "SELECT id, kind, substr(content,1,220) preview, state, importance, trust,"
