@@ -83,6 +83,8 @@ const state = {
   search: { q: "", rows: [], active: 0, timer: 0 },
   anims: { flashes: new Map(), flights: [], waves: [] },
   archived: new Set(),
+  neighbors: new Set(),
+  hotEdges: [],
   cameraFrame: 0,
   inertiaFrame: 0,
   animFrame: 0,
@@ -106,12 +108,9 @@ const el = {};
 function cache() {
   el.canvas = document.getElementById("brain");
   el.shell = document.getElementById("brain-shell");
-  el.caption = document.getElementById("brain-caption");
   el.count = document.getElementById("brain-count");
-  el.state = document.getElementById("brain-state");
   el.source = document.getElementById("brain-source");
   el.stat = document.getElementById("brain-stat");
-  el.lod = document.getElementById("brain-lod");
   el.zoom = document.getElementById("brain-zoom");
   el.zoomIn = document.getElementById("brain-zoom-in");
   el.zoomOut = document.getElementById("brain-zoom-out");
@@ -123,7 +122,6 @@ function cache() {
   el.region = document.getElementById("brain-region");
   el.strength = document.getElementById("brain-strength");
   el.edges = document.getElementById("brain-edges");
-  el.kind = document.getElementById("brain-kind");
   el.constellation = document.getElementById("open-constellation");
   el.liveLine = document.getElementById("brain-live");
   el.search = document.getElementById("brain-search");
@@ -526,7 +524,8 @@ function drawEdges(ctx, level) {
   model.edges.forEach(function collect(edge) {
     const a = edge.aNode;
     const b = edge.bNode;
-    const hot = selected && (edge.a === selected || edge.b === selected);
+    if (selected && (edge.a === selected || edge.b === selected)) return;
+    const hot = false;
     if (level === "regions" && !hot) {
       if (a.region === b.region) return;
       if (edge.weight < 0.32) return;
@@ -551,92 +550,92 @@ function drawEdges(ctx, level) {
     ctx.lineTo(edge.bNode.px, edge.bNode.py);
     ctx.stroke();
   }
-  if (selected) {
-    ctx.beginPath();
-    let any = false;
-    model.edges.forEach(function hotEdge(edge) {
-      if (edge.a !== selected && edge.b !== selected) return;
-      any = true;
-      ctx.moveTo(edge.aNode.px, edge.aNode.py);
-      ctx.lineTo(edge.bNode.px, edge.bNode.py);
-    });
-    if (any) {
-      ctx.globalAlpha = 0.8;
-      ctx.strokeStyle = "#a78bfa";
-      ctx.lineWidth = 1.2;
+  if (selected && state.hotEdges.length) {
+    ctx.globalAlpha = 1;
+    state.hotEdges.forEach(function hotEdge(edge) {
+      const a = edge.aNode;
+      const b = edge.bNode;
+      const gradient = ctx.createLinearGradient(a.px, a.py, b.px, b.py);
+      gradient.addColorStop(0, "rgba(167,139,250,0.78)");
+      gradient.addColorStop(0.38, "rgba(167,139,250,0.26)");
+      gradient.addColorStop(1, "rgba(167,139,250,0.04)");
+      ctx.strokeStyle = gradient;
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(a.px, a.py);
+      ctx.lineTo(b.px, b.py);
       ctx.stroke();
-    }
+    });
   }
   ctx.globalAlpha = 1;
 }
 
 function drawRegionLabels(ctx, level) {
   if (!state.model) return;
+  const selected = state.selectedId ? state.model.byId.get(state.selectedId) : null;
+  const key = state.focusRegion || (selected && selected.region ? selected.region.key : null);
+  if (!key) return;
+  const region = state.model.regionByKey.get(key);
+  if (!region) return;
+  const text = region.label + " · " + region.count;
   ctx.save();
   ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  const margin = 18;
-
-  if (level === "memories") {
-    if (!state.focusRegion) { ctx.restore(); return; }
-    const region = state.model.regionByKey.get(state.focusRegion);
-    if (!region) { ctx.restore(); return; }
-    const text = region.label + " · " + region.count;
-    ctx.textAlign = "center";
-    ctx.strokeStyle = "rgba(10,10,15,0.94)";
-    ctx.lineWidth = 3;
-    ctx.strokeText(text, region.px, region.py - 16);
-    ctx.fillStyle = "#a78bfa";
-    ctx.fillText(text, region.px, region.py - 16);
-    ctx.restore();
-    return;
-  }
-
-  const left = [];
-  const right = [];
-  state.model.regions.forEach(function collect(region) {
-    const text = region.label + " · " + region.count;
-    const width = ctx.measureText(text).width;
-    const item = { region: region, text: text, width: width, y: region.py };
-    if (region.side ? region.side === "left" : region.px < view.width / 2) left.push(item);
-    else right.push(item);
-  });
-
-  function place(items, align) {
-    items.sort(function order(a, b) { return a.y - b.y; });
-    const top = 28;
-    const bottom = view.height - 28;
-    let last = top - 18;
-    items.forEach(function assign(item) {
-      item.y = clamp(Math.max(item.y, last + 18), top, bottom);
-      last = item.y;
-    });
-    for (let index = items.length - 1; index >= 0; index -= 1) {
-      if (items[index].y > bottom - (items.length - 1 - index) * 18) {
-        items[index].y = bottom - (items.length - 1 - index) * 18;
-      }
-    }
-    items.forEach(function draw(item) {
-      const region = item.region;
-      const active = state.focusRegion === region.key;
-      const x = align === "left" ? margin : view.width - margin;
-      ctx.globalAlpha = regionAlpha(region) * (active ? 1 : 0.78);
-      ctx.textAlign = align;
-      ctx.fillStyle = active ? "#a78bfa" : "rgba(215,215,224,0.74)";
-      ctx.fillText(item.text, x, item.y);
-      const startX = align === "left" ? x + item.width + 8 : x - item.width - 8;
-      ctx.globalAlpha = regionAlpha(region) * (active ? 0.55 : 0.16);
-      ctx.strokeStyle = active ? "#a78bfa" : "#7c7c96";
-      ctx.lineWidth = 0.7;
-      ctx.beginPath();
-      ctx.moveTo(startX, item.y);
-      ctx.lineTo(region.px, region.py);
-      ctx.stroke();
-    });
-  }
-  place(left, "left");
-  place(right, "right");
+  ctx.strokeStyle = "rgba(10,10,15,0.94)";
+  ctx.lineWidth = 3;
+  ctx.strokeText(text, region.px, region.py - 16);
+  ctx.fillStyle = "#a78bfa";
+  ctx.fillText(text, region.px, region.py - 16);
   ctx.restore();
+}
+
+function drawNeuron(ctx, node, radius, alpha, hot, strong, simple) {
+  const count = simple ? 3 : 5;
+  const seed = hashString(node.id + "neuron") / 4294967296;
+  const color = hot ? "#ffffff" : strong ? "#c4b5fd" : "#b9b5d2";
+  ctx.strokeStyle = color;
+  ctx.lineWidth = hot ? 1.15 : simple ? 0.55 : 0.75;
+  ctx.globalAlpha = alpha * (hot ? 0.95 : simple ? 0.46 : 0.72);
+  ctx.beginPath();
+  for (let index = 0; index < count; index += 1) {
+    const angle = (index / count) * Math.PI * 2 + seed * 1.2
+      + (hashString(node.id + "a" + index) / 4294967296 - 0.5) * 0.55;
+    const length = radius * (2.0 + (hashString(node.id + "l" + index) / 4294967296) * 1.2);
+    const sx = node.px + Math.cos(angle) * radius * 0.9;
+    const sy = node.py + Math.sin(angle) * radius * 0.9;
+    const ex = node.px + Math.cos(angle) * length;
+    const ey = node.py + Math.sin(angle) * length;
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, ey);
+    if (index % 2 === 0) {
+      const bx = node.px + Math.cos(angle + 0.35) * length * 0.76;
+      const by = node.py + Math.sin(angle + 0.35) * length * 0.76;
+      ctx.moveTo((sx + ex) / 2, (sy + ey) / 2);
+      ctx.lineTo(bx, by);
+    }
+  }
+  if (!simple) {
+    const axon = seed * Math.PI * 2 + 0.9;
+    const axonLength = radius * 3.1;
+    ctx.moveTo(node.px + Math.cos(axon) * radius, node.py + Math.sin(axon) * radius);
+    ctx.lineTo(node.px + Math.cos(axon) * axonLength, node.py + Math.sin(axon) * axonLength);
+  }
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.arc(node.px, node.py, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (radius > 2.1 && !simple) {
+    ctx.beginPath();
+    ctx.globalAlpha = alpha * 0.52;
+    ctx.fillStyle = "#0a0a0f";
+    ctx.arc(node.px, node.py, radius * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  }
 }
 
 function drawNodes(ctx, level) {
@@ -657,13 +656,13 @@ function drawNodes(ctx, level) {
     const alpha = (hot ? 1 : 0.12 + depth * 0.28) * alphaScale * (archived ? 0.20 : 1);
     if (alpha < 0.02) return;
 
+    const strong = (num(node.degree) || 0) >= 8;
     let radius;
     if (level === "regions") radius = 0.55 + strength * 0.60;
     else if (level === "mixed") radius = 1.2 + strength * 1.2;
-    else radius = 2.0 + strength * 1.8;
+    else radius = strong ? 2.1 + strength * 1.3 : 1.3 + strength * 0.9;
     radius *= 0.78 + depth * 0.44;
 
-    const strong = (num(node.degree) || 0) >= 8;
     const baseColor = archived ? "#55556a" : strong ? "#c4b5fd" : "#b9b5d2";
 
     if (level !== "regions") {
@@ -674,21 +673,37 @@ function drawNodes(ctx, level) {
       ctx.fill();
     }
 
-    ctx.beginPath();
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = hot ? "#ffffff" : baseColor;
-    ctx.arc(node.px, node.py, radius, 0, Math.PI * 2);
-    ctx.fill();
-
-    if (level !== "regions" && radius > 1.4) {
+    const neuron = hot || state.neighbors.has(node.id) || level === "memories";
+    const simple = neuron && !hot && !strong && !state.neighbors.has(node.id);
+    const markRadius = neuron
+      ? (hot ? Math.max(radius * 3.2, 7.0) : simple ? Math.max(radius, 1.5) : Math.max(radius, 2.1))
+      : radius;
+    if (neuron) {
+      if (hot) {
+        ctx.beginPath();
+        ctx.globalAlpha = 0.16;
+        ctx.fillStyle = "#a78bfa";
+        ctx.arc(node.px, node.py, markRadius * 2.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawNeuron(ctx, node, markRadius, alpha, hot, strong, simple);
+    } else {
       ctx.beginPath();
-      ctx.globalAlpha = alpha * 0.72;
-      ctx.fillStyle = "#ffffff";
-      ctx.arc(node.px - radius * 0.28, node.py - radius * 0.30, radius * 0.34, 0, Math.PI * 2);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = hot ? "#ffffff" : baseColor;
+      ctx.arc(node.px, node.py, radius, 0, Math.PI * 2);
       ctx.fill();
+
+      if (level !== "regions" && radius > 1.4) {
+        ctx.beginPath();
+        ctx.globalAlpha = alpha * 0.72;
+        ctx.fillStyle = "#ffffff";
+        ctx.arc(node.px - radius * 0.28, node.py - radius * 0.30, radius * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
-    if (strong && level === "memories") {
+    if (strong && level === "memories" && !neuron) {
       ctx.beginPath();
       ctx.globalAlpha = alpha * 0.42;
       ctx.strokeStyle = "#a78bfa";
@@ -698,24 +713,11 @@ function drawNodes(ctx, level) {
     }
 
     if (hot) {
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.2;
+      ctx.globalAlpha = 0.55;
+      ctx.strokeStyle = "#c4b5fd";
+      ctx.lineWidth = 0.9;
       ctx.beginPath();
-      ctx.arc(node.px, node.py, radius + 3.2, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = "rgba(233,228,255,0.72)";
-      ctx.lineWidth = 0.8;
-      const tick = radius + 6.4;
-      ctx.beginPath();
-      ctx.moveTo(node.px - tick, node.py);
-      ctx.lineTo(node.px - tick + 2.6, node.py);
-      ctx.moveTo(node.px + tick - 2.6, node.py);
-      ctx.lineTo(node.px + tick, node.py);
-      ctx.moveTo(node.px, node.py - tick);
-      ctx.lineTo(node.px, node.py - tick + 2.6);
-      ctx.moveTo(node.px, node.py + tick - 2.6);
-      ctx.lineTo(node.px, node.py + tick);
+      ctx.arc(node.px, node.py, markRadius * 3.4, 0, Math.PI * 2);
       ctx.stroke();
     }
   });
@@ -741,17 +743,12 @@ function drawNodes(ctx, level) {
   }
 }
 
-function updateCaption(level) {
+function updateCaption() {
   if (!state.model) return;
   const stats = state.model.stats || {};
-  const caption = "brain · 3d · " + fmtInt(stats.nodes || state.model.nodes.length)
-    + " memories · " + fmtInt(stats.edges || state.model.edges.length)
-    + " edges · " + state.model.regions.length + " regions";
-  if (el.caption && el.caption.textContent !== caption) el.caption.textContent = caption;
-  if (el.lod) el.lod.textContent = "lod: " + level;
   if (el.stat) {
     el.stat.textContent = fmtInt(stats.nodes || state.model.nodes.length)
-      + " recallable · " + fmtInt(stats.edges || state.model.edges.length) + " edges";
+      + " shown · " + fmtInt(stats.edges || state.model.edges.length) + " edges";
   }
   if (el.count) el.count.textContent = fmtInt(stats.memories) + " memories";
 }
@@ -779,7 +776,7 @@ function draw() {
   updateCaption(level);
   const shell = window.CortexShell && window.CortexShell.state;
   if (shell && shell.ready) {
-    shell.opacity = clamp(1 - (ratio() - 1.5) / 1.9, 0.08, 1);
+    shell.opacity = clamp(1 - (ratio() - 1.6) / 3.4, 0.16, 1);
     window.CortexShell.draw(view);
   } else {
     drawWire(ctx, level);
@@ -813,18 +810,31 @@ function select(id) {
   const node = state.model && state.model.byId.get(id);
   if (!node) return;
   state.selectedId = id;
+  state.hotEdges = state.model.edges
+    .filter(function incident(edge) { return edge.a === id || edge.b === id; })
+    .sort(function strongest(a, b) { return (num(b.weight) || 0) - (num(a.weight) || 0); })
+    .slice(0, 8);
+  state.neighbors = new Set();
+  state.hotEdges.forEach(function neighbor(edge) {
+    state.neighbors.add(edge.a === id ? edge.b : edge.a);
+  });
   if (el.selected) el.selected.hidden = false;
-  if (el.quote) el.quote.textContent = '"' + node.title.slice(0, 420) + '"';
-  if (el.meta) el.meta.textContent = "id " + node.id + " · " + node.kind + " · " + node.state;
+  if (el.quote) {
+    el.quote.textContent = '"' + node.title.slice(0, 420) + '"';
+    el.quote.classList.remove("expanded");
+    el.quote.title = "click to expand";
+  }
+  if (el.meta) el.meta.textContent = node.kind + " · " + node.state;
   if (el.region) el.region.textContent = node.region ? node.region.label : "—";
   if (el.strength) el.strength.textContent = fmtScore(node.strength);
   if (el.edges) el.edges.textContent = String(node.degree);
-  if (el.kind) el.kind.textContent = node.kind;
   draw();
 }
 
 function clearSelection() {
   state.selectedId = null;
+  state.neighbors.clear();
+  state.hotEdges = [];
   if (el.selected) el.selected.hidden = true;
   draw();
 }
@@ -1109,14 +1119,24 @@ function drawAnimations(ctx) {
   ctx.globalAlpha = 1;
 }
 
+function eventLabel(name) {
+  if (name === "recall.start" || name === "recall.end" || name === "recall.candidates" || name === "recall.candidate") return "recall";
+  if (name === "recall.hop") return "hop";
+  if (name === "recall.select" || name === "recall.inject") return "select";
+  if (name === "write.propose" || name === "write.commit") return "write";
+  if (name === "link.create") return "link";
+  if (name === "prune.apply" || name === "prune.archive" || name === "archive") return "prune";
+  if (name === "sleep.start" || name === "sleep.end") return "sleep";
+  return "live";
+}
+
 function handleLiveEvent(event) {
   if (!event || typeof event.event !== "string") return;
   state.live = "live";
   if (el.liveLine) {
     const count = Array.isArray(event.memory_ids) ? event.memory_ids.length : 0;
-    el.liveLine.textContent = event.event + (count ? " · " + count + (count === 1 ? " node" : " nodes") : "");
+    el.liveLine.textContent = eventLabel(event.event) + (count ? " · " + count : "");
   }
-  if (el.state) el.state.textContent = "live 3d";
   const ids = Array.isArray(event.memory_ids) ? event.memory_ids.map(String) : [];
   const name = event.event;
   if (name === "recall.start") {
@@ -1191,18 +1211,15 @@ function reportRender() {
 function connectLive() {
   if (!window.EventSource) {
     state.live = "offline";
-    if (el.state) el.state.textContent = "offline";
     return;
   }
   const source = new EventSource("/api/events/stream");
   state.liveSource = source;
   source.onopen = function open() {
     state.live = "live";
-    if (el.state) el.state.textContent = "live 3d";
-  };
+    };
   source.onerror = function error() {
     state.live = "reconnecting";
-    if (el.state) el.state.textContent = "reconnecting";
   };
   source.onmessage = function message(payload) {
     try {
@@ -1376,6 +1393,11 @@ function bind() {
       draw();
     }
   });
+  if (el.quote) {
+    el.quote.addEventListener("click", function toggleQuote() {
+      el.quote.classList.toggle("expanded");
+    });
+  }
   if (el.search) {
     el.search.addEventListener("input", function input() {
       searchMemories(el.search.value);
@@ -1429,16 +1451,13 @@ function bind() {
 async function load() {
   const raw = await fetchJSON("/api/snapshot", 6000);
   if (!raw || !Array.isArray(raw.memories) || !raw.stats) {
-    if (el.caption) el.caption.textContent = "brain · server unavailable";
     if (el.stat) el.stat.textContent = "cortex server not answering";
-    if (el.state) el.state.textContent = "offline";
     return;
   }
   state.slots = buildSlots();
   if (el.shell && window.CortexShell) window.CortexShell.init(el.shell);
   state.wire = buildWireFromAsset();
   state.model = buildModel(raw);
-  if (el.state) el.state.textContent = "static 3d";
   if (el.source) {
     el.source.textContent = "◉";
     el.source.classList.add("live");
@@ -1455,6 +1474,8 @@ async function load() {
     view: view,
     fit: fit,
     draw: draw,
+    select: select,
+    flyTo: flyTo,
     ratio: ratio,
     lod: lod,
     regions: REGION_DEFS,

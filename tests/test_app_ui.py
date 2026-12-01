@@ -151,7 +151,7 @@ class AppUiTests(unittest.TestCase):
     def test_zoom_controls_and_fit_exist(self) -> None:
         html = _text(INDEX)
         js = _text(JS)
-        for element in ("zoom-in", "zoom-out", "zoom-fit", "zoom-slider", "lod-state"):
+        for element in ("zoom-in", "zoom-out", "zoom-fit", "zoom-slider"):
             self.assertIn(f'id="{element}"', html)
         self.assertIn('el.zoomSlider.addEventListener("input"', js)
         self.assertIn('el.zoomFit.addEventListener("click"', js)

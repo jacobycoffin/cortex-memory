@@ -16,46 +16,39 @@
   <span class="sub">brain</span>
   <span class="count" id="brain-count">—</span>
   <span class="spacer"></span>
-  <span class="state" id="brain-state">static 3d</span>
-  <span class="source" id="brain-source" role="status" aria-label="data source">◌</span>
+  <button type="button" class="help" title="drag orbit · scroll zoom · shift-drag pan · double-click reset · click a memory to see its neuron" aria-label="controls">?</button>
+  <span class="source" id="brain-source" role="status" aria-label="data source" title="connecting">◌</span>
 </header>
 
 <main class="stage">
   <section class="canvas-pane" aria-labelledby="brain-title">
     <h1 class="sr" id="brain-title">brain</h1>
     <div class="canvas-head">
-      <span id="brain-caption">brain · loading</span>
-      <span class="hint">drag to orbit · shift-drag to pan · wheel to zoom · double-click to fit</span>
       <span class="tools">
         <button type="button" id="brain-zoom-out" class="tool" aria-label="zoom out">−</button>
         <input id="brain-zoom" type="range" min="1" max="6" step="0.1" value="1" aria-label="brain zoom">
         <button type="button" id="brain-zoom-in" class="tool" aria-label="zoom in">+</button>
         <button type="button" id="brain-fit" class="tool" aria-label="fit brain">fit</button>
-        <span id="brain-lod" class="lod">lod: regions</span>
       </span>
     </div>
     <div class="canvas-wrap">
       <canvas id="brain-shell" aria-hidden="true"></canvas>
       <canvas id="brain" tabindex="0" role="img"
-              aria-label="a hollow brain filled with memories · drag to turn, wheel to zoom, click a memory"></canvas>
+              aria-label="a brain filled with memories · drag to orbit, scroll to zoom, click a memory"></canvas>
     </div>
     <div class="canvas-foot">
-      <span id="brain-legend">· shell: structure · ● size: memory strength · ring: hub · hairline: edge</span>
-      <span>full orbit · zero idle motion</span>
+      <span id="brain-legend">● memory · — edge</span>
+      <span id="brain-live" class="live-line">live</span>
     </div>
   </section>
 
   <aside class="rail" aria-label="brain regions and selection">
-    <p class="eyebrow">brain</p>
-    <h2>a working memory</h2>
-    <p class="lede">A translucent map of the brain, filled with the memories the agent can recall. The constellation is the analytical view. This is the live surface.</p>
-    <p class="stat-line" id="brain-stat">— recallable · — edges</p>
-
     <div class="search">
-      <p class="eyebrow">find</p>
-      <input id="brain-search" type="search" placeholder="search memories…" autocomplete="off" spellcheck="false" aria-label="search memories">
+      <input id="brain-search" type="search" placeholder="search" autocomplete="off" spellcheck="false" aria-label="search memories">
       <ul id="brain-results" class="results" role="listbox" aria-label="memory results"></ul>
     </div>
+
+    <p class="stat-line" id="brain-stat">— recallable</p>
 
     <div class="regions">
       <p class="eyebrow">regions</p>
@@ -63,23 +56,18 @@
     </div>
 
     <div class="selected" id="brain-selected" hidden>
-      <p class="eyebrow">selected</p>
       <p class="quote" id="brain-quote"></p>
       <p class="meta" id="brain-meta"></p>
       <dl class="stats">
         <div><dt>region</dt><dd id="brain-region">—</dd></div>
         <div><dt>strength</dt><dd id="brain-strength">—</dd></div>
         <div><dt>edges</dt><dd id="brain-edges">—</dd></div>
-        <div><dt>kind</dt><dd id="brain-kind">—</dd></div>
       </dl>
     </div>
 
     <div class="rail-foot">
-      <p>live 3d · event feed</p>
-      <p class="live-line" id="brain-live">waiting for events</p>
-      <p>click a region to focus · click a memory to inspect</p>
-      <button class="tool constellation-link" type="button" id="open-constellation">open constellation</button>
-      <p class="credit">model: Grab3D Human Brain · CC0 1.0</p>
+      <button class="tool constellation-link" type="button" id="open-constellation">constellation ↗</button>
+      <p class="credit">Grab3D · CC0</p>
     </div>
   </aside>
 </main>

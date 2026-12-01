@@ -33,34 +33,30 @@
       <h1 class="sr" id="constellation-title">constellation</h1>
       <div class="graph-pane">
         <div class="graph-head">
-          <span id="graph-caption">constellation · loading</span>
-          <span class="hint">select a node · drag to orbit · wheel to zoom</span>
+          <span id="graph-caption">constellation</span>
           <span class="graph-tools">
             <button type="button" id="zoom-out" class="tool" aria-label="zoom out">−</button>
             <input id="zoom-slider" type="range" min="1" max="8" step="0.1" value="1" aria-label="constellation zoom">
             <button type="button" id="zoom-in" class="tool" aria-label="zoom in">+</button>
             <button type="button" id="zoom-fit" class="tool" aria-label="fit constellation">fit</button>
-            <span id="lod-state" class="lod-state">lod: clusters</span>
           </span>
         </div>
         <canvas id="graph" tabindex="0" role="img"
                 aria-label="memory constellation · drag to orbit, wheel to zoom · arrow keys orbit · enter selects the centre node"></canvas>
         <div class="graph-foot">
-          <span id="graph-legend">· ░ ▒ ▓ █ — denser is nearer and better connected · ● pinned</span>
-          <span>clusters at low zoom · individual memories at high zoom · hairlines fade with depth</span>
+          <span id="graph-legend">● memory · — edge</span>
         </div>
       </div>
 
       <aside class="rail" id="rail" aria-label="selected memory" aria-live="polite">
-        <p class="eyebrow">selected</p>
-        <p class="rail-empty" id="rail-empty">no node selected</p>
+        <p class="rail-empty" id="rail-empty">select a memory</p>
         <div id="rail-body" hidden>
           <p class="rail-quote" id="rail-quote"></p>
           <p class="rail-id" id="rail-id"></p>
           <dl class="rail-stats">
             <div class="stat" id="rail-relevance">
               <dt>relevance</dt>
-              <dd><span class="v">—</span><span class="n">how well it fits now</span></dd>
+              <dd><span class="v">—</span><span class="n"></span></dd>
             </div>
             <div class="stat" id="rail-used">
               <dt>used</dt>
@@ -68,7 +64,7 @@
             </div>
             <div class="stat" id="rail-strength">
               <dt>strength</dt>
-              <dd><span class="v">—</span><span class="n">decays without use</span></dd>
+              <dd><span class="v">—</span><span class="n"></span></dd>
             </div>
             <div class="stat" id="rail-edges">
               <dt>edges</dt>
@@ -87,13 +83,13 @@
             <p class="eyebrow">cascade</p>
             <button class="btn prune-open" type="button" id="act-prune" disabled
                     aria-describedby="prune-hint">prune…</button>
-            <p class="prune-hint" id="prune-hint">select a node to preview a cascade</p>
+            <p class="prune-hint" id="prune-hint"></p>
           </div>
 
           <div class="sources-entry" id="sources-entry">
             <p class="eyebrow">sources</p>
             <ul class="sources-list" id="sources-list" aria-label="collector sources"></ul>
-            <p class="sources-note" id="sources-note">collector starting…</p>
+            <p class="sources-note" id="sources-note">—</p>
             <button class="btn sources-sync" type="button" id="sources-sync">sync sources now</button>
           </div>
         </div>
@@ -106,8 +102,7 @@
       <div class="ask-stage">
         <p class="eyebrow">ask</p>
         <pre class="brain brain-lg" id="brain-lg" aria-hidden="true"></pre>
-        <p class="ask-echo" id="ask-echo"><span class="prompt">search your memories…</span><span class="caret" aria-hidden="true"></span></p>
-        <p class="ask-hint"><kbd class="mod-key">⌘K</kbd> or <kbd>/</kbd> to focus · <kbd>↓</kbd><kbd>↑</kbd> to walk · <kbd>⏎</kbd> to open · <kbd>esc</kbd> to close <span id="global-chord" class="chord"></span></p>
+        <p class="ask-echo" id="ask-echo"><span class="prompt">search</span><span class="caret" aria-hidden="true"></span></p>
         <div class="rank-static" id="rank-lg" role="list" aria-label="ranked memories"></div>
       </div>
     </section>
@@ -116,7 +111,7 @@
       <div class="glance">
         <div class="glance-head">
           <p class="eyebrow">glance</p>
-          <h1 id="glance-title">is it knowing me, and is it fast</h1>
+          <h1 id="glance-title">memory health</h1>
           <p id="glance-asof">—</p>
         </div>
 
@@ -124,7 +119,7 @@
           <div class="metric" data-metric="recallUsed">
             <div class="k">recall used</div>
             <div class="v" id="metric-recallUsed">—</div>
-            <div class="n" id="note-recallUsed">memories that shaped replies, 24 h</div>
+            <div class="n" id="note-recallUsed">24h</div>
           </div>
           <div class="metric" data-metric="lastDream">
             <div class="k">last dream</div>
@@ -139,17 +134,17 @@
           <div class="metric" data-metric="graded">
             <div class="k">graded</div>
             <div class="v" id="metric-graded">—</div>
-            <div class="n" id="note-graded">procedures with evidence</div>
+            <div class="n" id="note-graded">graded</div>
           </div>
           <div class="metric" data-metric="queue">
             <div class="k">queue</div>
             <div class="v" id="metric-queue">—</div>
-            <div class="n" id="note-queue">proposals awaiting you</div>
+            <div class="n" id="note-queue">pending</div>
           </div>
           <div class="metric" data-metric="pruned">
             <div class="k">pruned</div>
             <div class="v" id="metric-pruned">—</div>
-            <div class="n" id="note-pruned">cooled this week · shadow, applied by hand</div>
+            <div class="n" id="note-pruned">7d</div>
           </div>
         </div>
 
@@ -161,7 +156,7 @@
             <button class="btn" type="button" data-action="review">review proposals</button>
             <button class="btn" type="button" data-action="snapshot">snapshot now</button>
           </div>
-          <p class="glance-note" id="glance-note" role="status">shadow by default · nothing here writes memory yet</p>
+          <p class="glance-note" id="glance-note" role="status">shadow · read-only</p>
         </div>
       </div>
     </section>
@@ -171,12 +166,12 @@
   <aside class="prune-panel" id="prune-panel" role="dialog" aria-modal="true"
          aria-labelledby="prune-title" aria-describedby="prune-mode" hidden>
     <header class="prune-head">
-      <p class="eyebrow" id="prune-eyebrow">prune preview · nothing applied yet</p>
+      <p class="eyebrow" id="prune-eyebrow">prune preview</p>
       <h2 id="prune-title">—</h2>
       <p class="prune-mode" id="prune-mode"></p>
     </header>
     <div class="prune-body" id="prune-body">
-      <p class="prune-loading" id="prune-loading">reading cascade…</p>
+      <p class="prune-loading" id="prune-loading">loading…</p>
       <section class="prune-target" id="prune-target" data-prune-target
                aria-label="target memory"></section>
       <section class="prune-candidates-wrap" id="prune-candidates-wrap" hidden>
@@ -202,16 +197,16 @@
     <div class="ask-field">
       <label class="ask-label" for="ask-input">ask</label>
       <input id="ask-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-             placeholder="search your memories…" role="combobox" aria-expanded="false"
+             placeholder="search" role="combobox" aria-expanded="false"
              aria-controls="rank" aria-autocomplete="list" aria-describedby="ask-status">
-      <p class="ask-status" id="ask-status" role="status">ready · type to filter</p>
+      <p class="ask-status" id="ask-status" role="status">ready</p>
     </div>
     <span class="ask-key mod-key" aria-hidden="true">⌘K</span>
     <div class="rank" id="rank" role="listbox" aria-label="ranked memories" hidden></div>
   </div>
 </div>
 
-<noscript><p class="rail-note">cortex needs javascript to draw the constellation.</p></noscript>
+<noscript><p class="rail-note">javascript required</p></noscript>
 <script src="app.js" defer></script>
 </body>
 </html>

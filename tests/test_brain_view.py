@@ -99,11 +99,26 @@ class BrainViewTests(unittest.TestCase):
     def test_memory_nodes_are_circular_marks(self) -> None:
         js = _text(JS)
         start = js.index("function drawNodes(ctx, level)")
-        end = js.index("function updateCaption(level)", start)
+        end = js.index("function updateCaption(", start)
         body = js[start:end]
         self.assertIn("ctx.arc(node.px, node.py, radius", body)
         self.assertNotIn("fillRect(node.px", body)
         self.assertNotIn("fillText(glyphFor", body)
+
+    def test_neurons_are_focused_and_not_a_starfield(self) -> None:
+        js = _text(JS)
+        self.assertIn("function drawNeuron", js)
+        self.assertIn("state.neighbors", js)
+        self.assertIn("state.hotEdges", js)
+        self.assertIn("level === \"memories\"", js)
+        self.assertIn("slice(0, 8)", js)
+
+    def test_visible_copy_is_minimal(self) -> None:
+        html = _text(HTML)
+        for phrase in ("a working memory", "This is the live surface", "live 3d", "event feed", "open constellation"):
+            self.assertNotIn(phrase, html)
+        self.assertIn("constellation ↗", html)
+        self.assertIn("● memory · — edge", html)
 
     def test_brain_camera_is_full_orbit_and_has_reduced_motion(self) -> None:
         js = _text(JS)

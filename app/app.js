@@ -327,7 +327,7 @@ function computeMetrics(raw, model, asOfMs) {
   return {
     recallUsed: {
       value: model.memories.length ? String(recentlyUsed) : "—",
-      note: "memories that shaped replies, 24 h",
+      note: "24h",
       tone: "",
     },
     lastDream: {
@@ -339,32 +339,28 @@ function computeMetrics(raw, model, asOfMs) {
             dreamAge !== null && dreamStaleAfter !== null && dreamAge > dreamStaleAfter
               ? relTime(dreamAt, asOfMs) + " · stale"
               : null,
-          ].filter(Boolean).join(" · ") || "latest completed run"
-        : "not run yet",
+          ].filter(Boolean).join(" · ")
+        : "never",
       tone: dreamStaleAfter !== null && dreamAge !== null && dreamAge > dreamStaleAfter ? "stale" : "",
     },
     latency: {
       value: latency === null ? "—" : Math.round(latency) + " ms",
-      note: latency === null
-        ? "p95 prepare · not measurable"
-        : (num(thresholds.slowLatencyMs) !== null && latency > thresholds.slowLatencyMs
-            ? "p95 prepare · creeping up"
-            : "p95 prepare"),
+      note: latency === null ? "p95" : "p95",
       tone: num(thresholds.slowLatencyMs) !== null && latency !== null && latency > thresholds.slowLatencyMs ? "slow" : "",
     },
     graded: {
       value: procedureTotal === null ? "—" : graded + " / " + procedureTotal,
-      note: procedureTotal === null ? "procedures with evidence · no count in snapshot" : "procedures with evidence",
+      note: "graded",
       tone: "",
     },
     queue: {
       value: fmtInt(num(stats.sleep_proposals)),
-      note: "sleep proposals awaiting review",
+      note: "pending",
       tone: "",
     },
     pruned: {
       value: pruned === null ? "—" : String(pruned),
-      note: pruneWindow === null ? "cooled · shadow" : "cooled · shadow · " + pruneWindow + " d",
+      note: pruneWindow === null ? "cooled" : pruneWindow + "d",
       tone: "",
     },
   };
@@ -923,9 +919,7 @@ function drawNodes(ctx, lod) {
 function updateGraphCaption(lod) {
   if (!el.graphCaption) return;
   const model = state.model;
-  const clusters = model.clusters || [];
-  const caption = "constellation · " + model.memories.length
-    + " nodes · " + model.edges.length + " edges · clusters " + clusters.length;
+  const caption = model.memories.length + " memories · " + model.edges.length + " edges";
   if (el.graphCaption.textContent !== caption) el.graphCaption.textContent = caption;
   if (el.lodState && el.lodState.textContent !== "lod: " + lod) {
     el.lodState.textContent = "lod: " + lod;
@@ -1145,13 +1139,13 @@ function select(id) {
   el.railBody.hidden = false;
   el.railQuote.textContent = '"' + memory.title + '"';
   el.railId.textContent = "id " + memory.id + " · " + memory.kind + " · " + memory.state;
-  setMetricBlock(el.railRelevance, fmtScore(memory.relevance), "how well it fits now");
+  setMetricBlock(el.railRelevance, fmtScore(memory.relevance), "");
   setMetricBlock(
     el.railUsed,
     memory.used === null ? "—" : memory.used + "×",
     "last: " + relTime(memory.lastUsed, state.asOf.getTime())
   );
-  setMetricBlock(el.railStrength, fmtScore(memory.strength), "decays without use");
+  setMetricBlock(el.railStrength, fmtScore(memory.strength), "");
   const relations = nodeRelations(memory.id);
   const RELATION_LABELS = {
     co_used: "co-use",
@@ -1178,7 +1172,7 @@ function select(id) {
   if (state.prune.open) closePrune();
   if (el.actPrune) {
     el.actPrune.disabled = false;
-    if (el.pruneHint) el.pruneHint.textContent = "preview the cascade before anything is applied";
+    if (el.pruneHint) el.pruneHint.textContent = "";
   }
   paintGraphSelection();
 }
@@ -1723,8 +1717,8 @@ function renderAsk() {
   }
   if (el.askStatus) {
     el.askStatus.textContent = result.query
-      ? (result.empty ? "no matches · esc to clear" : state.rows.length + " found · ↓↑ to walk · ⏎ to open")
-      : ("ready · type to filter · " + MOD_LABEL + "K focuses me");
+      ? (result.empty ? "no matches" : state.rows.length + " found")
+      : "ready";
     el.askStatus.classList.toggle("live", result.query.length > 0 && !result.empty);
   }
   renderEcho();
@@ -1739,7 +1733,7 @@ function renderEcho() {
   } else {
     const prompt = document.createElement("span");
     prompt.className = "prompt";
-    prompt.textContent = "search your memories…";
+    prompt.textContent = "search";
     el.askEcho.appendChild(prompt);
   }
   const caret = document.createElement("span");
@@ -2188,7 +2182,7 @@ async function boot() {
 
   if (!state.raw) {
     setSource();
-    if (el.graphCaption) el.graphCaption.textContent = "constellation · 0 nodes";
+    if (el.graphCaption) el.graphCaption.textContent = "0 memories";
     return;
   }
 
