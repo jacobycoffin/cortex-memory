@@ -134,6 +134,20 @@ class AppServerTests(unittest.TestCase):
         self.assertIn("IMESSAGE", names)
         self.assertTrue(all(item["stale"] for item in sources["sources"]))
 
+    def test_live_discovery_file_is_private_and_removable(self) -> None:
+        from unittest import mock
+
+        path = Path(self.tmp) / "live.json"
+        with mock.patch.object(server, "LIVE_DISCOVERY", path):
+            server._write_live_discovery()
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["pid"], os.getpid())
+            self.assertTrue(payload["url"].startswith("http://127.0.0.1:"))
+            server._cleanup_live_discovery()
+            self.assertFalse(path.exists())
+
     def test_memory_search_uses_fts_and_returns_ids(self) -> None:
         status, body = _json_get(self.base + "/api/memories?q=workshop&limit=5")
         self.assertEqual(status, 200)

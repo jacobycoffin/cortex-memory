@@ -33,6 +33,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ from typing import Any, Iterator, Mapping
 SCHEMA_VERSION = 1
 LIVE_URL_ENV = "CORTEX_LIVE_URL"
 LIVE_TOKEN_ENV = "CORTEX_LIVE_TOKEN"
+LIVE_DISCOVERY_ENV = "CORTEX_LIVE_DISCOVERY"
 
 # The visualizer gets a quarter second. The caller never waits for it.
 TIMEOUT_SECONDS = 0.25
@@ -316,22 +318,79 @@ def build_event(
     return envelope
 
 
-def _live_url() -> str | None:
-    raw = os.environ.get(LIVE_URL_ENV, "").strip()
-    if not raw:
+_discovery_lock = threading.Lock()
+_discovery_cache: tuple[float, str | None, str | None] = (0.0, None, None)
+
+
+def _discovery_path() -> Path:
+    override = os.environ.get(LIVE_DISCOVERY_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".cortex" / "live.json"
+
+
+def _valid_local_url(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
         return None
     try:
-        parsed = urllib.parse.urlsplit(raw)
+        parsed = urllib.parse.urlsplit(text)
     except ValueError:
         return None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
-    return raw
+    if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return None
+    return text
+
+
+def _discovered() -> tuple[str | None, str | None]:
+    """Read the app's local discovery file, cached briefly."""
+
+    now = time.monotonic()
+    with _discovery_lock:
+        cached_at, cached_url, cached_token = _discovery_cache
+        if now - cached_at < 5.0:
+            return cached_url, cached_token
+        url = None
+        token = None
+        try:
+            path = _discovery_path()
+            if path.is_file():
+                mode = path.stat().st_mode & 0o777
+                if mode & 0o077 == 0:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    pid = int(data.get("pid") or 0)
+                    if pid > 0:
+                        try:
+                            os.kill(pid, 0)
+                        except OSError:
+                            pid = 0
+                    if pid > 0:
+                        url = _valid_local_url(data.get("url"))
+                        raw_token = data.get("token")
+                        token = str(raw_token).strip() if raw_token else None
+        except Exception:  # noqa: BLE001 - discovery is best effort
+            url = None
+            token = None
+        globals()["_discovery_cache"] = (now, url, token)
+        return url, token
+
+
+def _live_url() -> str | None:
+    raw = os.environ.get(LIVE_URL_ENV, "").strip()
+    if raw:
+        return _valid_local_url(raw)
+    url, _token = _discovered()
+    return url
 
 
 def _live_token() -> str | None:
     token = os.environ.get(LIVE_TOKEN_ENV, "").strip()
-    return token or None
+    if token:
+        return token
+    _url, discovered = _discovered()
+    return discovered
 
 
 _threads_lock = threading.Lock()

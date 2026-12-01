@@ -14,6 +14,7 @@ prune is a deliberate, click-only action against ``sandbox/cortex.db``.
 """
 from __future__ import annotations
 
+import atexit
 import fcntl
 import json
 import os
@@ -109,6 +110,7 @@ HOST = "127.0.0.1"
 PORT = 8787
 LIVE_TOKEN = ""
 LOCK_PATH = HOME / "Cortex" / "server.lock"
+LIVE_DISCOVERY = HOME / ".cortex" / "live.json"
 _LOCK_HANDLE = None
 
 
@@ -911,6 +913,31 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+
+def _write_live_discovery() -> None:
+    try:
+        LIVE_DISCOVERY.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "url": f"http://127.0.0.1:{PORT}/api/events",
+            "token": LIVE_TOKEN,
+            "pid": os.getpid(),
+        }
+        temp = LIVE_DISCOVERY.with_suffix(".tmp")
+        temp.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(temp, 0o600)
+        os.replace(temp, LIVE_DISCOVERY)
+    except OSError:
+        pass
+
+
+def _cleanup_live_discovery() -> None:
+    try:
+        data = json.loads(LIVE_DISCOVERY.read_text(encoding="utf-8"))
+        if int(data.get("pid") or 0) == os.getpid():
+            LIVE_DISCOVERY.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
 
 
 def main() -> None:

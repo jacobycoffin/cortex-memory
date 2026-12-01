@@ -24,6 +24,67 @@ def _synthetic(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
 
+class LiveDiscoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        live_trace._discovery_cache = (0.0, None, None)
+
+    def _write(self, path: Path, payload: dict) -> None:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+
+    def _clear(self, path: Path) -> None:
+        live_trace._discovery_cache = (0.0, None, None)
+        self.addCleanup(lambda: live_trace._discovery_cache.__setattr__((0.0, None, None)))
+
+    def test_local_discovery_file_is_used_when_env_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live.json"
+            self._write(path, {"url": "http://127.0.0.1:8787/api/events", "token": "tok", "pid": os.getpid()})
+            with mock.patch.dict(
+                os.environ,
+                {live_trace.LIVE_URL_ENV: "", live_trace.LIVE_TOKEN_ENV: "", live_trace.LIVE_DISCOVERY_ENV: str(path)},
+                clear=False,
+            ):
+                live_trace._discovery_cache = (0.0, None, None)
+                self.assertEqual(live_trace._live_url(), "http://127.0.0.1:8787/api/events")
+                self.assertEqual(live_trace._live_token(), "tok")
+
+    def test_dead_pid_and_remote_urls_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live.json"
+            self._write(path, {"url": "http://127.0.0.1:8787/api/events", "pid": 2_000_000})
+            with mock.patch.dict(
+                os.environ,
+                {live_trace.LIVE_URL_ENV: "", live_trace.LIVE_DISCOVERY_ENV: str(path)},
+                clear=False,
+            ):
+                live_trace._discovery_cache = (0.0, None, None)
+                self.assertIsNone(live_trace._live_url())
+            self._write(path, {"url": "https://example.com/api/events", "pid": os.getpid()})
+            with mock.patch.dict(
+                os.environ,
+                {live_trace.LIVE_URL_ENV: "", live_trace.LIVE_DISCOVERY_ENV: str(path)},
+                clear=False,
+            ):
+                live_trace._discovery_cache = (0.0, None, None)
+                self.assertIsNone(live_trace._live_url())
+
+    def test_environment_wins_over_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live.json"
+            self._write(path, {"url": "http://127.0.0.1:8787/api/events", "pid": os.getpid()})
+            with mock.patch.dict(
+                os.environ,
+                {
+                    live_trace.LIVE_URL_ENV: "http://127.0.0.1:9999/api/events",
+                    live_trace.LIVE_DISCOVERY_ENV: str(path),
+                },
+                clear=False,
+            ):
+                live_trace._discovery_cache = (0.0, None, None)
+                self.assertEqual(live_trace._live_url(), "http://127.0.0.1:9999/api/events")
+
+
 class _Collector:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
@@ -38,12 +99,22 @@ class _Collector:
 
 
 class LiveTraceEnvelopeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        live_trace._discovery_cache = (0.0, None, None)
+
     def test_no_url_is_a_noop_and_never_calls_network(self) -> None:
-        with mock.patch.dict(os.environ, {live_trace.LIVE_URL_ENV: ""}, clear=False):
-            with mock.patch.object(live_trace.urllib.request, "urlopen") as urlopen:
-                self.assertIsNone(live_trace.emit("recall.start"))
-                live_trace.flush(0.05)
-                urlopen.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "missing.json")
+            with mock.patch.dict(
+                os.environ,
+                {live_trace.LIVE_URL_ENV: "", live_trace.LIVE_DISCOVERY_ENV: missing},
+                clear=False,
+            ):
+                live_trace._discovery_cache = (0.0, None, None)
+                with mock.patch.object(live_trace.urllib.request, "urlopen") as urlopen:
+                    self.assertIsNone(live_trace.emit("recall.start"))
+                    live_trace.flush(0.05)
+                    urlopen.assert_not_called()
 
     def test_invalid_url_is_a_noop(self) -> None:
         with mock.patch.dict(os.environ, {live_trace.LIVE_URL_ENV: "file:///not-a-live-url"}, clear=False):
