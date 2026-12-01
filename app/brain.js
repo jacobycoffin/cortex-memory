@@ -3,8 +3,8 @@
    The shell is a real 3D brain; memories fill functional regions inside it.
    Layout is deterministic and computed once; idle is still, only input redraws. */
 
-const BASE_YAW = -0.55;
-const BASE_PITCH = 0.20;
+const BASE_YAW = -0.61;
+const BASE_PITCH = 0.26;
 const YAW_LIMIT = 0.32;
 const PITCH_LIMIT = 0.18;
 const GLYPHS = ["·", "░", "▒", "▓", "█"];
@@ -441,10 +441,49 @@ function drawShell(ctx, level) {
   ctx.fillStyle = "#9696b4";
   state.shell.forEach(function draw(point) {
     if (point.px < -2 || point.px > view.width + 2 || point.py < -2 || point.py > view.height + 2) return;
-    ctx.globalAlpha = point.alpha * alphaScale * (0.65 + point.depth * 0.55);
-    ctx.fillRect(point.px, point.py, 1, 1);
+    ctx.globalAlpha = point.alpha * alphaScale * (1.15 + point.depth * 0.65);
+    const size = 1.1;
+    ctx.fillRect(point.px, point.py, size, size);
   });
   ctx.globalAlpha = 1;
+}
+
+function drawContour(ctx, level) {
+  if (level === "memories") return;
+  const cell = 6;
+  const cols = Math.max(1, Math.ceil(view.width / cell));
+  const rows = Math.max(1, Math.ceil(view.height / cell));
+  const occupied = new Uint8Array(cols * rows);
+  state.shell.forEach(function mark(point) {
+    if (point.px < 0 || point.px >= view.width || point.py < 0 || point.py >= view.height) return;
+    const col = Math.min(cols - 1, Math.floor(point.px / cell));
+    const row = Math.min(rows - 1, Math.floor(point.py / cell));
+    occupied[row * cols + col] = 1;
+  });
+  const filled = new Uint8Array(cols * rows);
+  for (let row = 1; row < rows - 1; row += 1) {
+    for (let col = 1; col < cols - 1; col += 1) {
+      const index = row * cols + col;
+      if (!occupied[index]) continue;
+      filled[index] = 1;
+      filled[index - 1] = 1;
+      filled[index + 1] = 1;
+      filled[index - cols] = 1;
+      filled[index + cols] = 1;
+    }
+  }
+  ctx.save();
+  ctx.fillStyle = "#a7a3bc";
+  ctx.globalAlpha = level === "regions" ? 0.55 : 0.35;
+  for (let row = 1; row < rows - 1; row += 1) {
+    for (let col = 1; col < cols - 1; col += 1) {
+      const index = row * cols + col;
+      if (!filled[index]) continue;
+      if (filled[index - 1] && filled[index + 1] && filled[index - cols] && filled[index + cols]) continue;
+      ctx.fillRect(col * cell + cell / 2, row * cell + cell / 2, 1.3, 1.3);
+    }
+  }
+  ctx.restore();
 }
 
 function drawEdges(ctx, level) {
@@ -582,9 +621,9 @@ function drawNodes(ctx, level) {
     const alphaScale = node.region ? regionAlpha(node.region) : 1;
     if (alphaScale < 0.3 && node.id !== selected && node.id !== hovered) return;
     const hot = node.id === selected || node.id === hovered;
-    const alpha = (hot ? 1 : 0.32 + node.depth * 0.44) * alphaScale;
+    const alpha = (hot ? 1 : 0.13 + node.depth * 0.24) * alphaScale;
     if (level === "regions") {
-      const dot = 1.5 + (num(node.strength) || 0.5) * 1.3;
+      const dot = 1.0 + (num(node.strength) || 0.5) * 0.9;
       ctx.fillStyle = hot ? "#e9e4ff" : (node.degree >= 8 ? "#a78bfa" : "#9696b4");
       ctx.globalAlpha = alpha;
       ctx.fillRect(node.px - dot / 2, node.py - dot / 2, dot, dot);
@@ -670,6 +709,7 @@ function draw() {
   const level = lod();
   updateCaption(level);
   drawShell(ctx, level);
+  drawContour(ctx, level);
   drawEdges(ctx, level);
   drawRegionLabels(ctx, level);
   drawNodes(ctx, level);
