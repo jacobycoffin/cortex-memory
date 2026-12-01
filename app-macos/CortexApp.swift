@@ -27,7 +27,7 @@ final class MenuController: NSViewController {
 
     override func loadView() {
         let width: CGFloat = 320
-        let height: CGFloat = 238
+        let height: CGFloat = 269
         let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         root.wantsLayer = true
         root.layer?.backgroundColor = panelColor.cgColor
@@ -50,6 +50,7 @@ final class MenuController: NSViewController {
 
         let actions: [(String, String)] = [
             ("open constellation", "constellation"),
+            ("open brain", "brain"),
             ("start sleep cycle", "sleep"),
             ("prune preview", "prune"),
             ("sync sources", "sync"),
@@ -109,6 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     var window: NSWindow!
     var webView: WKWebView!
+    var brainWindow: NSWindow?
+    var brainWebView: WKWebView?
     var statusItem: NSStatusItem!
     var popover: NSPopover!
     var menuController: MenuController!
@@ -122,11 +125,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         buildStatusItem()
         showWindow()
         scheduleDebugSnapshots()
+        if ProcessInfo.processInfo.environment["CORTEX_UI_OPEN_BRAIN"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.showBrainWindow()
+            }
+        }
+    }
+
+    func showBrainWindow() {
+        if brainWindow == nil {
+            let frame = NSRect(x: 0, y: 0, width: 1392, height: 852)
+            let brain = NSWindow(
+                contentRect: frame,
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            brain.title = "cortex brain"
+            brain.titleVisibility = .hidden
+            brain.titlebarAppearsTransparent = true
+            brain.backgroundColor = NSColor(calibratedRed: 0.039, green: 0.039, blue: 0.059, alpha: 1.0)
+            brain.minSize = NSSize(width: 900, height: 600)
+            brain.isReleasedWhenClosed = false
+            brain.center()
+            brain.setFrameAutosaveName("CortexBrainWindow")
+
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let view = WKWebView(frame: brain.contentView?.bounds ?? frame, configuration: config)
+            view.autoresizingMask = [.width, .height]
+            view.underPageBackgroundColor = brain.backgroundColor
+            view.allowsMagnification = false
+            brain.contentView?.addSubview(view)
+            view.load(URLRequest(url: AppDelegate.baseURL.appendingPathComponent("brain")))
+            brainWindow = brain
+            brainWebView = view
+        }
+        brainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func scheduleDebugSnapshots() {
         let env = ProcessInfo.processInfo.environment
-        guard env["CORTEX_UI_SNAPSHOT"] != nil || env["CORTEX_UI_SNAPSHOT_POPOVER"] != nil else { return }
+        guard env["CORTEX_UI_SNAPSHOT"] != nil || env["CORTEX_UI_SNAPSHOT_POPOVER"] != nil
+            || env["CORTEX_UI_SNAPSHOT_BRAIN"] != nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             guard let self else { return }
             if let path = env["CORTEX_UI_SNAPSHOT"] {
@@ -136,6 +178,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                           let rep = NSBitmapImageRep(data: tiff),
                           let data = rep.representation(using: .png, properties: [:]) else { return }
                     try? data.write(to: URL(fileURLWithPath: path))
+                }
+            }
+            if let path = env["CORTEX_UI_SNAPSHOT_BRAIN"] {
+                self.showBrainWindow()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                    self.brainWebView?.takeSnapshot(with: nil) { image, _ in
+                        guard let image,
+                              let tiff = image.tiffRepresentation,
+                              let rep = NSBitmapImageRep(data: tiff),
+                              let data = rep.representation(using: .png, properties: [:]) else { return }
+                        try? data.write(to: URL(fileURLWithPath: path))
+                    }
                 }
             }
             if let path = env["CORTEX_UI_SNAPSHOT_POPOVER"] {
@@ -307,6 +361,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func performMenuAction(_ action: String) {
+        if action == "brain" {
+            showBrainWindow()
+            return
+        }
         showWindow(path: action)
     }
 

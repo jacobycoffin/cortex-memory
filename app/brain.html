@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0a0f">
+<title>cortex brain</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="brain.css">
+</head>
+<body>
+<header class="topbar">
+  <span class="mark" aria-hidden="true">◈</span>
+  <span class="word">cortex</span>
+  <span class="slash">/</span>
+  <span class="sub">brain</span>
+  <span class="count" id="brain-count">—</span>
+  <span class="spacer"></span>
+  <span class="state" id="brain-state">static 3d</span>
+  <span class="source" id="brain-source" role="status" aria-label="data source">◌</span>
+</header>
+
+<main class="stage">
+  <section class="canvas-pane" aria-labelledby="brain-title">
+    <h1 class="sr" id="brain-title">brain</h1>
+    <div class="canvas-head">
+      <span id="brain-caption">brain · loading</span>
+      <span class="hint">drag to turn · wheel to zoom · click a memory</span>
+      <span class="tools">
+        <button type="button" id="brain-zoom-out" class="tool" aria-label="zoom out">−</button>
+        <input id="brain-zoom" type="range" min="1" max="6" step="0.1" value="1" aria-label="brain zoom">
+        <button type="button" id="brain-zoom-in" class="tool" aria-label="zoom in">+</button>
+        <button type="button" id="brain-fit" class="tool" aria-label="fit brain">fit</button>
+        <span id="brain-lod" class="lod">lod: regions</span>
+      </span>
+    </div>
+    <canvas id="brain" tabindex="0" role="img"
+            aria-label="a hollow brain filled with memories · drag to turn, wheel to zoom, click a memory"></canvas>
+    <div class="canvas-foot">
+      <span id="brain-legend">· shell: structure · ░ ▒ ▓ █: memory density · hairline: edge</span>
+      <span>limited orbit · no idle motion</span>
+    </div>
+  </section>
+
+  <aside class="rail" aria-label="brain regions and selection">
+    <p class="eyebrow">brain</p>
+    <h2>a working memory</h2>
+    <p class="lede">A hollow map of the brain, filled with the memories the agent can recall. The constellation is the analytical view. This is the theatre.</p>
+    <p class="stat-line" id="brain-stat">— recallable · — edges</p>
+
+    <div class="regions">
+      <p class="eyebrow">regions</p>
+      <ul id="region-list"></ul>
+    </div>
+
+    <div class="selected" id="brain-selected" hidden>
+      <p class="eyebrow">selected</p>
+      <p class="quote" id="brain-quote"></p>
+      <p class="meta" id="brain-meta"></p>
+      <dl class="stats">
+        <div><dt>region</dt><dd id="brain-region">—</dd></div>
+        <div><dt>strength</dt><dd id="brain-strength">—</dd></div>
+        <div><dt>edges</dt><dd id="brain-edges">—</dd></div>
+        <div><dt>kind</dt><dd id="brain-kind">—</dd></div>
+      </dl>
+    </div>
+
+    <div class="rail-foot">
+      <p>static 3d · animations next</p>
+      <p>click a region to focus · click a memory to inspect</p>
+      <p class="credit">silhouette: Font Awesome Free · CC BY 4.0</p>
+    </div>
+  </aside>
+</main>
+
+<script src="brain.js" defer></script>
+</body>
+</html>

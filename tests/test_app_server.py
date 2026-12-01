@@ -134,6 +134,13 @@ class AppServerTests(unittest.TestCase):
         self.assertIn("IMESSAGE", names)
         self.assertTrue(all(item["stale"] for item in sources["sources"]))
 
+    def test_brain_surface_is_served(self) -> None:
+        with urlopen(self.base + "/brain", timeout=10) as response:  # noqa: S310
+            body = response.read().decode()
+            self.assertEqual(response.status, 200)
+        self.assertIn('<canvas id="brain"', body)
+        self.assertIn('src="brain.js"', body)
+
 
 class PruneServiceTests(unittest.TestCase):
     @classmethod

@@ -1,0 +1,70 @@
+"""Static contract for the separate brain viewing surface."""
+from __future__ import annotations
+
+import re
+import unittest
+
+from tests._bootstrap import ROOT
+
+APP = ROOT / "app"
+HTML = APP / "brain.html"
+CSS = APP / "brain.css"
+JS = APP / "brain.js"
+
+
+def _text(path):
+    return path.read_text(encoding="utf-8")
+
+
+class BrainViewTests(unittest.TestCase):
+    def test_page_is_local_and_has_its_own_canvas(self) -> None:
+        html = _text(HTML)
+        self.assertIn("<title>cortex brain</title>", html)
+        self.assertIn('href="brain.css"', html)
+        self.assertIn('src="brain.js"', html)
+        self.assertIn('<canvas id="brain"', html)
+        self.assertIn('id="region-list"', html)
+        self.assertIn('id="brain-selected"', html)
+        self.assertNotIn("<style", html.lower())
+        self.assertNotRegex(html, r"<[^>]+\sstyle\s*=")
+        for banned in ("http://", "https://", "//cdn", "<iframe", "<object", "<embed"):
+            self.assertNotIn(banned, html, f"brain.html contains {banned!r}")
+
+    def test_stylesheet_keeps_the_cortex_tokens(self) -> None:
+        css = _text(CSS)
+        self.assertNotIn("@import", css)
+        self.assertNotIn("url(", css)
+        self.assertIn("--bg: #0a0a0f", css)
+        self.assertIn("--violet: #a78bfa", css)
+        self.assertIn("ui-monospace", css)
+        self.assertIn("prefers-reduced-motion", css)
+        self.assertNotIn("filter:", css)
+        self.assertNotIn("backdrop-filter", css)
+
+    def test_brain_has_a_real_silhouette_and_functional_regions(self) -> None:
+        js = _text(JS)
+        self.assertIn("Font Awesome Free", js)
+        self.assertIn("const BRAIN_PATH", js)
+        self.assertIn("Path2D", js)
+        self.assertIn("PREFRONTAL", js)
+        self.assertIn("HIPPOCAMPUS", js)
+        self.assertIn("CEREBELLUM", js)
+        self.assertIn("BRAINSTEM", js)
+        self.assertIn("function buildModel", js)
+        self.assertIn("function draw", js)
+
+    def test_brain_reads_the_live_snapshot_and_has_no_idle_timer(self) -> None:
+        js = _text(JS)
+        self.assertIn('fetchJSON("/api/snapshot"', js)
+        self.assertIn("function lod", js)
+        self.assertIn("function fit", js)
+        self.assertIn("setRatio", js)
+        self.assertIn("pointerdown", js)
+        self.assertIn("wheel", js)
+        self.assertNotIn("setInterval", js)
+        self.assertNotIn("requestAnimationFrame", js)
+        self.assertNotIn("motion when idle", js)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -516,6 +516,9 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 self._file(STATIC / "index.html")
                 return
+            if path in ("/brain", "/brain/", "/brain.html"):
+                self._file(STATIC / "brain.html")
+                return
             if path == "/api/summary":
                 self._json(200, api_summary())
                 return
