@@ -98,3 +98,22 @@ systemctl --user restart cortex-app.service && systemctl --user status cortex-ap
 .venv/bin/python -m pytest tests/ -q -n 4
 python3 scripts/check_repository.py
 ```
+
+## Optional: pixel-effect motion (pixelfx)
+
+`github.com/patch-gg/pixelfx` — MIT, 232 code-drawn pixel effects, CPU renderer into
+`ImageData` (`createFrame`, `fx.draw`, `composite`), 27 recolourable palettes. Because
+it renders at low resolution and scales up, it stays sharp at any zoom — the opposite
+of the current SVG approach.
+
+Use it ONLY for interaction-triggered moments, with a single violet palette, vendored
+(core + 3–4 effects, no CDN):
+
+- ask-bar query -> particles travel from the bar to matching nodes ("nodes sent to
+  find memories")
+- prune -> pixels drop away in a pattern rather than fading; removal should look like
+  removal
+- sleep cycle -> slow drift and settle
+
+Never animate while idle. An always-moving graph reads as decoration, and this app's
+credibility is that every pixel means something.
