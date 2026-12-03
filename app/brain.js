@@ -101,12 +101,18 @@ const view = {
   dragging: false,
   vYaw: 0,
   vPitch: 0,
+  saved: null,
 };
 
 const el = {};
 
 function cache() {
   el.canvas = document.getElementById("brain");
+  el.stage = document.getElementById("brain-stage");
+  el.drawer = document.getElementById("brain-drawer");
+  el.drawerClose = document.getElementById("drawer-close");
+  el.regionsToggle = document.getElementById("brain-regions-toggle");
+  el.regionsPopover = document.getElementById("region-popover");
   el.shell = document.getElementById("brain-shell");
   el.count = document.getElementById("brain-count");
   el.source = document.getElementById("brain-source");
@@ -806,6 +812,72 @@ function hitTest(x, y) {
   return best;
 }
 
+function animateCameraTo(target, duration) {
+  if (!target) return;
+  if (state.cameraFrame) cancelAnimationFrame(state.cameraFrame);
+  if (state.inertiaFrame) cancelAnimationFrame(state.inertiaFrame);
+  state.cameraFrame = 0;
+  state.inertiaFrame = 0;
+  view.vYaw = 0;
+  view.vPitch = 0;
+  const start = { panX: view.panX, panY: view.panY, scale: view.scale };
+  const started = performance.now();
+  const time = Math.max(1, duration || 460);
+  const step = function step(now) {
+    const t = clamp((now - started) / time, 0, 1);
+    const ease = 1 - Math.pow(1 - t, 3);
+    view.panX = start.panX + (target.panX - start.panX) * ease;
+    view.panY = start.panY + (target.panY - start.panY) * ease;
+    view.scale = start.scale + (target.scale - start.scale) * ease;
+    draw();
+    if (t < 1) {
+      state.cameraFrame = requestAnimationFrame(step);
+    } else {
+      state.cameraFrame = 0;
+    }
+  };
+  state.cameraFrame = requestAnimationFrame(step);
+}
+
+function centerNode(node) {
+  if (!node) return;
+  animateCameraTo({
+    panX: view.panX - (node.px - view.width / 2),
+    panY: view.panY - (node.py - view.height / 2),
+    scale: view.scale,
+  }, 460);
+}
+
+function closeRegions() {
+  if (!el.regionsPopover) return;
+  el.regionsPopover.hidden = true;
+  if (el.regionsToggle) el.regionsToggle.setAttribute("aria-expanded", "false");
+}
+
+function openDrawer(node) {
+  if (!el.drawer) return;
+  const already = el.drawer.classList.contains("open");
+  closeRegions();
+  el.drawer.classList.add("open");
+  el.drawer.setAttribute("aria-hidden", "false");
+  if (el.stage) el.stage.classList.add("drawer-open");
+  if (!already) {
+    view.saved = { panX: view.panX, panY: view.panY, scale: view.scale };
+  }
+  centerNode(node);
+}
+
+function closeDrawer(restore) {
+  if (!el.drawer) return;
+  el.drawer.classList.remove("open");
+  el.drawer.setAttribute("aria-hidden", "true");
+  if (el.stage) el.stage.classList.remove("drawer-open");
+  if (restore && view.saved) {
+    animateCameraTo(view.saved, 420);
+    view.saved = null;
+  }
+}
+
 function select(id) {
   const node = state.model && state.model.byId.get(id);
   if (!node) return;
@@ -829,6 +901,7 @@ function select(id) {
   if (el.strength) el.strength.textContent = fmtScore(node.strength);
   if (el.edges) el.edges.textContent = String(node.degree);
   draw();
+  openDrawer(node);
 }
 
 function clearSelection() {
@@ -836,6 +909,7 @@ function clearSelection() {
   state.neighbors.clear();
   state.hotEdges = [];
   if (el.selected) el.selected.hidden = true;
+  closeDrawer(true);
   draw();
 }
 
@@ -1242,6 +1316,7 @@ function renderRegions() {
     button.addEventListener("click", function focus() {
       state.focusRegion = state.focusRegion === region.key ? null : region.key;
       renderRegions();
+      closeRegions();
       draw();
     });
     const name = document.createElement("span");
@@ -1398,6 +1473,30 @@ function bind() {
       el.quote.classList.toggle("expanded");
     });
   }
+  if (el.drawerClose) {
+    el.drawerClose.addEventListener("click", function close() {
+      clearSelection();
+    });
+  }
+  if (el.regionsToggle) {
+    el.regionsToggle.addEventListener("click", function toggleRegions(event) {
+      event.stopPropagation();
+      if (!el.regionsPopover) return;
+      const open = el.regionsPopover.hidden;
+      el.regionsPopover.hidden = !open;
+      el.regionsToggle.setAttribute("aria-expanded", String(open));
+    });
+  }
+  document.addEventListener("click", function outside(event) {
+    if (!el.regionsPopover || el.regionsPopover.hidden) return;
+    if (el.regionsPopover.contains(event.target) || (el.regionsToggle && el.regionsToggle.contains(event.target))) return;
+    closeRegions();
+  });
+  document.addEventListener("keydown", function escape(event) {
+    if (event.key !== "Escape") return;
+    closeRegions();
+    if (el.drawer && el.drawer.classList.contains("open")) clearSelection();
+  });
   if (el.search) {
     el.search.addEventListener("input", function input() {
       searchMemories(el.search.value);

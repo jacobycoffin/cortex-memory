@@ -120,6 +120,19 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("constellation ↗", html)
         self.assertIn("● memory · — edge", html)
 
+    def test_memory_selection_opens_a_side_drawer(self) -> None:
+        html = _text(HTML)
+        js = _text(JS)
+        css = _text(CSS)
+        for element in ("brain-drawer", "drawer-close", "region-popover", "brain-regions-toggle"):
+            self.assertIn(f'id="{element}"', html)
+        self.assertIn("function openDrawer", js)
+        self.assertIn("function closeDrawer", js)
+        self.assertIn("function centerNode", js)
+        self.assertIn("drawer-open", js)
+        self.assertIn(".stage.drawer-open .canvas-wrap", css)
+        self.assertIn("openDrawer(node)", js)
+
     def test_brain_camera_is_full_orbit_and_has_reduced_motion(self) -> None:
         js = _text(JS)
         self.assertIn("view.yaw += dYaw", js)

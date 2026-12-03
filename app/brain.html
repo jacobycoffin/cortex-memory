@@ -16,11 +16,12 @@
   <span class="sub">brain</span>
   <span class="count" id="brain-count">—</span>
   <span class="spacer"></span>
+  <button type="button" class="topbar-action" id="brain-regions-toggle" aria-expanded="false" aria-controls="region-popover">regions</button>
   <button type="button" class="help" title="drag orbit · scroll zoom · shift-drag pan · double-click reset · click a memory to see its neuron" aria-label="controls">?</button>
   <span class="source" id="brain-source" role="status" aria-label="data source" title="connecting">◌</span>
 </header>
 
-<main class="stage">
+<main class="stage" id="brain-stage">
   <section class="canvas-pane" aria-labelledby="brain-title">
     <h1 class="sr" id="brain-title">brain</h1>
     <div class="canvas-head">
@@ -42,31 +43,31 @@
     </div>
   </section>
 
-  <aside class="rail" aria-label="brain regions and selection">
-    <div class="search">
-      <input id="brain-search" type="search" placeholder="search" autocomplete="off" spellcheck="false" aria-label="search memories">
-      <ul id="brain-results" class="results" role="listbox" aria-label="memory results"></ul>
-    </div>
+  <div class="search-dock">
+    <ul id="brain-results" class="results" role="listbox" aria-label="memory results"></ul>
+    <input id="brain-search" type="search" placeholder="search" autocomplete="off" spellcheck="false" aria-label="search memories">
+    <p class="stat-line" id="brain-stat">— shown</p>
+  </div>
 
-    <p class="stat-line" id="brain-stat">— recallable</p>
+  <div class="region-popover" id="region-popover" hidden>
+    <p class="eyebrow">regions</p>
+    <ul id="region-list"></ul>
+  </div>
 
-    <div class="regions">
-      <p class="eyebrow">regions</p>
-      <ul id="region-list"></ul>
-    </div>
-
-    <div class="selected" id="brain-selected" hidden>
-      <p class="quote" id="brain-quote"></p>
-      <p class="meta" id="brain-meta"></p>
-      <dl class="stats">
-        <div><dt>region</dt><dd id="brain-region">—</dd></div>
-        <div><dt>strength</dt><dd id="brain-strength">—</dd></div>
-        <div><dt>edges</dt><dd id="brain-edges">—</dd></div>
-      </dl>
-    </div>
-
-    <div class="rail-foot">
-      <button class="tool constellation-link" type="button" id="open-constellation">constellation ↗</button>
+  <aside class="drawer" id="brain-drawer" aria-hidden="true" aria-labelledby="drawer-title">
+    <button class="drawer-close" id="drawer-close" aria-label="close details">×</button>
+    <div class="drawer-body">
+      <p class="eyebrow" id="drawer-title">memory</p>
+      <div id="brain-selected" hidden>
+        <p class="quote" id="brain-quote"></p>
+        <p class="meta" id="brain-meta"></p>
+        <dl class="stats">
+          <div><dt>region</dt><dd id="brain-region">—</dd></div>
+          <div><dt>strength</dt><dd id="brain-strength">—</dd></div>
+          <div><dt>edges</dt><dd id="brain-edges">—</dd></div>
+        </dl>
+        <button class="tool constellation-link" type="button" id="open-constellation">constellation ↗</button>
+      </div>
       <p class="credit">Grab3D · CC0</p>
     </div>
   </aside>
