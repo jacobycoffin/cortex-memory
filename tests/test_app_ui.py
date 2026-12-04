@@ -163,8 +163,12 @@ class AppUiTests(unittest.TestCase):
         self.assertIn("windowShouldClose", swift)
         self.assertIn("applicationShouldTerminateAfterLastWindowClosed", swift)
         self.assertIn("return false", swift)
+        self.assertIn("applicationShouldTerminate", swift)
+        self.assertIn("terminateCancel", swift)
+        self.assertIn("willPowerOffNotification", swift)
+        self.assertIn("Hide Cortex", swift)
         installer = (ROOT / "app-macos" / "install_mac_app.sh").read_text(encoding="utf-8")
-        self.assertIn("<key>SuccessfulExit</key><false/>", installer)
+        self.assertIn("<key>KeepAlive</key><true/>", installer)
         self.assertIn("<key>ThrottleInterval</key><integer>5</integer>", installer)
 
     def test_brain_is_the_launch_surface_and_constellation_is_lazy(self) -> None:

@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var pendingAction: String?
     var retries = 0
     var brainRetries = 0
+    var allowTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -126,6 +127,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         buildStatusItem()
         showBrainWindow()
         scheduleDebugSnapshots()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemWillPowerOff),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
         if ProcessInfo.processInfo.environment["CORTEX_UI_OPEN_BRAIN"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 self?.showBrainWindow()
@@ -222,6 +229,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         false
     }
 
+    @objc private func systemWillPowerOff(_ notification: Notification) {
+        allowTermination = true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowTermination {
+            return .terminateNow
+        }
+        hideAllWindows()
+        return .terminateCancel
+    }
+
+    @objc private func hideCortex() {
+        hideAllWindows()
+    }
+
+    private func hideAllWindows() {
+        window?.orderOut(nil)
+        brainWindow?.orderOut(nil)
+    }
+
     private func buildMainMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
@@ -233,7 +261,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         brainItem.target = self
         appMenu.addItem(brainItem)
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Quit Cortex", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let hideItem = NSMenuItem(title: "Hide Cortex", action: #selector(hideCortex), keyEquivalent: "q")
+        hideItem.target = self
+        appMenu.addItem(hideItem)
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
