@@ -88,6 +88,8 @@ const state = {
   cameraFrame: 0,
   inertiaFrame: 0,
   animFrame: 0,
+  activity: [],
+  infoTimer: 0,
 };
 
 const view = {
@@ -130,6 +132,14 @@ function cache() {
   el.edges = document.getElementById("brain-edges");
   el.constellation = document.getElementById("open-constellation");
   el.liveLine = document.getElementById("brain-live");
+  el.infoDot = document.getElementById("info-dot");
+  el.infoState = document.getElementById("info-state");
+  el.infoTotal = document.getElementById("info-total");
+  el.infoRecallable = document.getElementById("info-recallable");
+  el.infoEdges = document.getElementById("info-edges");
+  el.infoArchived = document.getElementById("info-archived");
+  el.infoEvents = document.getElementById("info-events");
+  el.infoCollector = document.getElementById("info-collector");
   el.search = document.getElementById("brain-search");
   el.results = document.getElementById("brain-results");
 }
@@ -1193,6 +1203,95 @@ function drawAnimations(ctx) {
   ctx.globalAlpha = 1;
 }
 
+function clock(ms) {
+  const date = new Date(ms || Date.now());
+  return [date.getHours(), date.getMinutes(), date.getSeconds()]
+    .map(function pad(value) { return String(value).padStart(2, "0"); })
+    .join(":");
+}
+
+function setInfoState(label, tone) {
+  if (el.infoState) el.infoState.textContent = label;
+  if (el.infoDot) {
+    el.infoDot.classList.toggle("offline", tone === "offline");
+    el.infoDot.classList.toggle("stale", tone === "stale");
+  }
+}
+
+function renderActivity() {
+  if (!el.infoEvents) return;
+  el.infoEvents.textContent = "";
+  if (!state.activity.length) {
+    const item = document.createElement("li");
+    item.className = "empty";
+    item.textContent = "no events";
+    el.infoEvents.appendChild(item);
+    return;
+  }
+  state.activity.slice(0, 6).forEach(function add(entry) {
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = entry.label + (entry.count ? " · " + entry.count : "");
+    const time = document.createElement("span");
+    time.className = "ev-time";
+    time.textContent = entry.clock || clock(entry.at);
+    item.appendChild(label);
+    item.appendChild(time);
+    el.infoEvents.appendChild(item);
+  });
+}
+
+function scheduleInfo() {
+  if (state.infoTimer) clearTimeout(state.infoTimer);
+  state.infoTimer = setTimeout(function refresh() {
+    state.infoTimer = 0;
+    refreshInfo();
+  }, 300);
+}
+
+async function refreshInfo() {
+  const payloads = await Promise.all([
+    fetchJSON("/api/summary", 3000),
+    fetchJSON("/api/health", 3000),
+  ]);
+  const summary = payloads[0];
+  const health = payloads[1];
+  if (summary) {
+    if (el.infoTotal) el.infoTotal.textContent = fmtInt(summary.memories_total);
+    if (el.infoRecallable) {
+      el.infoRecallable.textContent = fmtInt((num(summary.memories_active) || 0) + (num(summary.memories_cold) || 0));
+    }
+    if (el.infoEdges) el.infoEdges.textContent = fmtInt(summary.edges);
+    if (el.infoArchived) el.infoArchived.textContent = fmtInt(summary.memories_archived);
+  }
+  if (el.infoCollector) {
+    if (!health) {
+      el.infoCollector.textContent = "offline";
+    } else {
+      const collector = health.collector || {};
+      const status = collector.status || "unknown";
+      const stateText = collector.running ? "running" : "idle";
+      const staged = num(collector.staged_total);
+      el.infoCollector.textContent = status + " · " + stateText + (staged !== null ? " · " + fmtInt(staged) + " staged" : "");
+    }
+  }
+}
+
+function loadActivity() {
+  fetchJSON("/api/events/replay", 3000).then(function got(payload) {
+    const events = payload && Array.isArray(payload.events) ? payload.events : [];
+    state.activity = events
+      .filter(function real(event) { return event && event.event && event.event !== "render.ready"; })
+      .slice(-6)
+      .reverse()
+      .map(function entry(event) {
+        const ids = Array.isArray(event.memory_ids) ? event.memory_ids.length : 0;
+        return { label: eventLabel(event.event), count: ids, at: event.ts, clock: clock(event.ts) };
+      });
+    renderActivity();
+  });
+}
+
 function eventLabel(name) {
   if (name === "recall.start" || name === "recall.end" || name === "recall.candidates" || name === "recall.candidate") return "recall";
   if (name === "recall.hop") return "hop";
@@ -1207,6 +1306,23 @@ function eventLabel(name) {
 function handleLiveEvent(event) {
   if (!event || typeof event.event !== "string") return;
   state.live = "live";
+  setInfoState("live", "live");
+  if (event.event !== "render.ready") {
+    const count = Array.isArray(event.memory_ids) ? event.memory_ids.length : 0;
+    const label = eventLabel(event.event);
+    const now = Date.now();
+    const last = state.activity[0];
+    if (last && last.label === label && now - last.at < 1500) {
+      last.count += count;
+      last.at = now;
+      last.clock = clock(now);
+    } else {
+      state.activity.unshift({ label: label, count: count, at: now, clock: clock(now) });
+    }
+    state.activity = state.activity.slice(0, 6);
+    renderActivity();
+    scheduleInfo();
+  }
   if (el.liveLine) {
     const count = Array.isArray(event.memory_ids) ? event.memory_ids.length : 0;
     el.liveLine.textContent = eventLabel(event.event) + (count ? " · " + count : "");
@@ -1285,15 +1401,19 @@ function reportRender() {
 function connectLive() {
   if (!window.EventSource) {
     state.live = "offline";
+    setInfoState("offline", "offline");
     return;
   }
   const source = new EventSource("/api/events/stream");
   state.liveSource = source;
   source.onopen = function open() {
     state.live = "live";
-    };
+    setInfoState("live", "live");
+    scheduleInfo();
+  };
   source.onerror = function error() {
     state.live = "reconnecting";
+    setInfoState("reconnecting", "stale");
   };
   source.onmessage = function message(payload) {
     try {
@@ -1567,6 +1687,8 @@ async function load() {
   fit();
   connectLive();
   reportRender();
+  refreshInfo();
+  loadActivity();
   document.body.dataset.ready = "true";
   window.__brain = {
     state: state,

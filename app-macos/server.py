@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import atexit
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -109,6 +111,7 @@ SOURCE_ROOT = APP_DIR / "sources"
 HOST = "127.0.0.1"
 PORT = 8787
 LIVE_TOKEN = ""
+APP_TOKEN = ""
 LOCK_PATH = HOME / "Cortex" / "server.lock"
 LIVE_DISCOVERY = HOME / ".cortex" / "live.json"
 _LOCK_HANDLE = None
@@ -178,8 +181,10 @@ def configure() -> None:
     global LOCK_PATH
     LOCK_PATH = APP_DIR / "server.lock"
     PORT = int(os.environ.get("CORTEX_APP_PORT", "8787"))
-    global LIVE_TOKEN
-    LIVE_TOKEN = os.environ.get("CORTEX_LIVE_TOKEN", "")
+    global HOST, LIVE_TOKEN, APP_TOKEN
+    HOST = os.environ.get("CORTEX_APP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    APP_TOKEN = os.environ.get("CORTEX_APP_TOKEN", "").strip()
+    LIVE_TOKEN = os.environ.get("CORTEX_LIVE_TOKEN", "").strip() or APP_TOKEN
     prune_module.configure(DB_PATH, SANDBOX_PATH)
     collector_module.configure(
         state_path=STATE_PATH,
@@ -697,6 +702,10 @@ class QuietServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "CortexMac/2.0"
 
@@ -725,14 +734,46 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorized(self, params: dict) -> bool:
+        if not APP_TOKEN:
+            return True
+        header = self.headers.get("Authorization") or ""
+        scheme, _, token = header.partition(" ")
+        if scheme.casefold() == "bearer":
+            candidate = token.strip()
+            for expected in (APP_TOKEN, LIVE_TOKEN):
+                if expected and hmac.compare_digest(candidate, expected):
+                    return True
+        cookie = self.headers.get("Cookie") or ""
+        for part in cookie.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "cortex_token" and hmac.compare_digest(value, _token_digest(APP_TOKEN)):
+                return True
+        supplied = (params.get("token", [""])[0] or "").strip()
+        return bool(supplied) and hmac.compare_digest(supplied, APP_TOKEN)
+
+    def _set_auth_cookie(self, path: str) -> None:
+        self.send_response(302)
+        self.send_header(
+            "Set-Cookie",
+            f"cortex_token={_token_digest(APP_TOKEN)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000",
+        )
+        self.send_header("Location", path)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
         if not origin:
             return True
+        host = (self.headers.get("Host") or "").strip()
         allowed = {
             f"http://127.0.0.1:{PORT}",
             f"http://localhost:{PORT}",
         }
+        if host:
+            allowed.add(f"http://{host}")
+            allowed.add(f"https://{host}")
         return origin in allowed
 
     def _stream_events(self) -> None:
@@ -765,11 +806,20 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path, params = parsed.path, parse_qs(parsed.query)
         try:
-            if path in ("/", "/index.html"):
-                self._file(STATIC / "index.html")
+            if path in ("/", "/index.html", "/brain", "/brain/", "/brain.html"):
+                if APP_TOKEN:
+                    supplied = (params.get("token", [""])[0] or "").strip()
+                    if supplied and hmac.compare_digest(supplied, APP_TOKEN):
+                        self._set_auth_cookie(path)
+                        return
+                    if not self._authorized(params):
+                        self._json(401, {"error": "token required"})
+                        return
+                target = STATIC / ("brain.html" if "brain" in path else "index.html")
+                self._file(target)
                 return
-            if path in ("/brain", "/brain/", "/brain.html"):
-                self._file(STATIC / "brain.html")
+            if path.startswith("/api/") and not self._authorized(params):
+                self._json(401, {"error": "unauthorized"})
                 return
             if path == "/api/summary":
                 self._json(200, api_summary())
@@ -865,9 +915,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
     def do_POST(self):  # noqa: N802
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query)
         if not self._origin_ok():
             self._json(403, {"error": "origin not allowed"})
+            return
+        if path.startswith("/api/") and not self._authorized(params):
+            self._json(401, {"error": "unauthorized"})
             return
         try:
             if path == "/api/prune":
@@ -886,12 +941,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/events":
                 body = _json_body(self)
-                if LIVE_TOKEN:
-                    header = self.headers.get("Authorization") or ""
-                    scheme, _, token = header.partition(" ")
-                    if scheme.casefold() != "bearer" or token.strip() != LIVE_TOKEN:
-                        self._json(401, {"error": "unauthorized"})
-                        return
                 if body.get("schema_version") != 1 or not isinstance(body.get("event"), str):
                     raise ValueError("event payload must carry schema_version 1 and an event name")
                 forbidden = {"content", "query", "text", "preview", "message", "body"}

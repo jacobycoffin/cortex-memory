@@ -120,6 +120,17 @@ class BrainViewTests(unittest.TestCase):
         self.assertIn("constellation ↗", html)
         self.assertIn("● memory · — edge", html)
 
+    def test_info_rail_shows_relevant_live_state(self) -> None:
+        html = _text(HTML)
+        js = _text(JS)
+        for element in ("brain-info", "info-total", "info-recallable", "info-events", "info-collector"):
+            self.assertIn(f'id="{element}"', html)
+        self.assertIn("function refreshInfo", js)
+        self.assertIn("function loadActivity", js)
+        self.assertIn("function setInfoState", js)
+        self.assertIn("/api/summary", js)
+        self.assertIn("/api/health", js)
+
     def test_memory_selection_opens_a_side_drawer(self) -> None:
         html = _text(HTML)
         js = _text(JS)

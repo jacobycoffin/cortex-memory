@@ -49,6 +49,23 @@
     <p class="stat-line" id="brain-stat">— shown</p>
   </div>
 
+  <aside class="info-rail" id="brain-info" aria-label="live memory status">
+    <div class="info-head">
+      <span class="info-dot" id="info-dot"></span>
+      <span id="info-state">live</span>
+    </div>
+    <dl class="info-grid">
+      <div><dt>memories</dt><dd id="info-total">—</dd></div>
+      <div><dt>recallable</dt><dd id="info-recallable">—</dd></div>
+      <div><dt>edges</dt><dd id="info-edges">—</dd></div>
+      <div><dt>archived</dt><dd id="info-archived">—</dd></div>
+    </dl>
+    <p class="eyebrow">activity</p>
+    <ul class="info-events" id="info-events"></ul>
+    <p class="eyebrow">collector</p>
+    <p class="info-collector" id="info-collector">—</p>
+  </aside>
+
   <div class="region-popover" id="region-popover" hidden>
     <p class="eyebrow">regions</p>
     <ul id="region-list"></ul>

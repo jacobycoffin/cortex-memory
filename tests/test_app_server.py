@@ -8,7 +8,9 @@ import shutil
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -85,6 +87,9 @@ class AppServerTests(unittest.TestCase):
             "CORTEX_APP_STATE": str(cls.root / "collector-state.json"),
             "CORTEX_APP_SOURCES": str(cls.root / "sources"),
             "CORTEX_APP_PORT": "8799",
+            "CORTEX_APP_HOST": "127.0.0.1",
+            "CORTEX_APP_TOKEN": "",
+            "CORTEX_LIVE_TOKEN": "",
         })
         server.configure()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -157,6 +162,48 @@ class AppServerTests(unittest.TestCase):
         status, body = _json_get(self.base + "/api/memories?q=zzzznotfound&limit=5")
         self.assertEqual(status, 200)
         self.assertEqual(body["count"], 0)
+
+    def test_token_auth_accepts_bearer_cookie_and_query(self) -> None:
+        old_app, old_live = server.APP_TOKEN, server.LIVE_TOKEN
+        server.APP_TOKEN = "secret-token"
+        server.LIVE_TOKEN = "secret-token"
+        try:
+            handler = types.SimpleNamespace(headers={})
+            self.assertFalse(server.Handler._authorized(handler, {}))
+            handler.headers = {"Authorization": "Bearer secret-token"}
+            self.assertTrue(server.Handler._authorized(handler, {}))
+            handler.headers = {"Cookie": "cortex_token=" + server._token_digest("secret-token")}
+            self.assertTrue(server.Handler._authorized(handler, {}))
+            handler.headers = {}
+            self.assertTrue(server.Handler._authorized(handler, {"token": ["secret-token"]}))
+        finally:
+            server.APP_TOKEN, server.LIVE_TOKEN = old_app, old_live
+
+    def test_headless_host_and_token_configuration(self) -> None:
+        old_host, old_app, old_live = server.HOST, server.APP_TOKEN, server.LIVE_TOKEN
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CORTEX_APP_HOST": "0.0.0.0",
+                    "CORTEX_APP_TOKEN": "secret-token",
+                    "CORTEX_LIVE_TOKEN": "",
+                },
+                clear=False,
+            ):
+                server.configure()
+            self.assertEqual(server.HOST, "0.0.0.0")
+            self.assertEqual(server.APP_TOKEN, "secret-token")
+            self.assertEqual(server.LIVE_TOKEN, "secret-token")
+        finally:
+            server.HOST, server.APP_TOKEN, server.LIVE_TOKEN = old_host, old_app, old_live
+
+    def test_remote_same_host_origin_is_allowed(self) -> None:
+        handler = types.SimpleNamespace(headers={
+            "Origin": "http://brain.example:8787",
+            "Host": "brain.example:8787",
+        })
+        self.assertTrue(server.Handler._origin_ok(handler))
 
     def test_brain_surface_is_served(self) -> None:
         with urlopen(self.base + "/brain", timeout=10) as response:  # noqa: S310
@@ -355,6 +402,9 @@ class HandlerContractTests(unittest.TestCase):
             "CORTEX_APP_STATE": str(cls.root / "collector-state.json"),
             "CORTEX_APP_SOURCES": str(cls.root / "sources"),
             "CORTEX_APP_PORT": "8799",
+            "CORTEX_APP_HOST": "127.0.0.1",
+            "CORTEX_APP_TOKEN": "",
+            "CORTEX_LIVE_TOKEN": "",
         })
         server.configure()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
