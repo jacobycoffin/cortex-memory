@@ -159,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             view.underPageBackgroundColor = brain.backgroundColor
             view.allowsMagnification = false
             view.navigationDelegate = self
+            brain.delegate = self
             brain.contentView?.addSubview(view)
             brainWindow = brain
             brainWebView = view
