@@ -992,6 +992,11 @@ def _cleanup_live_discovery() -> None:
 def main() -> None:
     global _LOCK_HANDLE
     configure()
+    if HOST not in {"127.0.0.1", "localhost", "::1"} and not APP_TOKEN:
+        raise SystemExit(
+            "refusing to expose Cortex without CORTEX_APP_TOKEN; "
+            "bind 127.0.0.1 or set a token"
+        )
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     _LOCK_HANDLE = open(LOCK_PATH, "w")
     try:

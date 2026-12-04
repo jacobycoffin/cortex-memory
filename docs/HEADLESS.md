@@ -29,8 +29,9 @@ The first request sets an `HttpOnly`, `SameSite=Strict` cookie and redirects to
 `/brain` without the token in the URL. All `/api/*` calls and the SSE feed then
 use that cookie.
 
-If `CORTEX_APP_TOKEN` is unset, the server is unauthenticated. Only do that on
-loopback.
+If `CORTEX_APP_TOKEN` is unset, the server is unauthenticated. The server
+refuses to bind a non-loopback host without a token, so exposing it requires an
+explicit `CORTEX_APP_TOKEN`.
 
 ## systemd
 

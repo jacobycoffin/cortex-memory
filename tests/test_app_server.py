@@ -14,7 +14,7 @@ from unittest import mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from tests._bootstrap import ROOT  # noqa: F401  (loads the checkout as `cortex`)
 
@@ -197,6 +197,38 @@ class AppServerTests(unittest.TestCase):
             self.assertEqual(server.LIVE_TOKEN, "secret-token")
         finally:
             server.HOST, server.APP_TOKEN, server.LIVE_TOKEN = old_host, old_app, old_live
+
+    def test_token_gate_on_api_and_page_cookie(self) -> None:
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        old_app, old_live = server.APP_TOKEN, server.LIVE_TOKEN
+        server.APP_TOKEN = "secret-token"
+        server.LIVE_TOKEN = "secret-token"
+        try:
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(self.base + "/api/summary", timeout=10)
+            self.assertEqual(caught.exception.code, 401)
+
+            request = Request(self.base + "/api/summary")
+            request.add_header("Authorization", "Bearer secret-token")
+            with urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+
+            opener = build_opener(NoRedirect)
+            with self.assertRaises(HTTPError) as redirected:
+                opener.open(self.base + "/brain?token=secret-token", timeout=10)
+            self.assertEqual(redirected.exception.code, 302)
+            cookie = redirected.exception.headers.get("Set-Cookie") or ""
+            self.assertIn("cortex_token=", cookie)
+
+            request = Request(self.base + "/api/summary")
+            request.add_header("Cookie", cookie.split(";", 1)[0])
+            with urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.APP_TOKEN, server.LIVE_TOKEN = old_app, old_live
 
     def test_remote_same_host_origin_is_allowed(self) -> None:
         handler = types.SimpleNamespace(headers={
