@@ -1,0 +1,57 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="sketch.css">
+<style>
+body{padding:0}
+.bar{height:28px;background:#1b1b22;display:flex;align-items:center;padding:0 12px;font-size:12px;color:#c8c8d2;gap:18px;border-bottom:1px solid #000}
+.bar .app{font-weight:600;color:#fff}.bar .right{margin-left:auto;display:flex;gap:14px;align-items:center}
+.menuitem{display:flex;align-items:center;gap:6px;background:#2a2a35;border-radius:5px;padding:3px 8px;color:#fff}
+.mark{width:11px;height:11px;display:grid;grid-template-columns:1fr 1fr;gap:1px}
+.mark i{background:var(--violet);border-radius:1px}.mark i:nth-child(2){opacity:.45}.mark i:nth-child(3){opacity:.45}
+.panel{margin:10px auto 0;width:420px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;
+box-shadow:0 24px 60px rgba(0,0,0,.6)}
+.head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--dim);letter-spacing:.14em}
+.head b{color:var(--ink);font-weight:500;letter-spacing:.14em}
+canvas,.mini{display:block}
+.mini{width:392px;height:150px;background:#0c0c13;border:1px solid var(--line);border-radius:8px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);margin-top:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.stat{background:var(--panel2);padding:8px 10px}
+.stat .k{font-size:9px;letter-spacing:.16em;color:var(--dim)}.stat .v{font-size:15px;margin-top:3px}
+.actions{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:12px}
+button{font-family:var(--mono);font-size:11px;color:var(--ink);background:var(--panel2);border:1px solid var(--line);
+border-radius:7px;padding:8px 10px;text-align:left;display:flex;justify-content:space-between;align-items:center}
+button span{color:var(--dim);font-size:10px}
+.primary{background:rgba(167,139,250,.12);border-color:var(--violet-dim);color:#fff}
+.foot{margin-top:10px;font-size:10px;color:var(--dim);display:flex;justify-content:space-between}
+</style></head><body>
+<div class="bar">
+  <span class="app">Finder</span><span>File</span><span>Edit</span><span>View</span><span>Go</span><span>Window</span><span>Help</span>
+  <span class="right">
+    <span class="menuitem"><span class="mark"><i></i><i></i><i></i><i></i></span>3.6k</span>
+    <span>􀙨</span><span>􀊨</span><span>14:32</span>
+  </span>
+</div>
+<div class="panel">
+  <div class="head"><b>CORTEX</b><span>3,628 active · 14,117 edges</span></div>
+  <svg class="mini" viewBox="0 0 392 150" id="mini"></svg>
+  <div class="stats">
+    <div class="stat"><div class="k">RECALLED 24H</div><div class="v">69</div></div>
+    <div class="stat"><div class="k">LAST DREAM</div><div class="v">13h</div></div>
+    <div class="stat"><div class="k">P95</div><div class="v">118ms</div></div>
+    <div class="stat"><div class="k">QUEUE</div><div class="v">10.9k</div></div>
+  </div>
+  <div class="actions">
+    <button class="primary">open constellation <span>⌘⇧C</span></button>
+    <button>start sleep cycle <span>13h ago</span></button>
+    <button>prune preview <span>cascade</span></button>
+    <button>sync sources <span>2 stale</span></button>
+  </div>
+  <div class="foot"><span>snapshot 12:48 · read-only</span><span>⌘Q quit</span></div>
+</div>
+<script>
+const svg=document.getElementById('mini');const W=392,H=150;
+const nodes=[];for(let i=0;i<46;i++){const a=i*2.399,r=8+Math.sqrt(i)*15.5;
+nodes.push({x:W/2+Math.cos(a)*r*1.5,y:H/2+Math.sin(a)*r*0.62,d:Math.random()});}
+let s='';for(let i=0;i<nodes.length;i++){for(let j=i+1;j<nodes.length;j++){
+const dx=nodes[i].x-nodes[j].x,dy=nodes[i].y-nodes[j].y;if(Math.hypot(dx,dy)<26){s+=`<line x1="${nodes[i].x}" y1="${nodes[i].y}" x2="${nodes[j].x}" y2="${nodes[j].y}" stroke="#3a3a4d" stroke-width=".6"/>`;}}}
+for(const n of nodes){const z=5+n.d*5;s+=`<rect x="${n.x-z/2}" y="${n.y-z/2}" width="${z}" height="${z}" fill="${n.d>.72?'#a78bfa':'#2a2a38'}" stroke="${n.d>.72?'#c4b5fd':'#4a4a5f'}" stroke-width=".7"/>`;}
+svg.innerHTML=s;
+</script></body></html>

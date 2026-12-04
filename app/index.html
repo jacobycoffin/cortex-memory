@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0a0f">
+<title>cortex</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#main">skip to content</a>
+
+<div class="app">
+  <header class="topbar">
+    <span class="mark" aria-hidden="true">◈</span>
+    <span class="word">cortex</span>
+    <span class="spark" id="spark" role="img" aria-label="recent recall density"></span>
+    <span class="count" id="mem-count">—</span>
+
+    <nav class="tabs" aria-label="views">
+      <button class="tab" type="button" data-view="constellation" aria-pressed="true" aria-controls="view-constellation"><span class="key" aria-hidden="true">1</span>constellation</button>
+      <button class="tab" type="button" data-view="ask" aria-pressed="false" aria-controls="view-ask"><span class="key" aria-hidden="true">2</span>ask</button>
+      <button class="tab" type="button" data-view="glance" aria-pressed="false" aria-controls="view-glance"><span class="key" aria-hidden="true">3</span>glance</button>
+    </nav>
+
+    <button type="button" class="brain-link" id="open-brain" aria-label="open the 3D brain view">brain</button>
+    <span class="source" id="source" role="status" aria-label="data source" title="connecting">◌</span>
+  </header>
+
+  <main id="main">
+    <section class="view constellation" id="view-constellation" aria-labelledby="constellation-title">
+      <h1 class="sr" id="constellation-title">constellation</h1>
+      <div class="graph-pane">
+        <div class="graph-head">
+          <span id="graph-caption">constellation</span>
+          <span class="graph-tools">
+            <button type="button" id="zoom-out" class="tool" aria-label="zoom out">−</button>
+            <input id="zoom-slider" type="range" min="1" max="8" step="0.1" value="1" aria-label="constellation zoom">
+            <button type="button" id="zoom-in" class="tool" aria-label="zoom in">+</button>
+            <button type="button" id="zoom-fit" class="tool" aria-label="fit constellation">fit</button>
+          </span>
+        </div>
+        <canvas id="graph" tabindex="0" role="img"
+                aria-label="memory constellation · drag to orbit, wheel to zoom · arrow keys orbit · enter selects the centre node"></canvas>
+        <div class="graph-foot">
+          <span id="graph-legend">● memory · — edge</span>
+        </div>
+      </div>
+
+      <aside class="rail" id="rail" aria-label="selected memory" aria-live="polite">
+        <p class="rail-empty" id="rail-empty">select a memory</p>
+        <div id="rail-body" hidden>
+          <p class="rail-quote" id="rail-quote"></p>
+          <p class="rail-id" id="rail-id"></p>
+          <dl class="rail-stats">
+            <div class="stat" id="rail-relevance">
+              <dt>relevance</dt>
+              <dd><span class="v">—</span><span class="n"></span></dd>
+            </div>
+            <div class="stat" id="rail-used">
+              <dt>used</dt>
+              <dd><span class="v">—</span><span class="n">last: —</span></dd>
+            </div>
+            <div class="stat" id="rail-strength">
+              <dt>strength</dt>
+              <dd><span class="v">—</span><span class="n"></span></dd>
+            </div>
+            <div class="stat" id="rail-edges">
+              <dt>edges</dt>
+              <dd><span class="v">—</span><span class="n">—</span></dd>
+            </div>
+          </dl>
+
+          <div class="controls">
+            <button class="btn" type="button" id="act-trace">trace origin</button>
+            <button class="btn" type="button" id="act-neighbours">show neighbours</button>
+            <button class="btn" type="button" id="act-pin" aria-pressed="false">pin</button>
+          </div>
+          <p class="rail-note" id="rail-note" role="status"></p>
+
+          <div class="prune-entry" id="prune-entry">
+            <p class="eyebrow">cascade</p>
+            <button class="btn prune-open" type="button" id="act-prune" disabled
+                    aria-describedby="prune-hint">prune…</button>
+            <p class="prune-hint" id="prune-hint"></p>
+          </div>
+
+          <div class="sources-entry" id="sources-entry">
+            <p class="eyebrow">sources</p>
+            <ul class="sources-list" id="sources-list" aria-label="collector sources"></ul>
+            <p class="sources-note" id="sources-note">—</p>
+            <button class="btn sources-sync" type="button" id="sources-sync">sync sources now</button>
+          </div>
+        </div>
+        <p class="scroll-cue" id="rail-cue" aria-hidden="true" hidden>⌄</p>
+      </aside>
+    </section>
+
+    <section class="view" id="view-ask" aria-labelledby="ask-title" hidden>
+      <h1 class="sr" id="ask-title">ask</h1>
+      <div class="ask-stage">
+        <p class="eyebrow">ask</p>
+        <pre class="brain brain-lg" id="brain-lg" aria-hidden="true"></pre>
+        <p class="ask-echo" id="ask-echo"><span class="prompt">search</span><span class="caret" aria-hidden="true"></span></p>
+        <div class="rank-static" id="rank-lg" role="list" aria-label="ranked memories"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-glance" aria-labelledby="glance-title" hidden>
+      <div class="glance">
+        <div class="glance-head">
+          <p class="eyebrow">glance</p>
+          <h1 id="glance-title">memory health</h1>
+          <p id="glance-asof">—</p>
+        </div>
+
+        <div class="metrics">
+          <div class="metric" data-metric="recallUsed">
+            <div class="k">recall used</div>
+            <div class="v" id="metric-recallUsed">—</div>
+            <div class="n" id="note-recallUsed">24h</div>
+          </div>
+          <div class="metric" data-metric="lastDream">
+            <div class="k">last dream</div>
+            <div class="v" id="metric-lastDream">—</div>
+            <div class="n" id="note-lastDream">—</div>
+          </div>
+          <div class="metric" data-metric="latency">
+            <div class="k">recall latency</div>
+            <div class="v" id="metric-latency">—</div>
+            <div class="n" id="note-latency">p95 prepare</div>
+          </div>
+          <div class="metric" data-metric="graded">
+            <div class="k">graded</div>
+            <div class="v" id="metric-graded">—</div>
+            <div class="n" id="note-graded">graded</div>
+          </div>
+          <div class="metric" data-metric="queue">
+            <div class="k">queue</div>
+            <div class="v" id="metric-queue">—</div>
+            <div class="n" id="note-queue">pending</div>
+          </div>
+          <div class="metric" data-metric="pruned">
+            <div class="k">pruned</div>
+            <div class="v" id="metric-pruned">—</div>
+            <div class="n" id="note-pruned">7d</div>
+          </div>
+        </div>
+
+        <div class="glance-controls">
+          <p class="eyebrow">controls</p>
+          <div class="controls">
+            <button class="btn primary" type="button" data-action="sleep">start sleep cycle</button>
+            <button class="btn" type="button" data-action="prune">run pruning (shadow)</button>
+            <button class="btn" type="button" data-action="review">review proposals</button>
+            <button class="btn" type="button" data-action="snapshot">snapshot now</button>
+          </div>
+          <p class="glance-note" id="glance-note" role="status">shadow · read-only</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="prune-scrim" id="prune-scrim" hidden></div>
+  <aside class="prune-panel" id="prune-panel" role="dialog" aria-modal="true"
+         aria-labelledby="prune-title" aria-describedby="prune-mode" hidden>
+    <header class="prune-head">
+      <p class="eyebrow" id="prune-eyebrow">prune preview</p>
+      <h2 id="prune-title">—</h2>
+      <p class="prune-mode" id="prune-mode"></p>
+    </header>
+    <div class="prune-body" id="prune-body">
+      <p class="prune-loading" id="prune-loading">loading…</p>
+      <section class="prune-target" id="prune-target" data-prune-target
+               aria-label="target memory"></section>
+      <section class="prune-candidates-wrap" id="prune-candidates-wrap" hidden>
+        <p class="prune-sub">cascade candidates <span id="prune-candidate-count">—</span></p>
+        <ol class="prune-list" id="prune-candidates"></ol>
+      </section>
+    </div>
+    <p class="prune-more" id="prune-more" aria-hidden="true" hidden>⌄ more rows</p>
+    <footer class="prune-foot">
+      <p class="prune-effect" id="prune-effect">—</p>
+      <p class="prune-reason" id="prune-reason"></p>
+      <div class="prune-actions">
+        <button class="btn" type="button" id="prune-cancel">cancel · esc</button>
+        <button class="btn primary" type="button" id="prune-confirm" disabled>confirm</button>
+      </div>
+      <p class="prune-verify" id="prune-verify" role="status"></p>
+      <ul class="prune-checks" id="prune-checks" aria-label="prune verification checks"></ul>
+    </footer>
+  </aside>
+
+  <div class="askbar" id="askbar">
+    <pre class="brain" id="brain" aria-hidden="true"></pre>
+    <div class="ask-field">
+      <label class="ask-label" for="ask-input">ask</label>
+      <input id="ask-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+             placeholder="search" role="combobox" aria-expanded="false"
+             aria-controls="rank" aria-autocomplete="list" aria-describedby="ask-status">
+      <p class="ask-status" id="ask-status" role="status">ready</p>
+    </div>
+    <span class="ask-key mod-key" aria-hidden="true">⌘K</span>
+    <div class="rank" id="rank" role="listbox" aria-label="ranked memories" hidden></div>
+  </div>
+</div>
+
+<noscript><p class="rail-note">javascript required</p></noscript>
+<script src="app.js" defer></script>
+</body>
+</html>

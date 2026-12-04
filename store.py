@@ -19,6 +19,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from . import cortex_records as _records
 from . import cortex_trace as _trace
+from . import live_trace
 from . import trace_components
 
 from .refinery import (
@@ -2395,7 +2396,25 @@ class CortexStore:
         reason: str = "manual",
         retention_score: float | None = None,
     ) -> bool:
-        return _records.set_state(self, memory_id, state, reason=reason, retention_score=retention_score)
+        previous_state: str | None = None
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT state FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+            if row is not None:
+                previous_state = str(row["state"])
+        except Exception:  # noqa: BLE001 - tracing must not change lifecycle behavior
+            previous_state = None
+        changed = _records.set_state(self, memory_id, state, reason=reason, retention_score=retention_score)
+        if changed and previous_state != state:
+            live_trace.emit(
+                "prune.apply",
+                memory_ids=[memory_id],
+                from_state=previous_state,
+                to_state=state,
+            )
+        return changed
 
     def set_pinned(self, memory_id: str, pinned: bool) -> bool:
         return _records.set_pinned(self, memory_id, pinned)
@@ -4425,7 +4444,19 @@ class CortexStore:
                        WHERE src_id=? AND dst_id=? AND relation=?""",
                     (_clamp(weight), now, src_id, dst_id, relation),
                 )
-            return True
+        live_trace.emit(
+            "link.create",
+            memory_ids=[src_id, dst_id],
+            edge={
+                "src": src_id,
+                "dst": dst_id,
+                "src_id": src_id,
+                "dst_id": dst_id,
+                "relation": relation,
+            },
+            score=_clamp(weight),
+        )
+        return True
 
     @staticmethod
     def _record_edge_evidence_tx(
