@@ -140,6 +140,70 @@ def waiting_sentence(conn: sqlite3.Connection) -> str:
     return f"{total} proposals waiting ({top})"
 
 
+# Item 234: the roadmap prints a version's gate as a phrase -- "used-in-30-days >= 30%" -- and
+# on 2026-12-07 two readings of that phrase were live at once. The store read 274 of 3,585 active
+# memories (7.6%, every active memory as the denominator); the scorecard read 114 of 358 injected
+# slots (31.8%, only the slots a turn had room to offer). Same words, different questions, and one
+# of them made 0.9 look closable. The phrase names the STORE reading: the gate is about how much
+# of what Cortex knows it actually uses, not about how many of the few slots it could fit were
+# used. The slot reading keeps its own name and its own denominator. This table is the only place
+# that says which is which, so a version cannot close on the other one by accident.
+GATES: dict[str, dict[str, Any]] = {
+    "used-in-30-days": {
+        "version": "0.9",
+        "metric": "active_used_30d_share",
+        "numerator": "active_used_30d_share",
+        "denominator": ACTIVE,
+        "threshold": 0.30,
+        "comparison": ">=",
+        "not": "slots injected in a turn that were then used (scorecard): different denominator, "
+               "different question - never a substitute for this number",
+    },
+}
+
+
+def gates_for_version(version: str) -> list[str]:
+    """The gate phrases a version closes on, as written in the roadmap."""
+    return [phrase for phrase, spec in GATES.items() if spec["version"] == version]
+
+
+def gate_value(conn: sqlite3.Connection, phrase: str) -> dict[str, Any] | None:
+    """Resolve a gate phrase to its number and verdict; ``None`` when it cannot be measured.
+
+    ``None`` is not a pass. An unmeasurable gate stays open for the same reason an absent metric
+    reads ``None`` instead of zero: "I could not look" must never close a rung. The returned
+    ``sentence`` is printable as-is beside the gate, with the exact counts behind the share, so
+    the reader can check the arithmetic instead of trusting a percentage.
+    """
+    spec = GATES.get(phrase)
+    if spec is None:
+        return None
+    numerator = _scalar(conn, QUERIES[spec["numerator"]])
+    denominator = _scalar(conn, spec["denominator"])
+    if numerator is None or not denominator:
+        return None
+    threshold = float(spec["threshold"])
+    value = round(numerator / denominator, 3)
+    passes = value >= threshold if spec["comparison"] == ">=" else value <= threshold
+    return {
+        "phrase": phrase,
+        "version": spec["version"],
+        "metric": spec["metric"],
+        "predicate": PREDICATES[spec["metric"]],
+        "numerator": numerator,
+        "denominator": denominator,
+        "value": value,
+        "threshold": threshold,
+        "comparison": spec["comparison"],
+        "not": spec["not"],
+        "passes": passes,
+        "sentence": (
+            f"{phrase} = {value:.1%} of active memories ({numerator}/{denominator}), "
+            f"gate {spec['comparison']} {threshold:.0%}: {'PASS' if passes else 'FAIL'}"
+        ),
+    }
+
+
 def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     """Every gate metric this module owns, each keyed by the name its predicate describes."""
     out: dict[str, Any] = {

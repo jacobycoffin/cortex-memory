@@ -183,3 +183,97 @@ class GateMetricTests(unittest.TestCase):
         self.assertEqual(set(snap), set(gate_metrics.PREDICATES))
         for name, predicate in gate_metrics.PREDICATES.items():
             self.assertTrue(predicate.strip(), f"{name} has no predicate")
+
+
+class GatePhraseTests(unittest.TestCase):
+    """Item 234: the phrase a roadmap prints must resolve to one predicate, and only one (#234).
+
+    ``used-in-30-days`` had two live readings on the same day -- 7.6% of active memories and
+    31.8% of injected slots. Both are true; only one is the gate. These tests pin the gate to the
+    store reading, so a version cannot close on the slot reading because it happens to pass.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = CortexStore(Path(self.tmp.name) / "cortex.db")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _memory(self, text: str, *, state: str = "active") -> str:
+        memory_id, _ = self.store.add_memory(
+            text, kind="semantic", source_category="TOOL_VERIFIED", state=state,
+        )
+        return memory_id
+
+    def _used(self, memory_id: str, *, at: str = "2099-01-01T00:00:00Z") -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO access_log(memory_id,event,created_at) VALUES(?,'used',?)",
+                (memory_id, at),
+            )
+
+    def test_the_phrase_resolves_to_active_memories_not_the_whole_store(self) -> None:
+        """4 active (2 used in window), 6 cold (all used in window).
+
+        Store reading = 2/4 = 0.5. Whole-store reading would be 8/10 = 0.8, and the cold rows
+        must not enter either side of the fraction.
+        """
+        for i in range(2):
+            self._used(self._memory(f"active used {i}"))
+        for i in range(2):
+            self._memory(f"active unused {i}")
+        for i in range(6):
+            self._used(self._memory(f"cold used {i}", state="cold"))
+
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertEqual(gate["denominator"], 4)
+        self.assertEqual(gate["numerator"], 2)
+        self.assertEqual(gate["value"], 0.5)
+        self.assertEqual(gate["metric"], "active_used_30d_share")
+        self.assertEqual(gate["predicate"], gate_metrics.PREDICATES["active_used_30d_share"])
+
+    def test_a_failing_gate_says_fail_and_shows_its_counts(self) -> None:
+        self._used(self._memory("the one used memory"))
+        for i in range(4):
+            self._memory(f"unused {i}")
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertFalse(gate["passes"])
+        self.assertIn("FAIL", gate["sentence"])
+        self.assertIn("1/5", gate["sentence"])
+        self.assertIn("20.0%", gate["sentence"])
+
+    def test_the_threshold_is_the_roadmaps_thirty_percent(self) -> None:
+        for i in range(3):
+            self._used(self._memory(f"used {i}"))
+        for i in range(7):
+            self._memory(f"unused {i}")
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertEqual(gate["threshold"], 0.30)
+        self.assertEqual(gate["value"], 0.3)
+        self.assertTrue(gate["passes"], "3/10 is exactly the gate; it passes, it does not tie")
+
+    def test_an_unmeasurable_gate_is_not_a_pass(self) -> None:
+        bare = sqlite3.connect(":memory:")
+        try:
+            self.assertIsNone(gate_metrics.gate_value(bare, "used-in-30-days"))
+        finally:
+            bare.close()
+
+    def test_an_unknown_phrase_is_not_silently_mapped(self) -> None:
+        self.assertIsNone(gate_metrics.gate_value(self.store._conn, "used-in-7-days"))
+
+    def test_every_gate_names_a_metric_that_has_a_predicate(self) -> None:
+        for phrase, spec in gate_metrics.GATES.items():
+            self.assertIn(spec["metric"], gate_metrics.PREDICATES, f"{phrase} points nowhere")
+            self.assertIn(spec["numerator"], gate_metrics.QUERIES, f"{phrase} has no count")
+            self.assertTrue(spec["version"], f"{phrase} belongs to no version")
+            self.assertTrue(spec["not"].strip(), f"{phrase} does not say what it is not")
+
+    def test_the_roadmaps_0_9_phrase_is_the_one_defined_here(self) -> None:
+        """The roadmap prints the phrase; this module must know it, or the gate is decorative."""
+        self.assertEqual(gate_metrics.gates_for_version("0.9"), ["used-in-30-days"])
