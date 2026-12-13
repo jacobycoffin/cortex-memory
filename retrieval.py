@@ -2111,28 +2111,11 @@ def _memory_similarity(left: RetrievalResult, right: RetrievalResult) -> float:
     return len(a & b) / len(a | b)
 
 
-@lru_cache(maxsize=4096)
-def match_text(content: str) -> str:
-    """The text retrieval is allowed to match on (#236).
-
-    Vault imports store ``Vault note: <title> Path: <file> Section: <heading> - <body>``
-    as one string (#223 measured 79% of active memories carrying it). Scoring that
-    verbatim makes the scaffolding part of the evidence: ``vault``, ``note``, ``path``,
-    ``section`` and path segments match queries that have nothing to do with the note,
-    and they inflate the union every Jaccard overlap divides by.
-
-    Measured 2026-12-12 on the live store: of the active memories retrieved in 30 days,
-    441 of 611 vault imports (72%) were never credited, against 106 of 350 (30%) for
-    everything else. So drop the deterministic scaffolding - the ``Vault note:`` label,
-    ``Path: <file>``, the ``Section:`` label - and keep the title, the heading and the
-    body, which are what the note is about. Stored content is untouched: this is a
-    read-time view, so there is nothing to migrate and nothing to undo.
-    """
-    parsed = vault_header.parse(content, mode=vault_header.PREFIX)
-    if not parsed.matched or not parsed.body:
-        return content
-    kept = f"{parsed.title} {parsed.body}".strip()
-    return kept or content
+# The read-time view of a memory's text lives in ``vault_header`` (#237) so the
+# schema layer can index new memories from the same view without importing the
+# retrieval stack. Re-exported here because this is where callers and tests
+# have always imported it from.
+match_text = vault_header.match_text
 
 
 @lru_cache(maxsize=4096)

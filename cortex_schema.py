@@ -19,6 +19,7 @@ from typing import Any, Sequence
 
 from .security import normalize_text
 from .semantics import semantic_features
+from .vault_header import match_text
 
 
 SCHEMA_VERSION = 34
@@ -1797,7 +1798,13 @@ def _index_features_tx(conn: sqlite3.Connection, memory_id: str, content: str) -
         )
         conn.execute("DELETE FROM feature_stats WHERE document_frequency<=0")
     conn.execute("DELETE FROM memory_features WHERE memory_id=?", (memory_id,))
-    indexed = list(semantic_features(content).items())
+    # Featurise the text matching is allowed to see, not the raw import (#237).
+    # The vault importer's ``Vault note: ... Path: ... Section: ...`` scaffolding is
+    # 79% of active memories (#223); indexing it verbatim put ``tok:vault``,
+    # ``tok:path``, ``tok:section`` and their pairs into ``memory_features``, where
+    # ``store.feature_search`` scores them as evidence and where they eat the first
+    # slots of ``semantic_features``' 48-token budget, keeping body words out.
+    indexed = list(semantic_features(match_text(content)).items())
     conn.executemany(
         "INSERT INTO memory_features(memory_id,feature,weight) VALUES(?,?,?)",
         [(memory_id, feature, weight) for feature, weight in indexed],

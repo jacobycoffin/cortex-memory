@@ -72,20 +72,24 @@ class ScaffoldingQueryTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def test_a_template_only_query_earns_no_lexical_or_phrase_match(self) -> None:
+    def test_a_template_only_query_does_not_surface_the_note(self) -> None:
         """The scaffolding words used to score as evidence; they must not any more.
 
-        A one-memory store still surfaces that memory through its semantic features,
-        so this pins the two components the template was inflating rather than the
-        final rank.
+        #236 stopped the read-time matcher crediting the template, which left the
+        semantic half doing the work: the note still reached the top-3 of a
+        scaffolding-only query through its stored features. Since #237 those features
+        are built from ``match_text`` too, so the note has nothing left to be found
+        by - and if a query ever does reach it, neither component the template was
+        inflating may be credited.
         """
         vault_id, _ = self.store.add_memory(VAULT_NOTE, kind="semantic", confidence=0.9, importance=0.6)
         results = MemoryRetriever(self.store, threshold=0.0).search(
             "vault note path section", limit=3
         )
-        scored = next(result for result in results if result.memory["id"] == vault_id)
-        self.assertEqual(scored.components["phrase"], 0.0)
-        self.assertLess(scored.components["lexical"], 0.05)
+        self.assertNotIn(vault_id, {result.memory["id"] for result in results})
+        for scored in results:
+            self.assertEqual(scored.components["phrase"], 0.0)
+            self.assertLess(scored.components["lexical"], 0.05)
 
     def test_the_body_still_answers_a_real_question(self) -> None:
         vault_id, _ = self.store.add_memory(VAULT_NOTE, kind="semantic", confidence=0.9, importance=0.6)
