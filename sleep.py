@@ -45,6 +45,7 @@ class SleepConfig:
     decay_after_days: int = 120
     cold_after_days: int = 90
     archive_after_days: int = 180
+    max_proposal_age_days: int = 60
     reflection_token_budget: int = 0
     reflection_endpoint: str | None = None
     reflection_model: str | None = None
@@ -64,6 +65,8 @@ class SleepConfig:
             raise ValueError("replay threshold must be between 0.05 and 1.0")
         if self.decay_after_days < 30:
             raise ValueError("edge decay cannot begin before 30 days")
+        if not 1 <= self.max_proposal_age_days <= 365:
+            raise ValueError("max proposal age must be between 1 and 365 days")
         if self.reflection_token_budget < 0 or self.reflection_token_budget > 100_000:
             raise ValueError("reflection token budget must be between 0 and 100000")
 
@@ -140,6 +143,7 @@ def run_sleep(
         "usage_tasks_replayed": 0,
         "evidence_added": 0,
         "association_proposals": 0,
+        "proposals_expired": 0,
         "interference_proposals": 0,
         "edge_decay_proposals": 0,
         "lifecycle_candidates": 0,
@@ -182,6 +186,9 @@ def run_sleep(
             progress=41,
             message="Checking which memory connections have enough independent support.",
         )
+        report["proposals_expired"] = expire_stale_proposals(
+            store, max_age_days=config.max_proposal_age_days
+        )["expired"]
         associations = _propose_associations(store, run_id, config)
         report["association_proposals"] = associations["proposals"]
         report["applied_changes"] += associations["applied"]
@@ -537,6 +544,170 @@ def _insert_evidence(
         return int(result.rowcount > 0)
 
 
+_EXPIRY_REASONS = (
+    "dangling_endpoint",
+    "endpoint_inactive",
+    "already_linked",
+    "stale_undecided",
+)
+_EXPIRY_SELECT = """
+    SELECT p.proposal_id,p.run_id,p.kind,p.src_id,p.dst_id,p.score,p.evidence_count,
+           p.created_at,p.details_json,
+           s.id AS src_exists,s.state AS src_state,
+           d.id AS dst_exists,d.state AS dst_state
+      FROM sleep_proposals p
+      LEFT JOIN memories s ON s.id=p.src_id
+      LEFT JOIN memories d ON d.id=p.dst_id
+     WHERE p.status='proposed'
+     ORDER BY p.created_at
+"""
+
+
+def _expiry_reason(conn: Any, row: Any, cutoff: str) -> str | None:
+    """Why a proposed row can never become a useful decision, or None if it still can.
+
+    Order matters: a missing endpoint outranks a moved one, and a pair that already has an
+    edge outranks mere age because no amount of waiting makes that proposal actionable.
+    """
+    if (row["src_id"] is not None and row["src_exists"] is None) or (
+        row["dst_id"] is not None and row["dst_exists"] is None
+    ):
+        return "dangling_endpoint"
+    if (row["src_id"] is not None and row["src_state"] not in ("active", "cold")) or (
+        row["dst_id"] is not None and row["dst_state"] not in ("active", "cold")
+    ):
+        return "endpoint_inactive"
+    # Only connection proposals are made redundant by an edge. A decay proposal is *about* an
+    # edge and a lifecycle proposal names a memory that is the subject, not an endpoint.
+    if (
+        row["kind"] in ("association", "association_reinforcement")
+        and row["src_id"] is not None
+        and row["dst_id"] is not None
+    ):
+        linked = conn.execute(
+            """SELECT 1 FROM edges
+                WHERE (src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?) LIMIT 1""",
+            (row["src_id"], row["dst_id"], row["dst_id"], row["src_id"]),
+        ).fetchone()
+        if linked is not None:
+            return "already_linked"
+    if str(row["created_at"] or "") <= cutoff:
+        return "stale_undecided"
+    return None
+
+
+def _expiry_text(reason: str, row: Any, max_age_days: float) -> str:
+    if reason == "dangling_endpoint":
+        return "Endpoint memory no longer exists; the proposal cannot be actioned."
+    if reason == "endpoint_inactive":
+        return (
+            "An endpoint memory has left active/cold ("
+            f"{row['src_state'] or 'missing'} / {row['dst_state'] or 'missing'}); "
+            "the proposal can no longer be applied."
+        )
+    if reason == "already_linked":
+        return "The pair already has an edge; approving this proposal would only duplicate it."
+    return (
+        f"Undecided for more than {max_age_days:g} days "
+        f"(created {row['created_at']})."
+    )
+
+
+def expire_stale_proposals(
+    store: CortexStore,
+    *,
+    max_age_days: float = 60.0,
+    actor: str = "sleep-retention",
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Item 239: drain the review queue of rows that can no longer become a useful decision.
+
+    Every expired row keeps its rationale and evidence and gets a receipt in
+    ``operator_review_decisions`` (``action='expire'``, prior state in ``prior_json``);
+    :meth:`CortexStore.undo_review_decision` on that receipt restores ``status='proposed'``.
+    Nothing is deleted. Idempotent: a second call finds only what is still salvageable.
+    """
+    stamp = now or utc_now()
+    age_cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=float(max_age_days))
+    ).isoformat(timespec="milliseconds")
+    if now:
+        try:
+            age_cutoff = (
+                datetime.fromisoformat(now.replace("Z", "+00:00")) - timedelta(days=float(max_age_days))
+            ).isoformat(timespec="milliseconds")
+        except ValueError:
+            pass
+    by_reason = {reason: 0 for reason in _EXPIRY_REASONS}
+    expired = 0
+    with store._lock:
+        rows = store._conn.execute(_EXPIRY_SELECT).fetchall()
+    targets: list[tuple[Any, str]] = []
+    with store._lock:
+        for row in rows:
+            reason = _expiry_reason(store._conn, row, age_cutoff)
+            if reason is not None:
+                targets.append((row, reason))
+    if targets:
+        with store.transaction() as conn:
+            for row, reason in targets:
+                try:
+                    prior_details = json.loads(str(row["details_json"] or "{}"))
+                except (TypeError, ValueError):
+                    prior_details = {}
+                conn.execute(
+                    """INSERT INTO operator_review_decisions(
+                       review_id,item_type,item_key,proposal_id,src_id,dst_id,
+                       action,reason_code,reason_text,prior_json,effect_json,
+                       decision_scope,actor,created_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        str(uuid.uuid4()),
+                        "sleep_proposal",
+                        str(row["proposal_id"]),
+                        str(row["proposal_id"]),
+                        row["src_id"],
+                        row["dst_id"],
+                        "expire",
+                        reason,
+                        _expiry_text(reason, row, float(max_age_days)),
+                        json.dumps(
+                            {
+                                "status": "proposed",
+                                "kind": row["kind"],
+                                "run_id": row["run_id"],
+                                "score": row["score"],
+                                "evidence_count": row["evidence_count"],
+                                "created_at": row["created_at"],
+                                "details": prior_details,
+                            },
+                            sort_keys=True,
+                        ),
+                        json.dumps({"status": "expired"}, sort_keys=True),
+                        "item_only",
+                        normalize_text(str(actor or "sleep-retention"))[:80],
+                        stamp,
+                    ),
+                )
+                changed = conn.execute(
+                    """UPDATE sleep_proposals SET status='expired'
+                        WHERE proposal_id=? AND status='proposed'""",
+                    (str(row["proposal_id"]),),
+                ).rowcount
+                if int(changed or 0) != 1:
+                    raise RuntimeError(
+                        f"proposal {row['proposal_id']} did not transition cleanly"
+                    )
+                by_reason[reason] += 1
+                expired += 1
+    return {
+        "proposed": len(rows),
+        "expired": expired,
+        "by_reason": by_reason,
+        "remaining": len(rows) - expired,
+    }
+
+
 def _propose_associations(store: CortexStore, run_id: str, config: SleepConfig) -> dict[str, int]:
     with store._lock:
         rows = store._conn.execute(
@@ -557,6 +728,7 @@ def _propose_associations(store: CortexStore, run_id: str, config: SleepConfig) 
         ).fetchall()
     proposed = 0
     applied = 0
+    skipped_already_linked = 0
     for row in rows:
         src_id, dst_id = str(row["src_id"]), str(row["dst_id"])
         evidence_count = int(row["evidence_count"])
@@ -600,17 +772,22 @@ def _propose_associations(store: CortexStore, run_id: str, config: SleepConfig) 
                      AND status IN ('proposed','expired','operator_denied','policy_filtered')""",
                 (src_id, dst_id),
             ).fetchone()["n"]
-            existing = store._conn.execute(
-                """SELECT * FROM edges WHERE src_id=? AND dst_id=?
-                   AND relation IN ('related','co_used','co_observed','sleep_replay')
-                   ORDER BY weight DESC LIMIT 1""",
-                (src_id, dst_id),
+            # Item 239: a pair that already has an edge, in either direction and of any
+            # relation, is not a new connection. Proposing it anyway filled the review queue
+            # with rows whose only outcome was a second edge between an already-linked pair.
+            linked = store._conn.execute(
+                """SELECT 1 FROM edges
+                   WHERE (src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?) LIMIT 1""",
+                (src_id, dst_id, dst_id, src_id),
             ).fetchone()
+        if linked is not None:
+            skipped_already_linked += 1
+            continue
         if config.mode == "shadow" and prior_shadow is not None and int(prior_shadow) >= evidence_count:
             continue
         if config.mode == "apply" and prior_applied is not None and int(prior_applied) >= evidence_count:
             continue
-        kind = "association_reinforcement" if existing else "association"
+        kind = "association"
         rationale = (
             f"The pair has {helpful_witnesses} helpful co-use and {episode_witnesses} episode "
             f"witnesses ({int(row['witnesses'])} independent total); "
@@ -645,7 +822,11 @@ def _propose_associations(store: CortexStore, run_id: str, config: SleepConfig) 
         if config.mode == "apply" and helpful_witnesses >= required_witnesses:
             _apply_association(store, run_id, proposal_id, src_id, dst_id, evidence_count)
             applied += 1
-    return {"proposals": proposed, "applied": applied}
+    return {
+        "proposals": proposed,
+        "applied": applied,
+        "skipped_already_linked": skipped_already_linked,
+    }
 
 
 def _apply_association(
