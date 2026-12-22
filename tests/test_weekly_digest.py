@@ -306,5 +306,56 @@ class StoreTests(unittest.TestCase):
         self.assertIn("action", payload)
 
 
+    # -- item 240: a loud sweep night is named in the digest ---------------------------------
+    def sweep_run(self, run_id: str, moved: int, *, days_ago: int = 2,
+                  cold_after_days: int | None = 90) -> None:
+        stamp = (NOW - timedelta(days=days_ago)).isoformat()
+        report = json.dumps({"cold_after_days": cold_after_days} if cold_after_days else {})
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO sleep_runs(run_id, mode, status, cutoff_at, started_at, "
+                "completed_at, applied_changes, report_json) VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, "apply", "completed", stamp, stamp, stamp, moved, report),
+            )
+            for index in range(moved):
+                memory_id = self.memory(f"swept fact {index}")
+                conn.execute(
+                    "INSERT INTO sleep_state_changes(run_id, memory_id, prior_state, "
+                    "next_state, created_at) VALUES(?,?,?,?,?)",
+                    (run_id, memory_id, "active", "cold", stamp),
+                )
+
+    def test_a_night_moving_more_than_fifty_actives_is_named(self) -> None:
+        self.sweep_run("b91c071b-2ea4-4d89-b105-da37951ee2e7", 51)
+        described = wd.digest(self.store, days=7, now=NOW)
+        notes = [note for note in described.notes if "lifecycle sweep" in note]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("run b91c071b", notes[0])
+        self.assertIn("moved 51 active memories to cold", notes[0])
+        self.assertIn("cold_after_days=90", notes[0])
+        self.assertTrue(any("lifecycle sweep" in line for line in described.render()))
+
+    def test_fifty_moves_in_one_night_is_not_loud(self) -> None:
+        self.sweep_run("abcdef0123456789", 50)
+        described = wd.digest(self.store, days=7, now=NOW)
+        self.assertFalse([note for note in described.notes if "lifecycle sweep" in note])
+
+    def test_many_loud_nights_name_three_then_count_the_rest(self) -> None:
+        for index in range(5):
+            self.sweep_run(f"run{index:05d}", 60 + index, days_ago=index + 1)
+        described = wd.digest(self.store, days=7, now=NOW)
+        notes = [note for note in described.notes if "lifecycle sweep" in note]
+        self.assertEqual(len(notes), 4)
+        self.assertIn("2 more night(s)", notes[-1])
+
+    def test_a_run_without_a_recorded_window_still_names_the_moves(self) -> None:
+        self.sweep_run("abcdef0123456789", 80, cold_after_days=None)
+        described = wd.digest(self.store, days=7, now=NOW)
+        notes = [note for note in described.notes if "lifecycle sweep" in note]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("moved 80 active memories to cold", notes[0])
+        self.assertNotIn("cold_after_days", notes[0])
+
+
 if __name__ == "__main__":
     unittest.main()
