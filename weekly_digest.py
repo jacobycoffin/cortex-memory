@@ -37,6 +37,8 @@ always prints the same winner.
 
 from __future__ import annotations
 
+import json
+
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -50,6 +52,8 @@ ABSTENTION_LIMIT = 0.10        # one turn in ten with nothing to offer is a reca
 LATENCY_LIMIT_MS = 150.0       # the pre-turn deadline the hook contract already promises
 IMPORT_LIMIT = 0.90            # one source making nine in ten writes is an importer, not a memory
 CORRECTION_FLOOR = 1.0         # at least one correction per 1,000 writes
+LOUD_NIGHT_MOVES = 50          # item 240: one night moving more than this many actives is a sweep, not drift
+LOUD_NIGHT_LINES = 3           # the digest names the three largest, then counts the rest
 
 
 def _now() -> datetime:
@@ -425,6 +429,47 @@ def _maintenance(store: Any, start: datetime, end: datetime, window: str
     return section, lifecycle, dry_share
 
 
+def _loud_nights(store: Any, start: datetime, end: datetime) -> tuple[list[str], bool]:
+    """Item 240: name the nights where one sleep run moved more than LOUD_NIGHT_MOVES actives.
+
+    The lifecycle section counts stock by target state over the week; it cannot say that 121 of
+    those moves happened in a single apply run. This reads the run's own bookkeeping
+    (sleep_state_changes joined to sleep_runs) and returns one line per loud night, plus a flag
+    when the tables could not be read at all (unavailable is not zero).
+    """
+    rows = _rows(store,
+                 "SELECT substr(c.run_id,1,8) AS run, r.started_at AS started_at, "
+                 "       r.report_json AS report_json, COUNT(*) AS moved "
+                 "FROM sleep_state_changes c JOIN sleep_runs r ON r.run_id = c.run_id "
+                 "WHERE c.prior_state = 'active' AND c.next_state = 'cold' "
+                 "  AND c.created_at >= ? AND c.created_at <= ? "
+                 "GROUP BY c.run_id HAVING COUNT(*) > ? ORDER BY moved DESC, c.run_id",
+                 (start.isoformat(), end.isoformat(), LOUD_NIGHT_MOVES))
+    if rows is None:
+        return [], True
+    lines: list[str] = []
+    for row in rows:
+        run = str(row["run"] or "")
+        day = str(row["started_at"] or "")[:10]
+        moved = int(row["moved"] or 0)
+        window = ""
+        try:
+            report = json.loads(str(row["report_json"] or "{}"))
+            if isinstance(report, dict) and report.get("cold_after_days") is not None:
+                window = f", cold_after_days={int(report['cold_after_days'])}"
+        except (TypeError, ValueError):
+            window = ""
+        lines.append(f"lifecycle sweep: run {run} moved {moved} active memories to cold on {day} "
+                     f"(more than {LOUD_NIGHT_MOVES} in one night{window})")
+    if len(lines) > LOUD_NIGHT_LINES:
+        rest = len(lines) - LOUD_NIGHT_LINES
+        lines = lines[:LOUD_NIGHT_LINES] + [
+            f"lifecycle sweep: {rest} more night(s) moved more than {LOUD_NIGHT_MOVES} actives "
+            f"to cold in this window"
+        ]
+    return lines, False
+
+
 def _issues(writes: Section, corrections: Section, use: Section, runs: Section,
             maintenance: Section, p50: float, abstained: int, dry_share: float,
             window: str) -> list[Issue]:
@@ -530,6 +575,11 @@ def digest(store: Any, *, days: int = DEFAULT_DAYS, now: datetime | None = None)
         )
     if entities.unavailable:
         described.notes.append("entity names could not be counted (memories.entities_json)")
+    loud_nights, sweep_unavailable = _loud_nights(store, start, end)
+    described.notes.extend(loud_nights)
+    if sweep_unavailable:
+        described.notes.append("lifecycle sweep attribution unavailable (sleep_state_changes "
+                               "could not be read)")
     described.notes.append("counts come from the table named beside each figure, over the same "
                            "window; an unreadable table says unavailable, never zero")
     return described
