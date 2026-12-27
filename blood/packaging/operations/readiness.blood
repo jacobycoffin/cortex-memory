@@ -1,0 +1,39 @@
+namespace operations
+
+// Check the actual responses from the empty-store CLI and stdio exchange.
+// Inspect fields inside the correct envelope, never trust text in a message.
+fn raw_field(node:std.json.DocNode,key:str) -> str {
+    let .Some(value)=node.get(key) else { return "" }
+    try { std.text.from_utf8(std.slice.to_vec(value.raw_bytes()))? } catch { std.Malformed { .. } => "" }
+}
+
+fn readiness(report:str) -> str {
+    let lines=report.trim().split("\n")
+    if lines.len()!=5 { return "" }
+    for i in 0..lines.len() {
+        let doc=std.json.Doc.parse(lines[i]) catch { std.json.Bad { .. } => { return "" } }
+        let root=doc.root()
+        if !root.is_object() { return "" }
+        if i==0 {
+            let .Some(health)=root.get("health") else { return "" }
+            if raw_field(health,"readable")!="true" || raw_field(health,"store_schema_version")!="\"34\"" { return "" }
+        } else if i==1 {
+            if raw_field(root,"ok")!="true" { return "" }
+        } else {
+            let id=i-1
+            if root.get("error").is_some() || raw_field(root,"jsonrpc")!="\"2.0\"" || raw_field(root,"id")!="$id" { return "" }
+            let .Some(result)=root.get("result") else { return "" }
+            if i==2 {
+                let .Some(server)=result.get("serverInfo") else { return "" }
+                if raw_field(server,"name")!="\"cortex\"" { return "" }
+            } else if i==3 {
+                let tools=raw_field(result,"tools")
+                if !tools.starts_with("[") || tools.split("\"name\":").len()!=4 { return "" }
+                for tool in ["memory_search","context_brief","stats"] {
+                    if !tools.contains("\"name\":\"$tool\"") { return "" }
+                }
+            } else if raw_field(result,"isError")!="false" || !raw_field(result,"content").starts_with("[{") { return "" }
+        }
+    }
+    "{\"offline_ready\":true,\"writes\":false,\"cloud\":false,\"provider_switched\":false}\n"
+}

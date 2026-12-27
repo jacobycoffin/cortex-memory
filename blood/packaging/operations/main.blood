@@ -1,0 +1,70 @@
+namespace operations
+
+// Paths are interpolated in JSON, systemd and launchd. Allow only their
+// common literal subset. The filesystem owner and symlink checks live in sh.
+fn literal(root:str) -> bool {
+    if !root.starts_with("/") || root.ends_with("/") || root.len()>650 { return false }
+    for part in root.split("/") {
+        if part==".." || part=="." { return false }
+    }
+    for i in 0..root.len() {
+        let c=root.byte(i)
+        if !(c>=65 && c<=90 || c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==46 || c==47 || c==95) { return false }
+    }
+    !root.contains("//")
+}
+
+fn render(root:str,file:str) -> str {
+    if !literal(root) { return "" }
+    let bin="$root/current/cortex-bin"
+    let db="$root/cortex.db"
+    if file=="headless.json" || file=="hermes.json" {
+        let server="{\"command\":\"/usr/bin/env\",\"args\":[\"-i\",\"PATH=/usr/bin:/bin\",\"$bin\",\"--mcp\",\"--db\",\"$db\"]}"
+        if file=="hermes.json" { return "{\"mcp_servers\":{\"cortex_blood\":$server}}\n" }
+        return "{\"mcpServers\":{\"cortex_blood\":$server}}\n"
+    }
+    let names:Vec<str>=["status","vault-index","sleep","auto-judge","dashboard","serve"]
+    for name in names {
+        let base="cortex-$name"
+        let web=name=="dashboard" || name=="serve"
+        let port=if name=="serve" { "8090" } else { "8100" }
+        let command=if web { "$root/current/view.sh $root $port" }
+            else if name=="sleep" { "$bin --db $db sleep --mode shadow --reflection-token-budget 0" }
+            else if name=="vault-index" { "$bin --db $db vault-index $root/vault" }
+            else if name=="auto-judge" { "$bin --db $db auto-judge --quiet" }
+            else { "$bin --db $db status --json" }
+        let run="/usr/bin/env -i PATH=/usr/bin:/bin CORTEX_AUTO_JUDGE_ENABLED=0 CORTEX_JEV_ENABLED=0 $command"
+        if file=="$base.service" {
+            let options=if web { "Type=simple\nRestart=on-failure\nRestartSec=5\n" }
+                else if name=="sleep" { "Type=oneshot\nNice=15\nTimeoutStartSec=2h\n" }
+                else { "Type=oneshot\nNice=10\nTimeoutStartSec=12m\n" }
+            let families=if web { "AF_UNIX AF_INET" } else { "AF_UNIX" }
+            return "[Unit]\nDescription=Cortex Blood $name\nConditionPathExists=$db\n\n[Service]\n${options}ExecStart=$run\nUMask=0077\nStandardOutput=null\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths=$root\nLockPersonality=true\nRestrictSUIDSGID=true\nRestrictAddressFamilies=$families\n"
+        }
+        if file=="$base.timer" && !web {
+            let when=if name=="sleep" { "OnCalendar=*-*-* 03:00:00\nRandomizedDelaySec=2h\nAccuracySec=1m" }
+                else if name=="auto-judge" { "OnCalendar=*:0/5\nAccuracySec=30s" }
+                else { "OnBootSec=5m\nOnUnitActiveSec=15m\nRandomizedDelaySec=60" }
+            return "[Unit]\nDescription=Cortex Blood $name schedule\n\n[Timer]\n$when\nPersistent=true\nUnit=$base.service\n\n[Install]\nWantedBy=timers.target\n"
+        }
+        if file=="$base.plist" {
+            let schedule=if web { "<key>RunAtLoad</key><true/>" }
+                else if name=="sleep" { "<key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>" }
+                else if name=="auto-judge" { "<key>StartInterval</key><integer>300</integer>" }
+                else { "<key>StartInterval</key><integer>900</integer>" }
+            let argv=""
+            for arg in run.split(" ") { argv.push("<string>$arg</string>") }
+            return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>local.cortex.blood.$name</string><key>ProgramArguments</key><array>$argv</array><key>Umask</key><integer>63</integer>$schedule</dict></plist>\n"
+        }
+    }
+    ""
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let args=std.os.args()
+    let out=""
+    if args.len()==3 && args[0]=="render" { out=render(args[1],args[2]) }
+    if args.len()==2 && args[0]=="probe" { out=readiness(std.sys.Fs.read_text(args[1])?) }
+    if out.is_empty() { provide { std.os.Libc } { std.os.exit(2) }; return }
+    std.sys.Stdio.write_out(out)?
+}
