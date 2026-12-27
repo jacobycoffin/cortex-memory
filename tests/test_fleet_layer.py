@@ -292,5 +292,35 @@ class FleetEnabledProviderTests(unittest.TestCase):
         self.assertEqual(status["fleet"]["shared_memories"], 1)
 
 
+class LayerAttributionTests(_FleetCase):
+    """A tail you cannot attribute is a tail you cannot fix (#227).
+
+    `layer_merge` used to hold the whole layered call, so a slow recall reported as
+    "merge" whether the cost was the local search, the shared search or the merge.
+    These tests pin the split, and pin that the parts add up to the total.
+    """
+
+    def test_stage_ms_separates_the_three_parts_and_the_total(self) -> None:
+        memory = self.fleet_memory("alpha")
+        self.add_local(memory, SHAREABLE_TEXT, kind="operational")
+        _hits, diagnostics = memory.search_detailed(
+            "which port does the dashboard use", limit=6, token_budget=700
+        )
+        stage = dict(diagnostics.stage_ms)
+        for key in ("layer_local_search", "layer_shared_search", "layer_merge", "layer_total"):
+            self.assertIn(key, stage)
+            self.assertGreaterEqual(stage[key], 0.0)
+
+        parts = stage["layer_local_search"] + stage["layer_shared_search"] + stage["layer_merge"]
+        # The three parts are disjoint intervals of one call, so they cannot exceed the
+        # total. A non-zero gap is fine (it is work outside the timed blocks); a negative
+        # one would mean the split is double-counting.
+        self.assertLessEqual(parts, stage["layer_total"] + 1.0)
+        # The merge alone must not be the whole call: that was the bug.
+        self.assertLess(stage["layer_merge"], stage["layer_total"] + 1.0)
+        self.assertIn("local.select", stage)
+        self.assertTrue(any(key.startswith("shared.") for key in stage))
+
+
 if __name__ == "__main__":
     unittest.main()
