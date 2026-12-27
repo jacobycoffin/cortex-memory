@@ -143,6 +143,12 @@ def run_sleep(
         "interference_proposals": 0,
         "edge_decay_proposals": 0,
         "lifecycle_candidates": 0,
+        # Item 240: an apply sweep must name the window it used and the state each memory
+        # moved to, so the snapshot can attribute a flow instead of showing only the stock.
+        "cold_after_days": config.cold_after_days,
+        "archive_after_days": config.archive_after_days,
+        "lifecycle_applied": 0,
+        "lifecycle_applied_by_state": {},
         "consolidation_candidates": 0,
         "dependency_candidates": 0,
         "context_review_candidates": 0,
@@ -220,7 +226,10 @@ def run_sleep(
             allow_prior_shadow=config.mode == "apply",
         )
         if config.mode == "apply":
-            report["applied_changes"] += _apply_lifecycle(store, run_id, lifecycle)
+            applied_lifecycle = _apply_lifecycle(store, run_id, lifecycle)
+            report["lifecycle_applied"] = int(applied_lifecycle["applied"])
+            report["lifecycle_applied_by_state"] = dict(applied_lifecycle["by_state"])
+            report["applied_changes"] += int(applied_lifecycle["applied"])
 
         _notify_progress(
             progress_callback,
@@ -882,8 +891,15 @@ def _record_lifecycle_proposals(
             )
 
 
-def _apply_lifecycle(store: CortexStore, run_id: str, preview: dict[str, Any]) -> int:
+def _apply_lifecycle(store: CortexStore, run_id: str, preview: dict[str, Any]) -> dict[str, Any]:
+    """Apply the previewed moves and report them by target state (item 240).
+
+    The caller needs the split, not just the total: a run that cools 121 memories and a run
+    that archives 121 are different events, and the snapshot must be able to say which.
+    """
+
     applied = 0
+    by_state: dict[str, int] = {}
     for next_state, memory_ids in preview["memory_ids"].items():
         for memory_id in memory_ids:
             with store.transaction() as conn:
@@ -920,7 +936,8 @@ def _apply_lifecycle(store: CortexStore, run_id: str, preview: dict[str, Any]) -
                     (run_id, memory_id),
                 )
             applied += 1
-    return applied
+            by_state[str(next_state)] = by_state.get(str(next_state), 0) + 1
+    return {"applied": applied, "by_state": by_state}
 
 
 def _record_consolidation_proposals(store: CortexStore, run_id: str, preview: dict[str, Any]) -> None:
