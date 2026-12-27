@@ -1,0 +1,45 @@
+namespace prefprobe
+
+// Enumerate every binary task x project truth table. Mask the target before
+// constructing history. The fixed short comparator receives the identical mask.
+test "mixed contexts at identical coverage including unseen interactions" {
+    let hits:u64=0
+    let misses:u64=0
+    let abstained:u64=0
+    let baseline:u64=0
+    let interaction_errors:u64=0
+    for mask in 0..16 {
+        for target in 1..5 {
+            let rows:Vec<Event>=[]
+            let bits=mask
+            let truth:u64=0
+            let detailed:u64=0
+            for key in 1..5 {
+                let value=1+bits%2
+                detailed+=bits%2
+                bits=bits/2
+                if key==target { truth=value }
+                else {
+                    for j in 1..7 {
+                        rows.push(Event {scope:1,task:key,episode:key*10+j,rev:1,value:value,explicit:false})
+                    }
+                }
+            }
+            let choice=predict(rows,1,1,target,true)
+            if choice==0 { abstained+=1 }
+            else {
+                if truth==1 { baseline+=1 }
+                if choice==truth { hits+=1 }
+                else {
+                    misses+=1
+                    if detailed%2==1 { interaction_errors+=1 }
+                }
+            }
+        }
+    }
+    assert hits==16
+    assert misses==16
+    assert interaction_errors==16
+    assert abstained==32
+    assert baseline==16
+}

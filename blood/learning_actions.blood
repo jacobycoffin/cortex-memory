@@ -1,0 +1,114 @@
+namespace cortex
+
+fn learning_action(op:str) -> bool {
+    op=="self-correct" || op=="undo-correction" || op=="dispute-open" || op=="dispute-win" || op=="dispute-close" || op=="dispute-undo" || op=="record-polarity" || op=="record-strength" || op=="log-abstention"
+}
+
+// All changes share the operator transaction. No inferred targets, protected
+// rows, cross-project edits, revoked memberships or hidden supersession chains.
+fn learning_tx(db:u64,op:str,uid:str,payload:str) -> bool needs { SQLite,CueRegex } {
+    if !safe_field(uid) || uid.len()>128 || !safe_field(payload) || payload.len()>240 { return false }
+    let guard="source_type='blood_local' AND approval_state='unreviewed' AND pinned=0 AND protected=0 AND scope_json='{}' AND context_mode='standalone' AND valid_to IS NULL AND valid_from IS NULL AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=memories.id AND rm.eligibility='primary' AND rm.revoked_at IS NULL AND rs.status='active')"
+    let holds=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
+    if holds<0 { return false }
+    if holds>0 { guard.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)") }
+    let now="strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    let state=if op=="undo-correction" { "superseded" } else { "active" }
+    if select_rows(db,"SELECT count(*) FROM memories WHERE id=?1 AND state='$state' AND $guard",uid,true)!="[1]" { return false }
+    if op=="log-abstention" { return abstention_tx(db,uid,payload) }
+    if op=="record-polarity" || op=="record-strength" {
+        if payload!="manual" { return false }
+        let rows=select_rows(db,"SELECT json_quote(content) FROM memories WHERE id=?1 AND length(content)<=8192",uid,true)
+        let texts=try { std.json.decode<Vec<str>>(rows)? } catch { std.json.Bad { .. } => return false }
+        if texts.len()!=1 { return false }
+        if op=="record-polarity" { return polarity_tx(db,uid,texts[0]) }
+        let verdict=preference_check(texts[0])
+        if verdict.is_empty() || !exec_sql(db,"CREATE TABLE IF NOT EXISTS preference_strength(memory_id TEXT PRIMARY KEY,strength TEXT NOT NULL,signals TEXT,created_at TEXT NOT NULL)") { return false }
+        let data:Vec<str>=[uid.clone(),verdict]
+        return write_step(db,"INSERT INTO preference_strength VALUES(?1->>0,(?1->>1)->0->>'strength',(SELECT coalesce(group_concat(value,', '),'') FROM json_each((?1->>1)->0->'signals') WHERE key<5),$now) ON CONFLICT(memory_id) DO UPDATE SET strength=excluded.strength,signals=excluded.signals",std.json.encode(data))
+    }
+    if op=="self-correct" || op=="undo-correction" { return correction_action(db,uid,payload,guard,now,op=="undo-correction") }
+    if uid==payload || select_rows(db,"SELECT count(*) FROM memories WHERE id=?1 AND state='active' AND $guard",payload,true)!="[1]" { return false }
+    let ids:Vec<str>=[uid.clone(),payload.clone()]
+    let pair=std.json.encode(ids)
+    let match_pair="left_id=min(?1->>0,?1->>1) AND right_id=max(?1->>0,?1->>1)"
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS disputes(left_id TEXT NOT NULL,right_id TEXT NOT NULL,reason TEXT,created_at TEXT NOT NULL,resolved_at TEXT,winner_id TEXT,PRIMARY KEY(left_id,right_id))") { return false }
+    if op=="dispute-undo" {
+        if !write_step(db,"UPDATE disputes SET resolved_at=NULL,winner_id=NULL WHERE $match_pair AND winner_id=(?1->>0) AND reason='blood operator' AND resolved_at IS NOT NULL",pair) || scalar(db,"SELECT changes()")!=1 { return false }
+        return write_step(db,"UPDATE memories SET supersedes_id=NULL WHERE id=(?1->>0) AND supersedes_id=(?1->>1) AND NOT EXISTS(SELECT 1 FROM memories WHERE supersedes_id=(?1->>0))",pair) && scalar(db,"SELECT changes()")==1
+    }
+    if op=="dispute-open" {
+        return write_step(db,"INSERT INTO disputes(left_id,right_id,reason,created_at) VALUES(min(?1->>0,?1->>1),max(?1->>0,?1->>1),'blood operator',$now) ON CONFLICT(left_id,right_id) DO UPDATE SET created_at=excluded.created_at WHERE resolved_at IS NULL",pair) && scalar(db,"SELECT changes()")==1
+    }
+    let winner=if op=="dispute-win" { "(?1->>0)" } else { "NULL" }
+    if !write_step(db,"UPDATE disputes SET resolved_at=$now,winner_id=$winner WHERE $match_pair AND resolved_at IS NULL AND reason='blood operator'",pair) || scalar(db,"SELECT changes()")!=1 { return false }
+    if op=="dispute-close" { return true }
+    write_step(db,"UPDATE memories SET supersedes_id=(?1->>1) WHERE id=(?1->>0) AND NOT EXISTS(SELECT 1 FROM memories WHERE supersedes_id IN (SELECT value FROM json_each(?1)) OR (id IN (SELECT value FROM json_each(?1)) AND supersedes_id IS NOT NULL))",pair) && scalar(db,"SELECT changes()")==1 && dirty_tx(db,payload,"dispute resolved")
+}
+
+priv fn strong_marker(text:str) -> Vec<str> needs { CueRegex } {
+    let patterns:Vec<str>=[r#"()\b(i meant)\b"#,r#"()\b(correction[[:space:]]*[:,])"#,r#"()\b(scratch that)\b"#,
+        r#"()\b(that'?s (wrong|incorrect|not right))\b"#,r#"()\b(i was wrong)\b"#,r#"()^(no[[:space:]]*[,!.:-])"#,
+        r#"()([.!?][[:space:]]+no[[:space:]]*[,!.:-])"#,r#"()\b(no,? (it'?s|that'?s))\b"#,
+        r#"()\b(not[[:space:]]+[^[:space:]]+([[:space:]]+[^[:space:]]+){0,4},[[:space:]]+but)\b"#,r#"()\b(actually,? no)\b"#]
+    for pattern in patterns {
+        let span=spans_for(text,pattern)
+        if span.len()>=2 {
+            let start=span[1]
+            while start<text.len() && " ,.;:-".contains(cut_text(text,start,start+1)) { start+=1 }
+            if start==text.len() { return [] }
+            return [cut_text(text,span[0],span[1]),cut_text(text,start,text.len())]
+        }
+    }
+    []
+}
+
+priv fn correction_action(db:u64,old:str,payload:str,guard:str,now:str,undo:bool) -> bool needs { SQLite,CueRegex } {
+    let fresh=payload.clone()
+    let marker=""
+    if !undo {
+        if body_hash(payload,false).is_empty() { return false }
+        let parts=strong_marker(compact_query(payload))
+        if parts.len()!=2 || credential(parts[1]) || protected_class(parts[1])!="technical" { return false }
+        marker=parts[0].clone()
+        let keys=select_rows(db,"SELECT json_quote(${storage_uuid()})","",false)
+        let ids=try { std.json.decode<Vec<str>>(keys)? } catch { std.json.Bad { .. } => return false }
+        if ids.len()!=1 { return false }
+        fresh=ids[0].clone()
+        if !change_tx(db,"remember",fresh,parts[1],"technical") { return false }
+    }
+    let data:Vec<str>=[old.clone(),fresh.clone(),marker]
+    let arg=std.json.encode(data)
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS self_corrections(correction_id TEXT PRIMARY KEY,memory_id TEXT NOT NULL,superseded_id TEXT,statement TEXT NOT NULL,marker TEXT NOT NULL,created_at TEXT NOT NULL,reverted_at TEXT);
+        CREATE TABLE IF NOT EXISTS belief_chain(step_id TEXT PRIMARY KEY,memory_id TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '',source_id TEXT NOT NULL DEFAULT '',at TEXT NOT NULL)"#) { return false }
+    let eligible="id=(?1->>1) AND state='active' AND $guard AND NOT EXISTS(SELECT 1 FROM memories WHERE supersedes_id=(?1->>1))"
+    if undo {
+        if !write_step(db,"UPDATE self_corrections SET reverted_at=$now WHERE superseded_id=(?1->>0) AND memory_id=(?1->>1) AND reverted_at IS NULL AND EXISTS(SELECT 1 FROM memories WHERE $eligible AND supersedes_id=(?1->>0) AND content=self_corrections.statement AND updated_at=self_corrections.created_at) AND NOT EXISTS(SELECT 1 FROM memories WHERE supersedes_id=(?1->>0) AND id<>(?1->>1))",arg) || scalar(db,"SELECT changes()")!=1 { return false }
+        if !write_step(db,"UPDATE memories SET state='superseded',supersedes_id=NULL,updated_at=$now WHERE id=?1",fresh) || !version_tx(db,fresh,"undo correction",false) { return false }
+    } else {
+        if !write_step(db,"UPDATE memories SET kind='correction',source_category='USER_CORRECTION',supersedes_id=(?1->>0) WHERE $eligible AND supersedes_id IS NULL AND NOT EXISTS(SELECT 1 FROM memories WHERE supersedes_id=(?1->>0))",arg) || scalar(db,"SELECT changes()")!=1 { return false }
+        if !write_step(db,"INSERT INTO self_corrections SELECT lower(hex(randomblob(6))),id,supersedes_id,content,(?1->>2),updated_at,NULL FROM memories WHERE id=(?1->>1)",arg) || scalar(db,"SELECT changes()")!=1 { return false }
+        if !write_step(db,"INSERT INTO belief_chain(step_id,memory_id,kind,source_id,at) VALUES(lower(hex(randomblob(8))),?1->>1,'corrected',?1->>0,$now),(lower(hex(randomblob(8))),?1->>0,'superseded',?1->>1,$now)",arg) { return false }
+    }
+    let target=if undo { "active" } else { "superseded" }
+    write_step(db,"UPDATE memories SET state='$target',updated_at=$now WHERE id=?1",old) && scalar(db,"SELECT changes()")==1 &&
+        version_tx(db,old,"$target",false) && dirty_tx(db,if undo { fresh } else { old },"evidence changed")
+}
+
+// Record a counterfactual only. No ability to withhold or grade a memory.
+priv fn abstention_tx(db:u64,uid:str,payload:str) -> bool needs { SQLite,CueRegex } {
+    let fields=payload.split(":")
+    if fields.len()!=3 || cue(fields[0],r#"^[a-z0-9_-]{1,80}$"#)!=1 { return false }
+    for i in 1..3 {
+        if cue(fields[i],r#"^(0(\.[0-9]{1,12})?|1(\.0{1,12})?)$"#)!=1 { return false }
+    }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS abstention_ledger(task_id TEXT NOT NULL,session_id TEXT,
+        threshold REAL NOT NULL,top_score REAL NOT NULL,top_memory_id TEXT,would_abstain INTEGER NOT NULL DEFAULT 0,
+        abstained INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,PRIMARY KEY(task_id,threshold))"#) { return false }
+    let data:Vec<str>=[uid.clone(),fields[0].clone(),fields[1].clone(),fields[2].clone()]
+    let sql=r#"INSERT INTO abstention_ledger(task_id,threshold,top_score,top_memory_id,would_abstain,created_at)
+        VALUES(?1->>1,cast(?1->>3 AS REAL),round(?1->>2,6),?1->>0,cast(?1->>2 AS REAL)<cast(?1->>3 AS REAL),datetime('now'))
+        ON CONFLICT(task_id,threshold) DO UPDATE SET top_score=excluded.top_score,would_abstain=excluded.would_abstain,
+        created_at=excluded.created_at WHERE top_memory_id=excluded.top_memory_id AND session_id IS NULL AND abstained=0"#
+    write_step(db,sql,std.json.encode(data)) && scalar(db,"SELECT changes()")==1
+}

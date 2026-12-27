@@ -177,7 +177,7 @@ fn change_tx(db: u64, op: str, uid: str, payload: str, grant: str) -> bool needs
 // opening a transaction, including JSON escapes; no mixed-consent batches.
 priv fn batch_gate(events: Vec<Vec<str>>) -> str needs { CueRegex } {
     if events.len() == 0 || events.len() > 128 { return "error" }
-    let allowed: Vec<str> = ["remember","remember-project","correct","archive","restore","link"]
+    let allowed: Vec<str> = ["remember","remember-project","correct","archive","restore","link","outcome"]
     let invalid = false
     for event in events {
         for part in event { if credential(part) { return "refuse" } }
@@ -198,7 +198,8 @@ priv fn batch_tx(db: u64, events: Vec<Vec<str>>) -> bool needs { SQLite, CueRege
     exec_sql(db,"COMMIT")
 }
 
-fn write_db(path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    let path=sqlite_path(input_path)
     let reject = refused_write("",uid,payload)
     let events: Vec<Vec<str>> = []
     if !reject && op == "batch" {
@@ -221,6 +222,8 @@ fn write_db(path: str, op: str, uid: str, payload: str, grant: str) -> str needs
     if rc == 0 && exec_sql(db,"PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE") && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
         if reject {
             if refusal_tx(db) { result = "REFUSED\n" }
+        } else if learning_action(op) {
+            if grant=="technical" && learning_tx(db,op,uid,payload) && exec_sql(db,"COMMIT") { result="OK\n" }
         } else if op == "workflow" && grant == "technical" {
             result = workflow_tx(db,uid,payload)
         } else if op == "batch" {
