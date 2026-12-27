@@ -51,7 +51,9 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib.util
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Sequence
 
@@ -163,6 +165,27 @@ def run(args: argparse.Namespace) -> int:
 
     quiet = bool(args.quiet)
 
+    _ensure_cortex_importable()
+    from cortex.embeddings import MODEL_ID, Embedder  # noqa: E402 (after bootstrap)
+    from cortex.store import CortexStore, short_view_model_id  # noqa: E402 (after bootstrap)
+
+    if args.dry_run:
+        # CortexStore migrates on open. Count in SQLite without materializing
+        # millions of IDs or opening a writable connection.
+        short_key = short_view_model_id(MODEL_ID)
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            remaining = conn.execute(
+                """SELECT count(*) FROM memories m
+                   WHERE m.state IN ('active', 'cold') AND NOT EXISTS (
+                       SELECT 1 FROM memory_embeddings e
+                       WHERE e.memory_id=m.id AND e.model_id=?
+                   )""",
+                (short_key,),
+            ).fetchone()[0]
+        _log(f"dry run: {remaining} memories need a short-form ({short_key}) vector; "
+             "nothing written.", quiet)
+        return EXIT_OK
+
     # Memory gate before we open the store or load the model.
     mem_mb = read_mem_available_mb()
     if memory_is_low(mem_mb, args.min_available_mb):
@@ -172,22 +195,9 @@ def run(args: argparse.Namespace) -> int:
         )
         return EXIT_LOW_MEMORY
 
-    _ensure_cortex_importable()
-    from cortex.embeddings import MODEL_ID, Embedder  # noqa: E402 (after bootstrap)
-    from cortex.store import CortexStore, short_view_model_id  # noqa: E402 (after bootstrap)
-
     store = CortexStore(db_path)
     model_id = MODEL_ID
     short_key = short_view_model_id(model_id)
-
-    if args.dry_run:
-        remaining = count_missing(store, model_id)
-        _log(
-            f"dry run: {remaining} memories need a short-form ({short_key}) vector; "
-            f"nothing written.",
-            quiet,
-        )
-        return EXIT_OK
 
     initial_missing = count_missing(store, model_id)
     if initial_missing == 0:

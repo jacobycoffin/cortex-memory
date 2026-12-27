@@ -146,7 +146,16 @@ fn private_size(path: str) -> Option<i64> needs { std.os.Libc } fails { std.os.E
     .Some(std.sys.stat_size(st))
 }
 
-fn read_db(path: str, op: str, arg: str, limit: u64, budget: u64) -> str needs { SQLite, std.os.Libc, CueRegex } fails { std.Malformed, std.os.Errno } {
+fn sqlite_path(input_path:str) -> str {
+    // Darwin's system /var and /tmp aliases trip SQLite NOFOLLOW. Expand
+    // only these roots before both checks. Never resolve caller symlinks.
+    if std.os.macos() && (input_path.starts_with("/var/") || input_path.starts_with("/tmp/")) {
+        "/private$input_path"
+    } else { input_path.clone() }
+}
+
+fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str needs { SQLite, std.os.Libc, CueRegex } fails { std.Malformed, std.os.Errno } {
+    let path=sqlite_path(input_path)
     if !path.starts_with("/") || !safe_field(path) || arg.len() > 8192 { return "" }
     let .Some(size) = private_size(path)? else { return "" }
     if op == "rank-context" { return contextual_rank(path,arg)? }

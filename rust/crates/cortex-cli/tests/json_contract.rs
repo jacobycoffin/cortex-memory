@@ -109,31 +109,8 @@ struct Run {
     stderr: Vec<u8>,
 }
 
-fn cortex_cli_bin() -> PathBuf {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_cortex_cli") {
-        return PathBuf::from(path);
-    }
-    // This Cargo does not pass CARGO_BIN_EXE_* into the integration-test
-    // crate. The workspace target dir is `rust/target`.
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target")
-        .join(profile)
-        .join("cortex-cli")
-}
-
 fn invoke(args: &[&str], env: &[(&str, Option<&str>)]) -> Run {
-    let bin = cortex_cli_bin();
-    assert!(
-        bin.is_file(),
-        "cortex-cli binary is missing at {}",
-        bin.display()
-    );
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cortex-cli"));
     cmd.args(args);
     for (key, value) in env {
         match value {

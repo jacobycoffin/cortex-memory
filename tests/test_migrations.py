@@ -33,6 +33,32 @@ from cortex.migrations import Migration, MigrationError
 from cortex.store import CortexStore
 
 
+class ContextModeTests(unittest.TestCase):
+    def test_unknown_mode_refuses_open_and_preserves_restrictions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "context.db"
+            store = CortexStore(path)
+            try:
+                store.add_memory("Synthetic scope migration example.", kind="semantic")
+                values = ("future_mode", '{"project":"north"}', '["2"]')
+                with store._conn:
+                    store._conn.execute(
+                        "UPDATE memories SET context_mode=?, scope_json=?, applicable_versions_json=?",
+                        values,
+                    )
+            finally:
+                store.close()
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "context_mode"):
+                CortexStore(path)
+            conn = sqlite3.connect(path)
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT context_mode, scope_json, applicable_versions_json FROM memories"
+                ).fetchone(), values)
+            finally:
+                conn.close()
+
+
 class _TempStore:
     """A minimal stand-in with the same migration surface as ``CortexStore``."""
 

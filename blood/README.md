@@ -2,6 +2,20 @@
 
 Standalone, synthetic use only. No live Cortex database or service. Blood owns lexical indexing, one-hop graph expansion, hybrid scoring, explicit feedback and revision lifecycle. The native binary handles file locking, append-only plaintext event persistence, optional BGE vectors via the ONNX Runtime C API and stdio MCP. Not a replacement for the full Cortex provider. No permission system, background learning, weight training, encryption, sync or migration. Blood 0.0.19 is pre-alpha.
 
+## Build on macOS arm64
+
+Use Blood 0.0.19, Apple Clang and Cargo. From this directory, fetch the Rust workspace dependencies and build the same pinned SQLite source locally. The setup verifies the source digest and enables FTS5, math functions and DBSTAT. SQLite versions can change ranking and nested JSON results.
+
+```sh
+cargo fetch --locked --manifest-path ../rust/Cargo.toml
+sh prepare-macos.sh
+blood build --release -o cortex-bin
+```
+
+For the native tests set `CORTEX_BLOOD_TOKENIZER` to the local BGE tokenizer file, then run `blood test --release --engine native`. See [START-HERE.md](START-HERE.md) for the pinned reference checkout. The provider test uses a network-denying sandbox on macOS. Linux additionally checks the network syscall trace. Peak RSS is reported as unavailable on macOS.
+
+For the supporting suite, install `requirements.txt`, PyYAML and websockets in a disposable environment. Set `CORTEX_SRC` to the pinned checkout, `CORTEX_BLOOD_MODEL` to the model directory and `CORTEX_ORT_LIB` to the ONNX runtime library. Use a private `TMPDIR` and put a compatible `google-chrome` executable on PATH for the viewer test. Run `bash tests/parity/run-local.sh` from this directory. The Rust tools are built offline from the pinned source and cached crates.
+
 ## Try it (Linux x86-64)
 With Blood 0.0.19, Clang 18 and SQLite with FTS5, run `sh prepare-linux.sh && blood build --release -o cortex-bin`. `./cortex` execs the adjacent binary. Python is only for tests and historical comparisons.
 

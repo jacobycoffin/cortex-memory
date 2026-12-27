@@ -5,12 +5,22 @@
 #include <string.h>
 #include <stdlib.h>
 
+static int compile_rule(regex_t *rx, const char *pattern) {
+    int flags = REG_EXTENDED | REG_ICASE;
+#ifdef __APPLE__
+    // Darwin requires enhanced syntax for GNU-style zero-width word boundaries.
+    // Keep ordinary ERE rules unchanged and preserve capture numbering.
+    if (strstr(pattern, "\\b")) flags |= REG_ENHANCED;
+#endif
+    return regcomp(rx, pattern, flags);
+}
+
 // Capture 1 is the left boundary; capture 2 is the span. Leave any
 // right boundary available for the next match, even on adjacent words.
 int32_t cortex_spans(const char *pattern, const char *s, uint64_t *out, size_t cap) {
     regex_t rx;
     regmatch_t m[3];
-    if (regcomp(&rx, pattern, REG_EXTENDED | REG_ICASE)) return -1;
+    if (compile_rule(&rx, pattern)) return -1;
     size_t pos = 0, n = 0;
     for (;;) {
         int rc = regexec(&rx, s + pos, 3, m, pos ? REG_NOTBOL : 0);
@@ -43,13 +53,13 @@ int32_t cortex_match(const char *pattern, const char *subject) {
         size_t i = cursor++ % 32;
         rx = &rules[i].rx;
         if (rules[i].rule) { regfree(rx); free(rules[i].rule); rules[i].rule = NULL; }
-        if (regcomp(rx, pattern, REG_EXTENDED | REG_ICASE)) return -1;
+        if (compile_rule(rx, pattern)) return -1;
         rules[i].rule = strdup(pattern);
         if (!rules[i].rule) { regfree(rx); return -1; }
     }
     if (!rx) {
         rx = &local;
-        if (regcomp(rx, pattern, REG_EXTENDED | REG_ICASE)) return -1;
+        if (compile_rule(rx, pattern)) return -1;
     }
     int rc = regexec(rx, subject, 2, groups, 0);
     if (rx == &local) regfree(rx);

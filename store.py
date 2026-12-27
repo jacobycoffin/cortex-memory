@@ -292,8 +292,12 @@ class CortexStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
-            self._create_schema()
-            self._create_connection_revision_triggers()
+            try:
+                self._create_schema()
+                self._create_connection_revision_triggers()
+            except Exception:
+                self._conn.close()
+                raise
 
     def _create_schema(self) -> None:
         _create_schema(self._conn)

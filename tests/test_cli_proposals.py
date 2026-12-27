@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -321,7 +322,7 @@ class StatusVisibilityTests(_Base):
         self.assertIn("cortex-memory proposals", out)
 
     def test_status_reports_expiry_as_a_warning_not_a_clean_zero(self) -> None:
-        self.proposal(status="expired", created_at="2026-11-20T10:00:00.000+00:00")
+        self.proposal(status="expired", created_at=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat())
         lines = plain_summary.status_lines(self.store._conn)
         expired_line = next(line for line in lines if "expired unreviewed" in line)
         self.assertIn("timed out without a decision", expired_line)
@@ -329,7 +330,7 @@ class StatusVisibilityTests(_Base):
     def test_old_expiry_falls_outside_the_window(self) -> None:
         """created_at is ISO text, so a naive `>= datetime('now', ...)` comparison would
         wrongly count rows from any month (an ISO 'T' sorts above a space)."""
-        self.proposal(status="expired", created_at="2026-07-13T17:49:15.305+00:00")
+        self.proposal(status="expired", created_at=(datetime.now(timezone.utc) - timedelta(days=31)).isoformat())
         lines = plain_summary.status_lines(self.store._conn)
         expired_line = next(line for line in lines if "expired unreviewed" in line)
         self.assertIn("0 in the last", expired_line)

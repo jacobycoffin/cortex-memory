@@ -12,7 +12,11 @@ export CORTEX_SRC="$(cd ../cortex-reference && pwd)"
 cd blood
 python3 -B docs/parity/verify_coverage.py "$CORTEX_SRC"
 python3 -B docs/parity/file_audit.py
-sh prepare-linux.sh && blood check --all-errors && blood build --release -o cortex-bin
+case "$(uname -s)" in
+  Darwin) cargo fetch --locked --manifest-path ../rust/Cargo.toml && sh prepare-macos.sh ;;
+  Linux) sh prepare-linux.sh ;;
+esac
+blood check --all-errors && blood build --release -o cortex-bin
 python3 -B tests/parity/core_restore.py
 python3 -B tests/parity/pruning_transport.py
 (cd research/preference && blood test --release --engine native && blood test --engine vm --timeout 60)
@@ -20,7 +24,7 @@ python3 -B tests/parity/pruning_transport.py
 
 ## Continue here
 
-1. [Gate ledger](docs/parity/gates.tsv): 50 passed bounded checks, not release parity. P-CLI-01 remains blocked. With no chat credentials Python records a failed pruning run; Blood refuses before writing. Verify the failure ledger independently from successful model-backed parity. Use only an authorized matching synthetic chat exchange for the latter; a Jev reply is not interchangeable. Do not invent decisions.
+1. [Gate ledger](docs/parity/gates.tsv): 50 passed bounded checks, not release parity. P-CLI-01 remains blocked. With the default chat configuration and no credentials, both implementations record a failed shadow run without a decision. Successful model-backed parity remains unverified. Use only an authorized matching synthetic chat exchange for the latter; a Jev reply is not interchangeable. Do not invent decisions.
 2. [Differences](docs/parity/DIFFERENCES.md) and [file audit](docs/parity/file_audit.tsv): review remaining limitations. Restore plans are read-only and deliberately refuse ambiguous input. Audit coverage is not a behavioral pass.
 3. [Preference experiments](research/preference/README.md): isolated lab, no adapter wiring. Test mixed contexts at matched coverage. Do not treat abstentions as correct answers.
 4. [Benchmark record](docs/parity/PARITY.md): repeat paired cold and warm measurements on a fresh build. The historical repeat had tail latency regressions. Do not deploy based on these records.

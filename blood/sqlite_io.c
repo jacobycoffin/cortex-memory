@@ -1,5 +1,8 @@
 // Bridge the borrowed SQLite buffer and destructor callback to Blood slices.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>

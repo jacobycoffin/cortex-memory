@@ -1541,6 +1541,18 @@ SCHEMA_SQL = """
 def _create_schema(conn: sqlite3.Connection) -> None:
     """Run the base CREATE TABLE / CREATE INDEX block on ``conn``."""
 
+    # Refuse unknown audience rules before any schema changes. Older stores
+    # without this column still receive the normal migration default.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+    if "context_mode" in columns and conn.execute(
+        """SELECT 1 FROM memories WHERE context_mode IS NULL
+           OR context_mode NOT IN ('standalone','context_dependent') LIMIT 1"""
+    ).fetchone():
+        raise sqlite3.IntegrityError(
+            "Unsupported memory context_mode. Open with a compatible Cortex version "
+            "or repair the affected rows on a backup before migrating."
+        )
+
     conn.executescript(SCHEMA_SQL)
 
     # v34 replaces the posting index in place with a covering index. Existing
@@ -1640,12 +1652,6 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
                WHERE p.result_memory_id=memories.id
                  AND json_extract(d.effect_json,'$.memory_created')=1
              )"""
-    )
-    conn.execute(
-        """UPDATE memories SET context_mode='standalone',scope_json='{}',entities_json='[]',
-             preconditions_json='{}',applicable_systems_json='[]',applicable_versions_json='[]',
-             metadata_completeness=1.0
-           WHERE context_mode IS NULL OR context_mode NOT IN ('standalone','context_dependent')"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_context_mode ON memories(context_mode,state)")
     task_label_columns = {row[1] for row in conn.execute("PRAGMA table_info(task_outcome_labels)")}

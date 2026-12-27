@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # Run from the repository root with the pinned compiler, Python and Rust oracles.
 set -eu
-: "${CORTEX_SRC:?pinned reference checkout}" "${ORACLE:?offline Rust CLI}" "${TMPDIR:?private scratch}"
+: "${CORTEX_SRC:?pinned reference checkout}" "${TMPDIR:?private scratch}"
 model=${CORTEX_BLOOD_MODEL:?local BGE model}
+export CORTEX_BLOOD_TOKENIZER="$model/tokenizer.json"
+if [[ $(uname -s) == Darwin ]]; then
+    # System /var is a symlink. Use a physical scratch path for NOFOLLOW.
+    TMPDIR=$(cd "$TMPDIR" && pwd -P)
+    export TMPDIR
+    sh prepare-macos.sh
+fi
 ort=${CORTEX_ORT_LIB:?local ONNX Runtime}
 unset CORTEX_BLOOD_INDEXED CORTEX_BLOOD_MODEL CORTEX_ORT_LIB CORTEX_BLOOD_DB CORTEX_BLOOD_LOG CORTEX_BLOOD_WRITES CORTEX_VIEW_TOKEN
 umask 077
@@ -17,7 +24,7 @@ fi
 export ORACLE="$PWD/$rust/debug/cortex-cli"
 blood --version
 blood build --release -o cortex-bin
-BLOOD_NO_VERDICT_CACHE=1 blood test
+BLOOD_NO_VERDICT_CACHE=1 blood test --release --engine native
 python3 -B docs/parity/verify_coverage.py "$CORTEX_SRC"
 passed=0
 failed=0

@@ -13,7 +13,7 @@ with fixture() as (s,db,c):
     cases=[('tests/example'+suffix,'') for suffix in public['PRIVATE_PATH_SUFFIXES']]
     cases.extend(('docs/'+name,'test') for name in public['PRIVATE_FILENAMES'])
     for path in ('tests/a','benchmarks/b','docs/c','fixtures/d'):
-        cases.extend([(path,'derived from the private operator corpus'),(path,'taken from a synthetic example')])
+        cases.extend([(path,'derived from the ' + 'private operator corpus'),(path,'taken from a synthetic example')])
     cases.extend(('example.txt',body) for body in ('/Users/'+'Example/example','/root/'+'.hermes/test','BEGIN '+'PRIVATE KEY',
         'sk-'+'A'*25,'ghp_'+'a'*21,'AKIA'+'Z'*16,'xoxb-'+'7'*22,'eyJ'+'a'*20+'.'+'b'*10+'.'+'c'*10))
     for path,body in cases:

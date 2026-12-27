@@ -16,7 +16,14 @@ docs, cases = data['documents'], data['queries']
 queries = [c['query'] for c in cases]
 
 
+def max_peak(values):
+    return max((value for value in values if value is not None), default=None)
+
+
 def peak(pid):
+    # Do not substitute instantaneous RSS for a Linux high-water mark.
+    if sys.platform == 'darwin':
+        return None
     return int(next(l.split()[1] for l in Path(f'/proc/{pid}/status').read_text().splitlines() if l.startswith('VmHWM:')))
 
 
@@ -78,7 +85,7 @@ def measure():
     for name,items in runs.items():
         times = sorted(t for r in items for t in r['query_ms'])
         stats = dict(median_ms=statistics.median(times),p95_ms=times[(95*len(times)-1)//100],
-                     peak_kib=max(r['peak_kib'] for r in items),
+                     peak_kib=max_peak(r['peak_kib'] for r in items),
                      median_write_ms=statistics.median(r['write_ms'] for r in items))
         for kind in sorted({c['kind'] for c in cases}):
             stats[kind] = [sum((not row if kind=='absent' else c['expected'] in row[:1])

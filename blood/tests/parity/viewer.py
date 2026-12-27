@@ -28,7 +28,8 @@ def browser():
     from websockets.sync.client import connect
     import time
     folder=Path(tmp)/'browser'
-    chrome=subprocess.Popen([shutil.which('google-chrome'),'--headless','--no-sandbox','--disable-gpu',
+    executable=shutil.which('google-chrome') or '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    chrome=subprocess.Popen([str(Path(executable).resolve()),'--headless','--no-sandbox','--disable-gpu',
         '--disable-background-networking','--disable-sync','--disable-extensions','--no-first-run',
         '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         '--remote-debugging-port=0','--user-data-dir='+str(folder),'about:blank'],

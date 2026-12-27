@@ -82,7 +82,8 @@ with fixture() as (s,db,c), ExitStack() as stack:
     # upstream; the native viewer instead owns the authenticated local route.
     for port,name in ports:
         for route in ('/','/api/snapshot'):
-            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            # Allow the Rust upstream's five-second timeout to return its 503.
+            conn=http.client.HTTPConnection('127.0.0.1',port,timeout=10)
             try:
                 headers={'Authorization':'Bearer '+bearer} if name=='blood' else {'Cookie':'cortex_session='+session}
                 conn.request('GET',route,headers=headers)

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from reader import ROOT, add, isolate, _cortex_modules
-from paired import peak, docs, queries, cases, fixture
+from paired import max_peak, peak, docs, queries, cases, fixture
 
 
 def oracle(path):
@@ -87,7 +87,7 @@ def measure():
         times = sorted(t for r in arm for t in r['ms'])
         summary[name] = dict(median_ms=statistics.median(times),p95_ms=times[(95*len(times)-1)//100],
                              first_ms=statistics.median(r['first_ms'] for r in arm),
-                             peak_kib=max(r['peak_kib'] for r in arm))
+                             peak_kib=max_peak(r['peak_kib'] for r in arm))
     summary['max_score_delta'] = max(abs(x-y) for r in runs for a,b in zip(r['scores'],reference['scores'])
                                      for x,y in zip(a,b))
     assert summary['max_score_delta'] < 1e-5, summary

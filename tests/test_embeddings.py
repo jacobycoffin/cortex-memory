@@ -58,17 +58,20 @@ class EmbedderTests(unittest.TestCase):
 
     def test_embedding_space_matches_pinned_reference(self):
         """Check the entire vector, allowing only minor numeric rounding."""
-        import numpy as np
-
         vec = self.embedder.embed_one(GOLDEN_FIXTURE)
         self.assertEqual(len(vec), DIM)
+        self.assert_vectors_close(vec, REFERENCE["vector"])
+
+    def assert_vectors_close(self, vec, expected):
+        import numpy as np
+
         np.testing.assert_allclose(
-            vec, REFERENCE["vector"], rtol=1e-3, atol=5e-4,
+            vec, expected, rtol=1e-3, atol=5e-4,
             err_msg="embedding model, tokenizer, pooling, or normalization drifted",
         )
         # Quantized graph fusions can move individual components slightly.
         # Direction must still agree closely with the independent reference.
-        expected = np.asarray(REFERENCE["vector"])
+        expected = np.asarray(expected)
         actual = np.asarray(vec)
         cosine = float(np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected)))
         self.assertGreaterEqual(cosine, 0.99999)
@@ -101,8 +104,10 @@ class EmbedderTests(unittest.TestCase):
         texts = ["first probe sentence", "a much longer second probe sentence, padded differently"]
         batched = self.embedder.embed(texts)
         self.assertEqual(len(batched), 2)
-        self.assertEqual(batched[0], self.embedder.embed_one(texts[0]))
-        self.assertEqual(batched[1], self.embedder.embed_one(texts[1]))
+        # Padding changes quantized CPU rounding. Apply the same component
+        # and cosine bounds used for the independently pinned reference.
+        for text, vector in zip(texts, batched):
+            self.assert_vectors_close(vector, self.embedder.embed_one(text))
 
     def test_session_loads_lazily(self):
         fresh = Embedder()

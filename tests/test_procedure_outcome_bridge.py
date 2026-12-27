@@ -97,7 +97,7 @@ class BridgeTests(unittest.TestCase):
                 self.graded_task(procedure_id, "validated")
         finally:
             pc._now = original
-        self.assertEqual(pc.confidence(self.store, procedure_id).verdict, "trusted")
+        self.assertEqual(pc.confidence(self.store, procedure_id, now=base + timedelta(minutes=5)).verdict, "trusted")
 
     def test_two_runs_in_the_same_moment_are_one_run(self) -> None:
         """Record idsempotently on (procedure, outcome, moment); the bridge inherits that rather than inflating evidence."""

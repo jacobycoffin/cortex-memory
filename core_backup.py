@@ -147,7 +147,7 @@ def parse(text: str) -> list[dict[str, Any]]:
 
 
 def restore(store: Any, text: str) -> RestoreResult:
-    """Rebuild the profile from a backup, matching memories by id first and content second."""
+    """Rebuild the profile from a backup, requiring matching content and an unambiguous target."""
     from .promotion import promote
 
     result = RestoreResult()
@@ -155,14 +155,21 @@ def restore(store: Any, text: str) -> RestoreResult:
     for row in store._conn.execute(
         "SELECT id, content FROM memories WHERE state = 'active'"
     ).fetchall():
-        by_content.setdefault(_normalise(row["content"]), str(row["id"]))
+        key = _normalise(row["content"])
+        # An exact ID can distinguish duplicates. Content alone cannot.
+        by_content[key] = "" if key in by_content else str(row["id"])
 
     for entry in parse(text):
         content = _normalise(entry.get("content") or "")
         memory_id = str(entry.get("id") or "")
-        existing = store.get_memory(memory_id) if memory_id and len(memory_id) > 8 else None
-        if existing is None:
+        existing = store.get_memory(memory_id) if memory_id else None
+        if not content:
+            memory_id = ""
+        elif existing is None:
             memory_id = by_content.get(content, "")
+        elif existing["state"] != "active" or _normalise(existing["content"]) != content:
+            # A known ID with different text is a conflict, not a cross-store import.
+            memory_id = ""
         if not memory_id:
             result.missing.append(str(entry.get("content") or "")[:60])
             continue

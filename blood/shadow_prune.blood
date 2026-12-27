@@ -1,10 +1,30 @@
 namespace cortex
 
 // An explicit empty pass is a completed run, not a scheduler claim. A
-// populated pass must supply verified judgments before committing anything.
-fn shadow_prune(db:u64,model:str,threshold:f64,record:str) -> str needs { SQLite } {
+// populated pass can only complete with verified judgments. For the default
+// chat configuration, record a missing credential without reading any files,
+// making a request or advancing a decision. Other configurations stay opaque.
+priv fn missing_default_chat() -> bool needs { std.sys.Env } {
+    for key in ["CORTEX_BRAIN_MECHANICS_ENDPOINT","CORTEX_BRAIN_MECHANICS_API_KEY_ENV",
+                "CORTEX_AUTO_JUDGE_ENDPOINT","CORTEX_AUTO_JUDGE_API_KEY_ENV",
+                "CORTEX_AUTO_JUDGE_CREDENTIAL_FILE","CORTEX_AUTO_JUDGE_MAX_PROPOSALS",
+                "CORTEX_AUTO_JUDGE_PRUNE_MAX_PER_RUN","OPENROUTER_API_KEY"] {
+        if std.sys.Env.var(key).is_some() { return false }
+    }
+    true
+}
+
+fn shadow_prune(db:u64,model:str,threshold:f64,record:str) -> str needs { SQLite, std.sys.Env } {
     if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) || !exec_sql(db,prune_candidates(false)) { return "" }
     let count=scalar(db,"SELECT count(*) FROM candidate WHERE score<=$threshold")
+    if count>0 && record.is_empty() {
+        // Python caps the default batch at 12 proposals. Keep the CLI failure
+        // exit even when the ledger write succeeds. Close rolls back on error.
+        if !missing_default_chat() { return "" }
+        let failed="INSERT INTO adaptive_pruning_runs(run_id,mode,status,model,relevance_threshold,candidate_count,error,started_at,completed_at) SELECT ${storage_uuid()},'shadow','failed',?1,$threshold,min(12,$count),'configured credential is unavailable',stamp,stamp FROM clock"
+        if !write_step(db,failed,model) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+        return ""
+    }
     if count<0 || count>1 || (count==0)!=record.is_empty() { return "" }
     if !exec_sql(db,"CREATE TEMP TABLE job AS SELECT ${storage_uuid()} run_id,${storage_uuid()} decision_id") { return "" }
     let insert="INSERT INTO adaptive_pruning_runs(run_id,mode,status,model,relevance_threshold,candidate_count,judgment_count,started_at,completed_at) SELECT run_id,'shadow','completed',?1,$threshold,$count,$count,stamp,stamp FROM clock,job"

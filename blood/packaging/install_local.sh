@@ -48,15 +48,15 @@ canonical=$(CDPATH= cd -P -- "$ROOT" 2>/dev/null && pwd -P || true)
 [ -n "$canonical" ] || die "root is not accessible"
 [ "$canonical" = "$ROOT" ] || die "root path must not contain symlinks or dot components"
 
-root_uid=$(stat -c '%u' "$ROOT") || die "cannot stat root"
-root_mode=$(stat -c '%a' "$ROOT") || die "cannot stat root"
+root_uid=$(stat -c '%u' "$ROOT" 2>/dev/null || stat -f '%u' "$ROOT") || die "cannot stat root"
+root_mode=$(stat -c '%a' "$ROOT" 2>/dev/null || stat -f '%Lp' "$ROOT") || die "cannot stat root"
 [ "$root_uid" = "$euid" ] || die "root must be owned by the current user"
 [ "$root_mode" = "700" ] || die "root must have mode 0700"
 
 MARKER="$ROOT/.cortex-test-root"
 [ ! -L "$MARKER" ] || die "marker must not be a symlink"
 [ -f "$MARKER" ] || die "missing .cortex-test-root marker"
-marker_uid=$(stat -c '%u' "$MARKER") || die "cannot stat marker"
+marker_uid=$(stat -c '%u' "$MARKER" 2>/dev/null || stat -f '%u' "$MARKER") || die "cannot stat marker"
 [ "$marker_uid" = "$euid" ] || die "marker must be owned by the current user"
 
 SCRIPT_DIR=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
@@ -72,7 +72,14 @@ for template in "$SERVICE_TEMPLATE" "$TIMER_TEMPLATE"; do
 done
 
 hash_file() {
-    sha256sum "$1" | awk '{print $1}'
+    if command -v sha256sum >/dev/null 2>&1; then
+        line=$(sha256sum "$1") || return 1
+    else
+        line=$(shasum -a 256 "$1") || return 1
+    fi
+    digest=${line%% *}
+    [ "${#digest}" = 64 ] || return 1
+    printf '%s\n' "$digest"
 }
 
 PKG="$ROOT/package"

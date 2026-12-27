@@ -59,7 +59,8 @@ fn core_restore_plan(db:u64,input:str) -> str needs { SQLite,CueRegex } {
     let rows=try { std.json.decode<Vec<Vec<str>>>(items)? } catch { std.json.Bad { .. } => return "" }
     let normalized:Vec<Vec<str>>=[]
     for row in rows {
-        if row.len()!=2 || cue(row[0],"^[a-zA-Z0-9_-]{1,128}$")!=1 || cue(row[1],"^[ -~]{1,2048}$")!=1 || credential(row[1]) || protected_class(row[1])!="technical" { return "" }
+        // Darwin ERE limits counted repetitions to 255. Printable ASCII is one byte per character.
+        if row.len()!=2 || cue(row[0],"^[a-zA-Z0-9_-]{1,128}$")!=1 || row[1].len()>2048 || cue(row[1],"^[ -~]+$")!=1 || credential(row[1]) || protected_class(row[1])!="technical" { return "" }
         let text=compact_query(row[1])
         if text.is_empty() { return "" }
         normalized.push([row[0].clone(),lower_ascii(text)])

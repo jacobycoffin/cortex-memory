@@ -129,7 +129,10 @@ with tempfile.TemporaryDirectory() as home:
         old=local._conn.serialize()
         proc=native(exe,data,*flags)
         assert proc.returncode and not proc.stdout and old==local._conn.serialize(),proc
+    # A configured transport must still refuse without ledger writes.
+    env['CORTEX_AUTO_JUDGE_API_KEY_ENV']='SYNTHETIC_UNAVAILABLE'
     refuse(ROOT/'cortex-bin',record)
+    del env['CORTEX_AUTO_JUDGE_API_KEY_ENV']
     refuse(binary,record,'--apply-pruning')
     for field in ('request','candidate','response','question_version','policy_version'):
         refuse(binary,json.dumps({**x,field:None}).encode())

@@ -6,9 +6,9 @@ home=$1
 explicit=$2
 case "$home" in /*) ;; *) exit 2;; esac
 [ "$(cd -P -- "$home" && pwd -P)" = "$home" ] || exit 2
-[ "$(stat -c '%a:%u' "$home")" = "700:$(id -u)" ] || exit 2
+[ "$(stat -c '%a:%u' "$home" 2>/dev/null || stat -f '%Lp:%u' "$home")" = "700:$(id -u)" ] || exit 2
 for name in .cortex-test-root config.yaml; do
-    [ ! -L "$home/$name" ] && [ -f "$home/$name" ] && [ "$(stat -c %h "$home/$name")" = 1 ] || exit 2
+    [ ! -L "$home/$name" ] && [ -f "$home/$name" ] && [ "$(stat -c '%h' "$home/$name" 2>/dev/null || stat -f '%l' "$home/$name")" = 1 ] || exit 2
 done
 printf 'synthetic disposable root\n' | cmp -s - "$home/.cortex-test-root" || exit 2
 for part in plugins plugins/cortex plugins/cortex/plugin.yaml hermes-agent hermes-agent/venv hermes-agent/.venv venv; do

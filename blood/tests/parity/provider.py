@@ -46,7 +46,12 @@ with tempfile.TemporaryDirectory() as tmp:
                                 approval_state=approval,scope=scope,storage_policy='explicit')[0]
     ids=[insert('The cedar workshop uses a violet lantern.')]
     log=Path(tmp)/'network.trace'
-    p=subprocess.Popen(['/usr/bin/strace','-qq','-f','-e','trace=network','-o',log,binary,'--mcp','--provider','cortex',db],
+    if sys.platform=='darwin':
+        # macOS has no strace. Enforce isolation rather than claiming a trace.
+        guard=['/usr/bin/sandbox-exec','-p','(version 1)(allow default)(deny network*)']
+    else:
+        guard=['/usr/bin/strace','-qq','-f','-e','trace=network','-o',log]
+    p=subprocess.Popen([*guard,binary,'--mcp','--provider','cortex',db],
                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env=env)
     def rpc(method,**params):
         p.stdin.write(json.dumps(dict(jsonrpc='2.0',method=method,id=1,params=params))+'\n')
@@ -136,5 +141,5 @@ with tempfile.TemporaryDirectory() as tmp:
         p.stdin.close()
         assert p.wait(timeout=10)==0
         provider.shutdown()
-    assert not log.read_text().strip(),log.read_text()
-    print('registry, lifecycle, CLI/MCP vs core plan, ordered IDs, assessments, isolation, receipts, six access deltas, revocation and zero network calls passed')
+    if sys.platform!='darwin': assert not log.read_text().strip(),log.read_text()
+    print('registry, lifecycle, CLI/MCP vs core plan, ordered IDs, assessments, isolation, receipts, six access deltas, revocation and network isolation passed')

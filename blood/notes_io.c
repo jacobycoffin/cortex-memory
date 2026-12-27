@@ -1,5 +1,8 @@
 // One explicitly supplied private directory. No recursive or symlink traversal.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

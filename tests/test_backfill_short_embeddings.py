@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests._bootstrap import ROOT  # noqa: F401  (loads the repo package as `cortex`)
 
@@ -84,6 +85,13 @@ class BackfillShortEmbeddingsTests(unittest.TestCase):
         self.assertEqual(
             self.store.count_memory_embeddings(short_view_model_id(MODEL)), 1
         )
+
+    def test_unknown_memory_stops_writes_but_allows_read_only_count(self) -> None:
+        with patch.object(backfill, "read_mem_available_mb", return_value=None):
+            args = ["--db", str(self.db_path), "--quiet"]
+            self.assertEqual(backfill.main(args), backfill.EXIT_LOW_MEMORY)
+            with patch("cortex.store.CortexStore", side_effect=AssertionError("writable open")):
+                self.assertEqual(backfill.main(args + ["--dry-run"]), backfill.EXIT_OK)
 
     def test_dry_run_reports_without_writing(self) -> None:
         self.store.set_memory_embedding(self.memory_id, MODEL, [1.0, 0.0])

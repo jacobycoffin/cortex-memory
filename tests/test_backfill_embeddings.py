@@ -17,6 +17,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,6 +40,17 @@ backfill = _load_backfill_module()
 
 
 class TestParseMemAvailable(unittest.TestCase):
+    def test_macos_uses_reported_page_size_and_fails_closed(self) -> None:
+        with patch.object(backfill.sys, "platform", "darwin"), patch.object(
+            backfill.subprocess, "check_output"
+        ) as run:
+            run.return_value = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 128.\n"
+            self.assertEqual(backfill.read_mem_available_mb(), 2)
+            run.return_value = "Pages free: 128."
+            self.assertIsNone(backfill.read_mem_available_mb())
+            run.side_effect = OSError()
+            self.assertIsNone(backfill.read_mem_available_mb())
+
     def test_parses_typical_line(self) -> None:
         text = "MemTotal:       8000000 kB\nMemAvailable:    3794344 kB\nMemFree: 100 kB\n"
         # 3794344 kB // 1024 = 3705 MB

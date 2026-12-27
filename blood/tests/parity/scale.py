@@ -6,6 +6,7 @@ import random
 import statistics
 import tempfile
 from pathlib import Path
+from paired import max_peak
 from rank_bench import ROOT, trial, add, isolate
 
 
@@ -52,7 +53,7 @@ def measure(size,count):
                if target is not None and target>=0]
         absent = [not row for row,(_,target) in zip(a['results'],cases) if target==-1]
         report[name] = dict(median_ms=statistics.median(times),p95_ms=times[(95*len(times)-1)//100],
-                            peak_kib=max(a['peak_kib'],b['peak_kib']),
+                            peak_kib=max_peak([a['peak_kib'],b['peak_kib']]),
                             repeated_differences=sum(x!=y for x,y in zip(a['results'],b['results'])),
                             target_hits=sum(hit),target_cases=len(hit),abstained=sum(absent),absent_cases=len(absent))
     for index,kind in enumerate(['exact','broad','question','absent']):

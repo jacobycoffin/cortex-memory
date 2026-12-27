@@ -53,6 +53,8 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib.util
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Iterator, Sequence
@@ -109,7 +111,20 @@ def parse_mem_available_mb(meminfo_text: str) -> int | None:
 
 
 def read_mem_available_mb(path: str | Path = MEMINFO_PATH) -> int | None:
-    """Read and parse ``MemAvailable`` from *path*; ``None`` if unreadable."""
+    """Use Linux MemAvailable or a conservative free-page count on macOS."""
+    if sys.platform == "darwin" and Path(path) == Path(MEMINFO_PATH):
+        try:
+            stats = subprocess.check_output(
+                ["/usr/bin/vm_stat"], text=True, timeout=3, stderr=subprocess.DEVNULL
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        size = re.search(r"page size of (\d+) bytes", stats)
+        free = re.search(r"^Pages free:\s+(\d+)\.?$", stats, re.MULTILINE)
+        if not size or not free:
+            return None
+        return int(size[1]) * int(free[1]) // (1024 * 1024)
+
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:

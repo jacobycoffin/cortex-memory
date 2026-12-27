@@ -10,6 +10,7 @@ static OrtSession *session;
 static OrtMemoryInfo *cpu;
 static void *library;
 static char *loaded;
+static int cleanup_registered;
 
 static void close_model(void) {
     if (cpu) api->ReleaseMemoryInfo(cpu);
@@ -33,7 +34,6 @@ int32_t cortex_model(const uint8_t *path, size_t n) {
 #endif
         library = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
         if (!library) return 0;
-        atexit(close_model);
     }
     const OrtApiBase *(*get_base)(void) = dlsym(library, "OrtGetApiBase");
     if (!get_base || !(api = get_base()->GetApi(ORT_API_VERSION))) return 0;
@@ -48,6 +48,12 @@ int32_t cortex_model(const uint8_t *path, size_t n) {
     CHECK(api->SetInterOpNumThreads(options, 1));
     CHECK(api->CreateSession(env, loaded, options, &session));
     CHECK(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpu));
+    // ORT registers C++ static destructors lazily during session creation.
+    // Register last so we release the session before those mutexes disappear.
+    if (!cleanup_registered) {
+        if (atexit(close_model) != 0) goto cleanup;
+        cleanup_registered = 1;
+    }
     ok = 1;
 cleanup:
     if (options) api->ReleaseSessionOptions(options);

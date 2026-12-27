@@ -7,7 +7,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIE
 root=$1
 case "$root" in /*) ;; *) exit 2;; esac
 [ "$(cd -P -- "$root" && pwd -P)" = "$root" ] || exit 2
-[ "$(stat -c '%a:%u' "$root")" = "700:$(id -u)" ] || exit 2
+[ "$(stat -c '%a:%u' "$root" 2>/dev/null || stat -f '%Lp:%u' "$root")" = "700:$(id -u)" ] || exit 2
 for dir in repo repo/.git plugin; do
     [ -d "$root/$dir" ] && [ ! -L "$root/$dir" ] || exit 2
 done
@@ -20,7 +20,7 @@ tracked=$(inspect ls-tree -r --name-only HEAD)
 count=0; patched=0; old=0; extra=0
 for path in "$root"/plugin/*.py; do
     if [ ! -e "$path" ] && [ ! -L "$path" ]; then continue; fi
-    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %h "$path")" = 1 ] || exit 2
+    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%h' "$path" 2>/dev/null || stat -f '%l' "$path")" = 1 ] || exit 2
     name=${path##*/}
     case "$name" in *[!a-zA-Z0-9_.-]*) exit 2;; esac
     count=$((count+1))

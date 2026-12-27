@@ -2,7 +2,8 @@ namespace cortex
 
 // One private queue per destination. A target commit may survive without the
 // queue acknowledgement; the receipt must therefore live with the target.
-fn surface_open(path: str, write: bool) -> u64 needs { SQLite, std.os.Libc } {
+fn surface_open(input_path: str, write: bool) -> u64 needs { SQLite, std.os.Libc } {
+    let path=sqlite_path(input_path)
     if !path.starts_with("/") || !safe_field(path) { return 0 }
     let valid = try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
     if !valid { return 0 }

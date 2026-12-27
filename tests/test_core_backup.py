@@ -92,6 +92,19 @@ class RestoreTests(unittest.TestCase):
         self.source.close()
         self.tmp.cleanup()
 
+    def test_conflicting_id_and_content_neither_pin_nor_promote(self) -> None:
+        other = CortexStore(Path(self.tmp.name) / "conflict.db")
+        try:
+            first, _ = other.add_memory(FACTS[0][0], kind="preference")
+            other.add_memory(FACTS[1][0], kind="semantic")
+            payload = {"entries": [{"id": first, "content": FACTS[1][0], "pinned": True}]}
+            result = restore(other, "```json\n" + json.dumps(payload) + "\n```")
+            self.assertEqual(result.missing, [FACTS[1][0][:60]])
+            self.assertEqual(members(other), [])
+            self.assertEqual(other._conn.execute("SELECT sum(pinned) FROM memories").fetchone()[0], 0)
+        finally:
+            other.close()
+
     def test_a_restore_rebuilds_the_profile_in_a_different_database(self) -> None:
         """Different UUIDs, same facts: matching on content is the whole point."""
         other = CortexStore(Path(self.tmp.name) / "other.db")

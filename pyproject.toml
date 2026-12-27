@@ -10,7 +10,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-embeddings = ["numpy>=1.24", "onnxruntime>=1.17", "tokenizers>=0.15"]
+embeddings = ["numpy>=1.24", "onnxruntime>=1.17", "tokenizers>=0.15,<1"]
 
 [project.scripts]
 cortex-memory = "cortex.cli:main"

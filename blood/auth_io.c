@@ -1,5 +1,8 @@
 // Platform adapters for secure entropy, the reference KDF and atomic owner-only I/O.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
@@ -10,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #ifdef __APPLE__
+#include <CommonCrypto/CommonCryptoError.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 #else
 #include <openssl/evp.h>

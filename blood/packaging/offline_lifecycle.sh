@@ -20,13 +20,17 @@ case "${1:-}" in
     root=$2
     here=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
     sh "$here/deploy_check.sh" "$root" >/dev/null
-    [ "$(stat -c %a "$root")" = 700 ] || fail 'root must be private'
-    [ "$(stat -c %h "$root/.cortex-test-root")" = 1 ] || fail 'linked marker'
+    [ "$(stat -c '%a' "$root" 2>/dev/null || stat -f '%Lp' "$root")" = 700 ] || fail 'root must be private'
+    [ "$(stat -c '%h' "$root/.cortex-test-root" 2>/dev/null || stat -f '%l' "$root/.cortex-test-root")" = 1 ] || fail 'linked marker'
     printf 'synthetic disposable root\n' | cmp -s - "$root/.cortex-test-root" || fail 'wrong marker'
     old=$root/package.detached
     if [ -e "$old" ] || [ -L "$old" ]; then fail 'backup already exists'; fi
     # Keep the exact package recoverable. Do not overwrite even a dangling link.
-    mv -T -n -- "$root/package" "$old"
+    if [ "$(uname -s)" = Darwin ]; then
+        mv -h -n "$root/package" "$old"
+    else
+        mv -T -n -- "$root/package" "$old"
+    fi
     [ ! -e "$root/package" ] && [ -d "$old" ] || fail 'detach failed'
     printf 'detached\n';;
   *) exit 2;;
