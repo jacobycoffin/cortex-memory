@@ -25,7 +25,7 @@ fn compact_query(query: str) -> str {
     buf.to_str() ?? ""
 }
 
-priv fn cue(text: str, pattern: str) -> i32 needs { CueRegex } {
+fn cue(text: str, pattern: str) -> i32 needs { CueRegex } {
     let pat = terminated(pattern)
     let raw = terminated(text)
     CueRegex.find(pat.view_of(),raw.view_of())

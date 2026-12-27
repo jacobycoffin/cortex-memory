@@ -5,7 +5,7 @@ fn rank_statement() -> str { prior_statement(false) }
 
 // SQLite rounds fractional seconds before converting to Julian days. Split
 // the fraction first so a future start cannot become an inclusive match.
-priv fn historical_us(expr:str) -> str {
+fn historical_us(expr:str) -> str {
     let sql=r#"(SELECT CASE WHEN instr(stamp,'.')=0 THEN unixepoch(stamp)*1000000
         WHEN instr(stamp,'.')=20 AND length(frac) BETWEEN 1 AND 6
              AND frac NOT GLOB '*[^0-9]*' AND julianday(stamp) IS NOT NULL
@@ -17,7 +17,9 @@ priv fn historical_us(expr:str) -> str {
     std.text.replace(sql,"@instant",expr)
 }
 
-fn score_cte(contextual: bool) -> str {
+fn score_cte(contextual: bool) -> str { projected_cte(contextual,"") }
+
+fn projected_cte(contextual:bool,fence:str) -> str {
     let sql = ""
     sql.push(r#"WITH raw AS (SELECT j.value->>'id' AS uid,j.value->>'fts_rank' AS bm,j.value->>'feature_score' AS fs,j.value->>'neighborhood' AS ns,j.value->>'anchor' AS anchor FROM json_each(?1) a JOIN json_each(a.value) j WHERE a.key IN (0,1,3)), "#)
     sql.push(r#"pool AS (SELECT uid,coalesce(min(bm),8.0) AS bm,coalesce(max(fs),0.0) AS fs,coalesce(max(ns),0.0) AS ns,coalesce(max(anchor),0.0) AS anchor FROM raw GROUP BY uid), "#)
@@ -32,7 +34,7 @@ fn score_cte(contextual: bool) -> str {
     sql.push(r#"success_count+confirmed_count+helpful_count+validated_count AS positive, "#)
     sql.push(r#"0.25*min(2,used_count)+1.5*(success_count+helpful_count)+2.0*(confirmed_count+validated_count) AS uses "#)
     sql.push(r#"FROM pool JOIN memories m ON m.id=pool.uid LEFT JOIN experience x ON x.memory_id=m.id "#)
-    if contextual {
+    if !fence.is_empty() { sql.push("WHERE $fence ") } else if contextual {
         // The extra bound object carries applicability, never authority.
         sql.push(r#"WHERE approval_state IN ('operator_approved','automatic_approved') AND json(scope_json)='{}' AND json(preconditions_json)='{}' "#)
         sql.push(r#"AND json_type(applicable_systems_json)='array' AND json_type(applicable_versions_json)='array' "#)
@@ -49,7 +51,7 @@ fn score_cte(contextual: bool) -> str {
         sql.push(r#"AND (valid_from IS NULL OR julianday(valid_from)<=julianday(coalesce(?1->2->>'clock','now'))) "#)
         sql.push(r#"AND (valid_to IS NULL OR julianday(valid_to)>=julianday(coalesce(?1->2->>'clock','now'))) "#)
     }
-    if contextual {
+    if !fence.is_empty() { sql.push("), ") } else if contextual {
         // An edge alone does not say when the old fact stopped applying.
         sql.push(r#"AND ((?1->2->>'as_of'!='' AND valid_from IS NOT NULL AND valid_to IS NOT NULL) OR NOT EXISTS (SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id))), "#)
     } else {
@@ -65,10 +67,16 @@ fn score_cte(contextual: bool) -> str {
 }
 
 fn prior_statement(contextual: bool) -> str {
-    let sql=score_cte(contextual)
+    prior_projection(contextual,"")
+}
+
+fn prior_projection(contextual:bool,fence:str) -> str {
+    let sql=projected_cte(contextual,fence)
     sql.push(r#"SELECT json_object('id',id,'body',content,'kind',kind,'family',CASE WHEN coalesce(subject,'')<>'' AND coalesce(predicate,'')<>'' THEN hex(subject)||':'||hex(predicate) ELSE '' END, "#)
     sql.push(r#"'cost',18+(length(content)+3)/4,'pin',pinned,'bm',bm,'semantic',fs/(2.0+fs), "#)
+    if !fence.is_empty() { sql.push("'matched',context_mode='context_dependent',") }
     sql.push(r#"'anchor',anchor,'risk',0,'base',0.10*(anchor>0)+0.05*anchor+0.04*min(1.0,ns)+0.09*activation+0.11*utility+0.06*importance+0.05*confidence+0.06*(0.55*reliability+0.45*trust) "#)
+    if !fence.is_empty() { sql.push("+0.05*(context_mode='context_dependent')+0.15*(json(scope_json)!='{}') ") }
     if contextual {
         sql.push(r#"+0.04*(json_array_length(applicable_systems_json)>0)+0.03*(json_array_length(applicable_versions_json)>0)+0.05*(context_mode='context_dependent') "#)
     }
@@ -78,7 +86,7 @@ fn prior_statement(contextual: bool) -> str {
 }
 
 @derive(std.Json)
-struct Candidate { id: str, body: str, kind: str, family: str, cost: u64, pin: u64, bm: f64, semantic: f64, base: f64, anchor:f64, risk:u64 }
+struct Candidate { id: str, body: str, kind: str, family: str, cost: u64, pin: u64, bm: f64, semantic: f64, base: f64, anchor:f64, risk:u64, matched:u64=0 }
 @derive(std.Json)
 struct Pick { id: str, score: f64, cost: u64 }
 @derive(std.Json)
@@ -93,7 +101,7 @@ fn common(a: Vec<str>, b: Vec<str>) -> u64 {
     n
 }
 
-priv fn maximum(a: f64,b: f64) -> f64 { if a > b { a } else { b } }
+fn maximum(a: f64,b: f64) -> f64 { if a > b { a } else { b } }
 
 fn lexical_strength(q:u64,words:u64,n:u64,bm:f64) -> f64 {
     let coverage=n.to_f64()/q.to_f64()
@@ -183,7 +191,7 @@ fn score_candidates(candidates: Vec<Candidate>, query: str, threshold: f64, deep
         let n = common(q,words)
         let lexical=lexical_strength(q.len(),words.len(),n,c.bm)
         let phrase: f64 = if query.trim().len() >= 8 && lower_ascii(c.body).contains(folded) { 1.0 } else { 0.0 }
-        let weak = q.len() >= 3 && maximum(lexical,maximum(c.semantic*0.8,phrase)) < 0.28
+        let weak = c.matched==0 && q.len() >= 3 && maximum(lexical,maximum(c.semantic*0.8,phrase)) < 0.28
         let focused = weak && !deep && c.kind != "procedure" && c.kind != "prospective"
         let score = c.base+0.20*lexical+0.06*phrase+0.06*c.semantic
         if weak { score -= 0.12 }

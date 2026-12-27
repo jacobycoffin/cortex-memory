@@ -7,6 +7,10 @@ fn graph_statement(two: bool) -> str { graph_sql(two,false) }
 // Direct callers provide only candidates that passed the visibility and content
 // checks. Restrict both endpoints to that set; never let hidden neighbors vote.
 fn graph_sql(two: bool, direct: bool) -> str {
+    graph_projection(two,direct,false)
+}
+
+fn graph_projection(two:bool,direct:bool,arcs:bool) -> str {
     let sql = ""
     sql.push("WITH ")
     if direct {
@@ -47,6 +51,10 @@ fn graph_sql(two: bool, direct: bool) -> str {
     for i in 0..7 {
         let j = i+1
         sql.push(",r${j}(id,score) AS MATERIALIZED (SELECT id,sum(v) FROM (SELECT id,0.74*score AS v FROM seeds UNION ALL SELECT t.b,0.26*r.score*t.prob FROM r${i} r JOIN transitions t ON t.a=r.id) GROUP BY id)")
+    }
+    if arcs {
+        sql.push(" SELECT DISTINCT json_array(t.a,t.b) FROM transitions t JOIN r6 r ON t.a=r.id WHERE r.score>0 AND t.prob>0 ORDER BY 1 LIMIT 288")
+        return sql
     }
     sql.push(" SELECT json_object('id',id,'score',score/max(score) OVER ()) FROM r7 WHERE score>0 ORDER BY id")
     sql
