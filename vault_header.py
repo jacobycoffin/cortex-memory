@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -127,6 +128,28 @@ def parse(content: Any, *, mode: str = DELIMITED) -> Parsed:
     # caller to decide, and say so by returning an empty body with the raw text in `section`.
     found.section, found.body, found.mode = rest, "", ""
     return found
+
+
+@lru_cache(maxsize=4096)
+def match_text(content: Any) -> str:
+    """The text matching is allowed to see (#236, #237).
+
+    Vault imports store ``Vault note: <title> Path: <file> Section: <heading> - <body>``
+    as one string (#223 measured 79% of active memories carrying it). Everything that
+    turns text into evidence - ``retrieval._score`` overlap, the FTS/phrase match, and
+    the ``memory_features`` rows ``store.feature_search`` scores against - has to read
+    this view or the template becomes evidence: ``vault``, ``note``, ``path``,
+    ``section`` and path segments match queries that have nothing to do with the note,
+    and they displace body tokens from ``semantic_features``' 48-token budget.
+
+    It lives here rather than in ``retrieval`` so the schema layer can featurise new
+    memories from the same view without importing the retrieval stack (#237).
+    """
+    parsed = parse(content, mode=PREFIX)
+    if not parsed.matched or not parsed.body:
+        return str(content or "")
+    kept = f"{parsed.title} {parsed.body}".strip()
+    return kept or str(content or "")
 
 
 def candidates(store: Any, *, scan: int = 5000) -> list[dict[str, Any]]:
