@@ -1,0 +1,56 @@
+namespace cortex
+
+// Explicit, offline transport. The caller owns the trusted engine, purpose
+// and request binding. No environment discovery, network or fallback engine.
+fn judge_record(db:u64,enabled:bool,engine:str,purpose:str,exchange:str,expected:str) -> str needs { SQLite } {
+    if !enabled || exchange.is_empty() || exchange.len()>262144 || expected.len()!=64 ||
+        hex_digest(std.bytes.of_str(exchange),64)!=expected { return "" }
+    if purpose!="admission" && purpose!="pruning" { return "" }
+    if select_rows(db,r#"SELECT json_valid(?1) AND json_type(?1,'$.request')='object'
+        AND json_type(?1,'$.response')='object' AND json_type(?1,'$.request.model')='text'
+        AND length(?1->>'$.request.model') BETWEEN 1 AND 200
+        AND NOT EXISTS(SELECT 1 FROM json_tree(?1) WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1)"#,exchange,true)!="[1]" { return "" }
+    if engine=="chat" { return chat_record(db,purpose,exchange) }
+    if engine!="jev" { return "" }
+    let valid=r#"SELECT (?1->>'$.request.model')=(?1->>'$.response.model')
+        AND json_type(?1,'$.request.questions')='object' AND json_type(?1,'$.response.answers')='object'
+        AND json_type(?1,'$.request.state')='object'"#
+    if select_rows(db,valid,exchange,true)!="[1]" { return "" }
+    if purpose=="pruning" {
+        let sql=r#"WITH x AS (SELECT ?1->'$.response.answers' a,?1->'$.request.state.memory' m,?1->'candidate' c)
+            SELECT json_object('admission',json_array(),'pruning',json_array(json_object(
+            'state',m->>'state','choice',a->>'$.action.choice','available',json('true'),'confidence',a->>'$.action.confidence',
+            'useful',a->>'$.still_useful.noul','foundational',a->>'$.foundational.noul','harmful',a->>'$.harmful.noul',
+            'evidence',json(iif(c->>'$.memory.harmful_count' OR c->>'$.memory.false_positive_count','true','false')))))
+            FROM x WHERE m->>'content'=c->>'$.memory.content' AND m->>'state'=c->>'$.memory.state'
+            AND m->>'kind'=c->>'$.memory.kind' AND m->'activity'=c->'score_evidence'
+            AND m->>'relevance_score'=c->>'relevance_score' AND json_type(a,'$.action.choice')='text'
+            AND a->>'$.action.confidence' BETWEEN 0 AND 1 AND a->>'$.still_useful.noul' BETWEEN 0 AND 1
+            AND a->>'$.foundational.noul' BETWEEN 0 AND 1 AND a->>'$.harmful.noul' BETWEEN 0 AND 1"#
+        return policy_grid(one_row(select_rows(db,sql,exchange,true)))
+    }
+    let sql=r#"WITH x AS (SELECT ?1->'$.request.state.candidate' c,?1->'$.response.answers' a)
+        SELECT json_object('admission',json_array(json_object('source',c->>'source_type','kind',c->>'kind',
+            'available',json('true'),'score',a->>'$.worth_saving.noul','boost',0.0)),'pruning',json_array())
+        FROM x WHERE c->>'proposal_id'=?1->>'$.candidate.proposal_id' AND c->>'content'=?1->>'$.candidate.content'
+        AND c->>'kind'=?1->>'$.candidate.kind' AND c->>'source_type'=?1->>'$.candidate.source_type'
+        AND json_type(a,'$.worth_saving.noul') IN ('integer','real') AND a->>'$.worth_saving.noul' BETWEEN 0 AND 1"#
+    policy_grid(one_row(select_rows(db,sql,exchange,true)))
+}
+
+// Single-candidate strict subset. Reject unknown, duplicate or partial answers.
+// Never forward untrusted free-form reasons or links into a write operation.
+priv fn chat_record(db:u64,purpose:str,exchange:str) -> str needs { SQLite } {
+    let id=if purpose=="admission" { "proposal_id" } else { "memory_id" }
+    let allowed=if purpose=="admission" { "'remember','reject','defer','needs_context','evidence_only'" } else { "'archive','cool','quarantine','keep','orphan_strand'" }
+    let sql=r#"WITH x AS (SELECT ?1->>'$.response.choices[0].message.content' body),
+        y AS (SELECT body,body->'$.decisions[0]' d FROM x WHERE json_valid(body))
+        SELECT json_object('action',lower(trim(d->>'action')),'confidence',d->>'confidence') FROM y
+        WHERE json_type(?1,'$.request.messages')='array' AND json_type(?1,'$.response.choices[0].message.content')='text'
+        AND json_array_length(body,'$.decisions')=1 AND json_type(d,'$.action')='text'
+        AND json_type(d,'$.reason')='text' AND length(trim(d->>'reason'))>0
+        AND json_type(d,'$.confidence') IN ('integer','real') AND d->>'confidence' BETWEEN 0 AND 1
+        AND NOT EXISTS(SELECT 1 FROM json_tree(body) WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1)"#
+    sql.push(" AND json_type(d,'$$.$id')='text' AND length(trim(d->>'$id'))>0 AND trim(d->>'$id')=(?1->'candidate')->>'$id' AND lower(trim(d->>'action')) IN ($allowed)")
+    one_row(select_rows(db,sql,exchange,true))
+}

@@ -22,6 +22,14 @@ with tempfile.TemporaryDirectory() as tmp:
             want.update(successes=a.successes,failures=a.failures,idle_days=a.idle_days,score=a.confidence,parts=a.parts(),required=b.required,streak=b.streak)
         assert got==want,(pid,got,want)
         count+=1
+    def gate(ids):
+        expected=pv.gate(s,ids).as_dict()['verdicts']
+        before=c.serialize()
+        actual=read(db,'procedure-gate',json.dumps(ids))
+        assert c.serialize()==before
+        fields={'procedure_id','required','successes','failures','streak','verdict'}
+        assert actual==[{k:v for k,v in row.items() if k in fields} for row in expected]
+    gate(['missing',' missing ',''])
     check('missing')
     pc._ensure(s)
     for age in (-1,0,45,180,181):
@@ -32,8 +40,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     moment=now-timedelta(days=age+i)
                     c.execute('insert into procedure_outcomes values(?,?,?,?)',(uid,pc.SUCCESS if grade=='s' else pc.FAILURE,moment.isoformat(),'never expose this note'))
             check(uid)
+    gate(['sample-0-fsss','sample-0-sssf','sample-0-fsss','sample-0-ss','missing'])
     with c:
         c.execute('alter table procedure_outcomes rename column outcome to damaged')
     check('broken')
+    gate(['broken'])
     s.close()
     print(count,'paired confidence and validation diagnostics, absent and malformed tables passed')

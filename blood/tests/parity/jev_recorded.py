@@ -53,6 +53,12 @@ with tempfile.TemporaryDirectory() as home:
     assert text.count(seam) == 1
     entry.write_text(text.replace(seam, '''let fixture=std.sys.Env.var("TEST_RECORD") ?? ""
         if hex_digest(std.bytes.of_str(fixture),64)!="51b237e6919ddd644c8c64e4379c6ae07cac28ea48f92ab55d7515188df47996" { return "" }
+        let digest=hex_digest(std.bytes.of_str(fixture),64)
+        if !judge_record(db,false,"jev","pruning",fixture,digest).is_empty() ||
+           !judge_record(db,true,"chat","pruning",fixture,digest).is_empty() ||
+           !judge_record(db,true,"jev","admission",fixture,digest).is_empty() ||
+           !judge_record(db,true,"chat","admission",fixture,digest).is_empty() ||
+           !judge_record(db,true,"jev","pruning",fixture,"").is_empty() { return "" }
         return shadow_prune(db,label,threshold,fixture)'''))
     binary = src/'replay'
     subprocess.run(['blood','build','--release','-o','replay'],cwd=src,check=True,timeout=180)

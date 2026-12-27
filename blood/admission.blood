@@ -56,6 +56,10 @@ fn split_turn(text: str, extraction:bool) -> Vec<str> needs { CueRegex } {
 }
 
 fn extract_turn(text: str, role: str) -> Vec<ProposalFact> needs { CueRegex, SQLite } {
+    extract_at(text,role,"now")
+}
+
+fn extract_at(text:str,role:str,day:str) -> Vec<ProposalFact> needs { CueRegex, SQLite } {
     let out: Vec<ProposalFact> = []
     let seen: Vec<str> = []
     if role != "user" && role != "assistant" { return out }
@@ -82,7 +86,7 @@ fn extract_turn(text: str, role: str) -> Vec<ProposalFact> needs { CueRegex, SQL
         else if cue(s,r#"\b(project|uses|requires|depends on|belongs to|is located|is stored)\b"#) > 0 { fact.kind = "semantic"; fact.importance = 0.65; fact.confidence = 0.62; fact.volatility = 0.35 }
         else if !explicit { continue }
         if role == "assistant" { fact.confidence = 0.58 }
-        let anchored=calendar_text(s,"now",false)
+        let anchored=calendar_text(s,day,false)
         if !anchored.is_empty() { fact.content=anchored }
         seen.push(key)
         out.push(fact)

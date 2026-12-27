@@ -75,3 +75,31 @@ fn procedure_sync(path:str,apply:bool) -> str needs { SQLite, std.os.Libc } {
     if out.is_empty() || !exec_sql(db,"COMMIT") { return "" }
     out
 }
+
+// Ordered batch gate for a harness that has already resolved visibility.
+// Return only identifiers supplied by the caller and counts, never run notes.
+fn procedure_gate(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let ids=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if ids.len()>128 { return "" }
+    let unique:Vec<str>=[]
+    for raw in ids {
+        let id=raw.trim()
+        if id.is_empty() || unique.contains(id) { continue }
+        if !safe_field(id) || credential(id) || id.len()>128 { return "" }
+        unique.push(id.clone())
+    }
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='procedure_outcomes' AND type='table'")
+    if exists<0 { return "" }
+    let source="(SELECT NULL procedure_id,NULL at,NULL outcome WHERE 0)"
+    let missing="unvalidated"
+    if exists==1 {
+        if scalar(db,"SELECT count(*) FROM pragma_table_info('procedure_outcomes') WHERE name IN ('procedure_id','at','outcome','note')")==4 {
+            source="procedure_outcomes"
+        } else { missing="unreadable" }
+    }
+    let sql="WITH ids AS (SELECT key pos,value pid FROM json_each(?1)), runs AS (SELECT pid,pos,outcome,at FROM ids JOIN $source ON procedure_id=pid), "
+    sql.push("counts AS (SELECT pos,count(*) n,count(*) FILTER(WHERE outcome='success') wins,count(*) FILTER(WHERE outcome='failure') losses,max(CASE WHEN outcome IS NOT 'success' THEN at END) last_bad FROM runs GROUP BY pos), ")
+    sql.push("scores AS (SELECT *, (SELECT count(*) FROM runs r WHERE r.pos=ids.pos AND outcome='success' AND (last_bad IS NULL OR at>last_bad)) streak FROM ids LEFT JOIN counts USING(pos)) ")
+    sql.push("SELECT json_object('procedure_id',pid,'required',3,'successes',coalesce(wins,0),'failures',coalesce(losses,0),'streak',streak,'verdict',CASE WHEN n IS NULL THEN '$missing' WHEN streak>=3 THEN 'offered' ELSE 'withheld' END) FROM scores ORDER BY pos")
+    select_rows(db,sql,std.json.encode(unique),true)
+}
