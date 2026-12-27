@@ -55,7 +55,7 @@ fn tool_choice(db:u64,task:str) -> str needs { SQLite,CueRegex } {
     let sql="WITH runs AS ($source), "
     sql.push(r#"recent AS (SELECT procedure_id,max(at) last_at FROM runs GROUP BY procedure_id ORDER BY last_at DESC LIMIT 200),
       tools AS (SELECT procedure_id,substr(procedure_id,length(?1)+3) tool FROM recent WHERE substr(procedure_id,1,length(?1)+2)=lower(?1)||'::' ORDER BY last_at DESC LIMIT 50),
-      outcomes AS (SELECT tool,outcome,sum(outcome!='success') OVER(PARTITION BY tool ORDER BY at DESC ROWS UNBOUNDED PRECEDING) breaks FROM runs JOIN tools USING(procedure_id)),
+      outcomes AS (SELECT tool,outcome,sum(outcome!='success') OVER(PARTITION BY tool ORDER BY at DESC,outcome='success' ROWS UNBOUNDED PRECEDING) breaks FROM runs JOIN tools USING(procedure_id)),
       ranked AS (SELECT tool,count(*) FILTER(WHERE breaks=0 AND outcome='success') streak,count(*) FILTER(WHERE outcome='failure') failures FROM outcomes GROUP BY tool ORDER BY streak DESC,failures,tool),
       decision AS (SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM ranked) THEN 'no_evidence' WHEN streak<3 THEN 'no_validated_tool' WHEN (SELECT count(*) FROM ranked r WHERE r.streak=b.streak AND r.failures=b.failures)>1 THEN 'tie' ELSE 'preferred' END verdict,b.tool FROM (SELECT 1) LEFT JOIN (SELECT * FROM ranked LIMIT 1) b)
       SELECT json_object('task_type',lower(?1),'verdict',verdict,'tool',CASE WHEN verdict='preferred' THEN tool ELSE '' END) FROM decision WHERE NOT EXISTS(SELECT 1 FROM tools WHERE tool GLOB '*[^a-zA-Z0-9_.-]*' OR length(tool)>80)"#)

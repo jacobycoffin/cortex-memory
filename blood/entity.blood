@@ -92,15 +92,21 @@ fn apply_entity(db: u64, arg: str) -> str needs { SQLite, CueRegex } {
     let target = c.target.trim()
     if !safe_field(source) || !safe_field(target) || !safe_field(c.actor) || entity_key(source)==entity_key(target) { return "" }
     if refused_write(source,target,c.actor) { return "" }
+    return entity_merge_tx(db,source,target,c.actor,"")
+}
+
+// The relations adapter provides a review table and a freshness token. The
+// original lifecycle API retains its existing consent and ledger contract.
+fn entity_merge_tx(db:u64,source:str,target:str,actor:str,token:str) -> str needs { SQLite } {
     let schema = "CREATE TABLE IF NOT EXISTS entity_merges(merge_id TEXT PRIMARY KEY,source_id TEXT NOT NULL,target_id TEXT NOT NULL,aliases_moved INTEGER NOT NULL DEFAULT 0,aliases_dropped INTEGER NOT NULL DEFAULT 0,memories_touched INTEGER NOT NULL DEFAULT 0,alias_rows_json TEXT NOT NULL DEFAULT '{}',memory_rows_json TEXT NOT NULL DEFAULT '[]',by TEXT NOT NULL,at TEXT NOT NULL,undone_at TEXT); CREATE INDEX IF NOT EXISTS idx_entity_merges_at ON entity_merges(at);"
-    if !exec_sql(db,schema) { return "" }
-    let input: Vec<str> = [source.clone(),target.clone(),c.actor.clone()]
+    if token.is_empty() && !exec_sql(db,schema) { return "" }
+    let input: Vec<str> = [source.clone(),target.clone(),actor.clone()]
     if select_rows(db,"CREATE TEMP TABLE request AS SELECT lower(hex(randomblob(6))) AS mid,?1->>0 AS src,?1->>1 AS dst,?1->>2 AS actor",std.json.encode(input),true)!="[]" { return "" }
     let snap = alias_snapshot()
     if !exec_sql(db,"CREATE TEMP TABLE original AS SELECT wanted,($snap) AS data FROM (SELECT src AS wanted FROM request UNION ALL SELECT dst FROM request)") { return "" }
     let aliases = select_rows(db,"SELECT json_quote(alias_key) FROM entity_aliases WHERE entity_id=?1",source,true)
     let keys = try { std.json.decode<Vec<str>>(aliases)? } catch { std.json.Bad { .. } => return "" }
-    if keys.is_empty() { return "" }
+    if keys.is_empty() && token.is_empty() { return "" }
     keys.push(entity_key(source))
     let raw = select_rows(db,"SELECT json_object('id',id,'names',json(entities_json)) FROM memories WHERE json_array_length(entities_json)>0 ORDER BY id","",false)
     let records = try { std.json.decode<Vec<MergeNames>>(raw)? } catch { std.json.Bad { .. } => return "" }
@@ -119,6 +125,18 @@ fn apply_entity(db: u64, arg: str) -> str needs { SQLite, CueRegex } {
     }
     if select_rows(db,"CREATE TEMP TABLE edits AS SELECT value->>'id' AS uid,value->'after' AS names FROM json_each(?1)",std.json.encode(changes),true)!="[]" { return "" }
     if scalar(db,"SELECT count(*) FROM edits JOIN guarded ON uid=id")!=0 { return "" }
+    if !token.is_empty() {
+        if scalar(db,"SELECT count(*) FROM edits WHERE uid NOT IN (SELECT id FROM visible_rel)")!=0 { return "" }
+        let context=rel_rows(db,"SELECT json_array(src,dst,a.data,b.data,nodes) FROM request,review_data JOIN original a ON a.wanted=src JOIN original b ON b.wanted=dst")
+        if context.is_empty() || context=="[]" { return "" }
+        let payload=std.json.encode(changes)
+        let digest=hex_digest(std.bytes.of_str("$context$payload"),64)
+        if digest.is_empty() { return "" }
+        if token=="preview" {
+            return select_rows(db,"SELECT json_object('digest',?1,'kind_conflict',kind_conflict,'summary_conflict',summary_conflict,'memories',(SELECT count(*) FROM edits),'aliases',(SELECT json_array_length(data) FROM original,request WHERE wanted=src)) FROM review_data",digest,true)
+        }
+        if token!=digest || scalar(db,"SELECT kind_conflict FROM review_data")!=0 { return "" }
+    }
     let sql = "UPDATE memories SET entities_json=edits.names FROM edits WHERE id=uid; "
     sql.push("INSERT INTO entity_aliases(entity_id,alias_key,alias,source,hits,created_at,updated_at) SELECT dst,alias_key,alias,source,hits,created_at,updated_at FROM entity_aliases,request WHERE entity_id=src ON CONFLICT(entity_id,alias_key) DO UPDATE SET hits=entity_aliases.hits+excluded.hits; ")
     sql.push("DELETE FROM entity_aliases WHERE entity_id=(SELECT src FROM request)")

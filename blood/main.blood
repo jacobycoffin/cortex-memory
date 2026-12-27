@@ -736,6 +736,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         }
         return
     }
+    if !args.is_empty() && args[0]=="--relations" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            let result=relations_command(args)
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
     if !args.is_empty() && args[0] == "--migrate" {
         provide { std.os.Libc, SQLite, CueRegex } {
             if args.len() != 5 || args[4] != "--assume-copy" || (args[2] != "apply" && args[2] != "reverse") { std.os.exit(1) }

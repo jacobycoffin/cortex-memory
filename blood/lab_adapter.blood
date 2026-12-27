@@ -56,7 +56,7 @@ fn lab_search(db:u64, folder:str, query:str, graph:bool) -> str needs { SQLite, 
         seeds.push(Pick {id:row.id.clone(),score:(4*lexical+5*semantic).to_f64()/9000.0,cost:0})
     }
     if graph && !seeds.is_empty() {
-        let scores=select_rows(db,graph_sql(false,true),std.json.encode(seeds),true)
+        let scores=select_rows(db,graph_sql(false,true,active_association_gate(db)),std.json.encode(seeds),true)
         let weights=try { std.json.decode<Vec<GraphWeight>>(scores)? } catch { std.json.Bad { .. } => return "" }
         for i in 0..signals.len() {
             for w in weights {

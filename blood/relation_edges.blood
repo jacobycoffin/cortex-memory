@@ -1,0 +1,102 @@
+namespace cortex
+
+// Caller supplies a trusted edge alias e. Reuse the predicate on each hop.
+fn association_gate(feedback:bool,epoch:bool) -> str {
+    let sql=" AND e.src_id!=e.dst_id "
+    if feedback {
+        sql.push(r#" AND NOT EXISTS(SELECT 1 FROM edge_feedback f WHERE f.polarity='unrelated' AND
+           ((f.left_id=e.src_id AND f.right_id=e.dst_id) OR (f.right_id=e.src_id AND f.left_id=e.dst_id))) "#)
+    }
+    if epoch {
+        sql.push(r#" AND (NOT EXISTS(SELECT 1 FROM edge_quarantine WHERE key='__epoch__') OR
+          julianday(e.created_at)<(SELECT julianday(adopted_at) FROM edge_quarantine WHERE key='__epoch__') OR
+          EXISTS(SELECT 1 FROM edge_quarantine WHERE key=e.src_id||'|'||e.dst_id||'|'||e.relation AND coalesce(released_at,'')!='') OR
+          (SELECT count(DISTINCT w.evidence_type) FROM edge_evidence w WHERE w.relation=e.relation AND w.evidence_type!='legacy_unattributed'
+          AND ((w.src_id=e.src_id AND w.dst_id=e.dst_id) OR (w.src_id=e.dst_id AND w.dst_id=e.src_id)))>=2) "#)
+    }
+    sql
+}
+
+fn relation_neighbors(db:u64,only_scoring:bool) -> str needs { SQLite } {
+    let gate=association_gate(true,true)
+    let sql="WITH pairs AS (SELECT e.*,coalesce((1 $gate),0) scoring FROM edges e,rq WHERE (src_id=a OR dst_id=a) "
+    if only_scoring { sql.push("AND relation NOT IN ('contradicts','supersedes') AND weight>0 $gate ") }
+    else { sql.push("AND (src_id=b OR dst_id=b) AND a<>b ") }
+    sql.push(r#"AND src_id IN (SELECT id FROM visible_rel) AND dst_id IN (SELECT id FROM visible_rel)
+      AND EXISTS(SELECT 1 FROM memory_recall_memberships x JOIN memory_recall_memberships y USING(recall_set_id)
+      JOIN memory_recall_sets s USING(recall_set_id) WHERE x.memory_id=e.src_id AND y.memory_id=e.dst_id
+      AND x.revoked_at IS NULL AND y.revoked_at IS NULL AND x.eligibility='primary' AND y.eligibility='primary' AND s.status='active')
+      ORDER BY weight DESC,src_id,dst_id,relation LIMIT 50),
+      witnesses AS (SELECT p.src_id,p.dst_id,p.relation,w.evidence_type t,count(*) n,
+      CASE WHEN w.evidence_type='user_feedback' THEN 3 WHEN w.evidence_type IN ('explicit_wikilink','migrated_explicit_wikilink','migrated_structured_claim_conflict') THEN 2 ELSE 0 END origin
+      FROM pairs p JOIN edge_evidence w ON p.relation=w.relation AND ((p.src_id=w.src_id AND p.dst_id=w.dst_id) OR
+      (p.src_id=w.dst_id AND p.dst_id=w.src_id)) GROUP BY p.src_id,p.dst_id,p.relation,t ORDER BY t)
+      SELECT json_object('src',p.src_id,'dst',p.dst_id,'relation',p.relation,'weight',p.weight,'scoring',p.scoring,
+      'strength',CASE WHEN weight>=0.8 THEN 'strongly' WHEN weight>=0.5 THEN 'moderately' WHEN weight>=0.25 THEN 'weakly' ELSE 'very weakly' END,
+      'origin',CASE max(origin) WHEN 3 THEN 'human' WHEN 2 THEN 'document' ELSE 'machine' END,
+      'mixed',count(DISTINCT origin)>1,'citable',coalesce(max(origin),0)>=2,'witnesses',json_group_object(t,n ORDER BY t) FILTER(WHERE t IS NOT NULL))
+      FROM pairs p LEFT JOIN witnesses USING(src_id,dst_id,relation) GROUP BY p.src_id,p.dst_id,p.relation ORDER BY weight DESC,p.src_id,p.dst_id,p.relation"#)
+    rel_rows(db,sql)
+}
+
+fn relation_feedback(db:u64) -> str needs { SQLite } {
+    if scalar(db,r#"SELECT a<>b AND a IN (SELECT id FROM visible_rel) AND b IN (SELECT id FROM visible_rel)
+        AND NOT EXISTS(SELECT 1 FROM edges WHERE ((src_id=a AND dst_id=b) OR (src_id=b AND dst_id=a))
+        AND relation IN ('contradicts','supersedes')) FROM rq"#)!=1 { return "" }
+    if !exec_sql(db,r#"DELETE FROM edge_feedback WHERE (left_id,right_id) IN (SELECT b,a FROM rq);
+        INSERT OR REPLACE INTO edge_feedback SELECT a,b,c,'',stamp FROM rq;
+        CREATE TEMP TABLE prior AS SELECT e.* FROM edges e,rq WHERE (src_id=a AND dst_id=b) OR (src_id=b AND dst_id=a) LIMIT 1;
+        DELETE FROM edge_decay WHERE (src_id,dst_id,relation) IN (SELECT src_id,dst_id,relation FROM prior);
+        UPDATE edges SET weight=iif(c='related',min(1.0,max(0.8,weight+0.1)),0.02),
+          evidence_count=evidence_count+(c='related'),last_reinforced_at=stamp FROM rq
+          WHERE (src_id,dst_id,relation) IN (SELECT src_id,dst_id,relation FROM prior);
+        INSERT INTO edges SELECT min(a,b),max(a,b),'related',0.8,1,stamp,stamp FROM rq WHERE c='related' AND NOT EXISTS(SELECT 1 FROM prior);
+        INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,created_at)
+          SELECT lower(hex(randomblob(16))),min(a,b),max(a,b),'related','user_feedback','user_feedback:'||a||':'||b,
+          'a person said these two are related',stamp FROM rq WHERE c='related' AND NOT EXISTS(SELECT 1 FROM prior)"#) { return "" }
+    rel_rows(db,"SELECT json_object('polarity',c,'veto',c='unrelated') FROM rq")
+}
+
+// Explicit machine observations only. User feedback has its own path.
+fn relation_witness(db:u64) -> str needs { SQLite } {
+    if scalar(db,r#"SELECT a<>b AND a IN (SELECT id FROM visible_rel) AND b IN (SELECT id FROM visible_rel)
+        AND c IN ('related','co_used','co_observed','contradicts') AND d IN ('co_used','co_observed','co_retrieval','similarity')
+        AND NOT EXISTS(SELECT 1 FROM edge_feedback WHERE polarity='unrelated' AND min(left_id,right_id)=min(a,b) AND max(left_id,right_id)=max(a,b)) FROM rq"#)!=1 { return "" }
+    if !exec_sql(db,r#"INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,created_at)
+        SELECT lower(hex(randomblob(16))),min(a,b),max(a,b),c,d,f,'Local observation',stamp FROM rq
+        WHERE true ON CONFLICT(src_id,dst_id,relation,evidence_type,evidence_key) DO NOTHING;
+        INSERT INTO edges SELECT min(a,b),max(a,b),c,0.25,1,stamp,stamp FROM rq WHERE changes()=1
+        ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET evidence_count=evidence_count+1,last_reinforced_at=excluded.last_reinforced_at"#) { return "" }
+    rel_rows(db,"SELECT json_object('added',changes())")
+}
+
+fn relation_fade(db:u64,apply:bool) -> str needs { SQLite } {
+    if !exec_sql(db,r#"CREATE TEMP TABLE fading AS WITH ages AS (
+        SELECT e.src_id,e.dst_id,e.relation,coalesce(l.base_weight,e.weight) base,e.weight,l.faded_to,a,
+        max(0,julianday(a)-coalesce(julianday(last_reinforced_at),julianday(created_at))) idle
+        FROM edges e LEFT JOIN edge_decay l USING(src_id,dst_id,relation),rq
+        WHERE src_id IN (SELECT id FROM visible_rel) AND dst_id IN (SELECT id FROM visible_rel)
+        ORDER BY last_reinforced_at LIMIT 5000)
+        SELECT *,max(base*0.25,round(base*pow(0.5,idle/120.0),4)) target FROM ages WHERE pow(0.5,idle/120.0)<0.999"#) { return "" }
+    if apply {
+        if scalar(db,"SELECT count(*) FROM fading WHERE faded_to IS NOT NULL AND weight<>faded_to")!=0 ||
+            !exec_sql(db,r#"INSERT OR REPLACE INTO edge_decay SELECT src_id,dst_id,relation,base,target,a FROM fading;
+            UPDATE edges AS e SET weight=target FROM fading l WHERE e.src_id=l.src_id AND e.dst_id=l.dst_id AND e.relation=l.relation"#) { return "" }
+    }
+    rel_rows(db,"SELECT json_object('planned',count(*)) FROM fading")
+}
+
+fn relation_restore(db:u64) -> str needs { SQLite } {
+    if scalar(db,r#"SELECT count(*) FROM edge_decay l LEFT JOIN edges e USING(src_id,dst_id,relation)
+        WHERE e.weight IS NOT l.faded_to OR l.src_id NOT IN (SELECT id FROM visible_rel) OR l.dst_id NOT IN (SELECT id FROM visible_rel)"#)!=0 ||
+        !exec_sql(db,r#"UPDATE edges AS e SET weight=base_weight FROM edge_decay l WHERE e.src_id=l.src_id AND e.dst_id=l.dst_id AND e.relation=l.relation;
+        DELETE FROM edge_decay"#) { return "" }
+    rel_rows(db,"SELECT json_object('restored',changes())")
+}
+
+fn active_association_gate(db:u64) -> str needs { SQLite } {
+    let f=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='edge_feedback'")
+    let q=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='edge_quarantine'")
+    if f<0 || q<0 { return " AND 0 " }
+    association_gate(f>0,q>0)
+}

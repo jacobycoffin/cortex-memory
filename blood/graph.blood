@@ -2,11 +2,11 @@ namespace cortex
 
 // Single-seed CortexStore.association_scores, with the original two-hop cap.
 // Bound each frontier before building transitions. Do not infer reverse support.
-fn graph_statement(two: bool) -> str { graph_sql(two,false) }
+fn graph_statement(two: bool) -> str { graph_sql(two,false,"") }
 
 // Direct callers provide only candidates that passed the visibility and content
 // checks. Restrict both endpoints to that set; never let hidden neighbors vote.
-fn graph_sql(two: bool, direct: bool) -> str {
+fn graph_sql(two: bool, direct: bool, gate:str) -> str {
     let sql = ""
     sql.push("WITH ")
     if direct {
@@ -20,6 +20,7 @@ fn graph_sql(two: bool, direct: bool) -> str {
     sql.push(r#"AND dm.revoked_at IS NULL AND dm.eligibility='primary' "#)
     sql.push(r#"JOIN memory_recall_sets rs ON rs.recall_set_id=sm.recall_set_id AND rs.status='active' "#)
     if direct { sql.push("WHERE e.src_id IN (SELECT id FROM allowed) AND e.dst_id IN (SELECT id FROM allowed) ") }
+    sql.push(gate)
     sql.push("), ")
     sql.push(r#"factors(rel,factor,both) AS (VALUES ('related',0.55,1),('co_used',0.90,1),('co_observed',0.30,1), "#)
     sql.push(r#"('sleep_replay',0.60,1),('vault_link',0.80,1),('same_subject',0.90,1),('same_context',0.75,1), "#)
