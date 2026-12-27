@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,17 @@ from tests._bootstrap import ROOT  # noqa: F401  (loads the package as ``cortex`
 from cortex import plain_summary
 from cortex.cli import main as cli_main
 from cortex.store import CortexStore
+
+
+def _ago(days: int) -> str:
+    """An ISO timestamp `days` before the real clock.
+
+    Fixtures that the code compares against `date('now', ...)` must be relative to
+    today, not pinned to a calendar date: a hardcoded 2026-11-20 sat inside the 30-day
+    expiry window when it was written and fell out of it on 2026-12-20, failing CI on
+    every branch for a reason that had nothing to do with the branch.
+    """
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000+00:00")
 
 
 class _Base(unittest.TestCase):
@@ -51,7 +63,8 @@ class _Base(unittest.TestCase):
 
     def proposal(self, kind: str = "association", *, src: str | None = None,
                  dst: str | None = None, status: str = "proposed",
-                 created_at: str = "2026-11-27T10:00:00.000+00:00") -> str:
+                 created_at: str | None = None) -> str:
+        created_at = created_at or _ago(1)
         src = src or self.memory("The deploy target is the workhorse MacBook.")
         dst = dst or self.memory("Test suites run on the MacBook, not the VPS.")
         run_id = "run-" + kind
@@ -321,15 +334,16 @@ class StatusVisibilityTests(_Base):
         self.assertIn("cortex-memory proposals", out)
 
     def test_status_reports_expiry_as_a_warning_not_a_clean_zero(self) -> None:
-        self.proposal(status="expired", created_at="2026-11-20T10:00:00.000+00:00")
+        self.proposal(status="expired", created_at=_ago(1))
         lines = plain_summary.status_lines(self.store._conn)
         expired_line = next(line for line in lines if "expired unreviewed" in line)
         self.assertIn("timed out without a decision", expired_line)
 
     def test_old_expiry_falls_outside_the_window(self) -> None:
         """created_at is ISO text, so a naive `>= datetime('now', ...)` comparison would
-        wrongly count rows from any month (an ISO 'T' sorts above a space)."""
-        self.proposal(status="expired", created_at="2026-07-13T17:49:15.305+00:00")
+        wrongly count rows from any month (an ISO 'T' sorts above a space). The fixture is
+        relative to today so the case stays outside the window as the calendar moves."""
+        self.proposal(status="expired", created_at=_ago(400))
         lines = plain_summary.status_lines(self.store._conn)
         expired_line = next(line for line in lines if "expired unreviewed" in line)
         self.assertIn("0 in the last", expired_line)
