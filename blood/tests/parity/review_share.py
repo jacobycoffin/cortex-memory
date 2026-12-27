@@ -4,7 +4,7 @@ from reader import ROOT, Path, isolate, tempfile, subprocess, json
 
 with tempfile.TemporaryDirectory() as tmp:
     Store = isolate(tmp)
-    home = Path(tmp)
+    home = Path(tmp).resolve()
     src, dst = home/'src.db', home/'dst.db'
     sender, receiver = Store(src), Store(dst)
     for db in (src,dst): db.chmod(0o600)
@@ -72,5 +72,29 @@ with tempfile.TemporaryDirectory() as tmp:
             input=''.join(json.dumps(x)+'\n' for x in req),text=True,timeout=8)
         assert not json.loads(out.splitlines()[-1])['result'].get('isError')
         assert (text in out)==(audience=='amber'),out
+    def transition(op,proof=digest,fail=False):
+        before=c.execute('pragma data_version').fetchone()[0]
+        p=subprocess.run([ROOT/'cortex-bin','--sync',dst,op,local,proof],env={'HOME':tmp,'PATH':''},
+                         text=True,capture_output=True,timeout=8)
+        assert p.returncode==int(fail),(op,p.stderr)
+        if fail:
+            assert not p.stdout and before==c.execute('pragma data_version').fetchone()[0]
+        else:
+            return json.loads(p.stdout)['state']
+    transition('revoke-v2','0'*64,True)
+    assert transition('revoke-v2')=='archived'
+    transition('revoke-v2',fail=True)
+    call('review-v2',digest,True)
+    def visible():
+        return text in subprocess.check_output([ROOT/'cortex-bin','--mcp','--db',dst],
+            env=dict(HOME=tmp,PATH='',CORTEX_BLOOD_CHANNEL='amber'),
+            input=''.join(json.dumps(x)+'\n' for x in req),text=True,timeout=8)
+    assert not visible()
+    c.execute("UPDATE memories SET scope_json=json_object('channel','blue')")
+    c.commit()
+    transition('restore-v2',fail=True)
+    c.execute("UPDATE memories SET scope_json=json_object('channel','amber')")
+    c.commit()
+    assert transition('restore-v2')=='active' and visible()
     sender.close();receiver.close()
     print('v2: private export, explicit digest, audience and origin, review, tamper, rollback, replay and MCP isolation passed')

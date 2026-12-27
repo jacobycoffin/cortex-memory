@@ -17,6 +17,18 @@ fn surface_open(input_path: str, write: bool) -> u64 needs { SQLite, std.os.Libc
     0
 }
 
+// A pathname can be reused by a different tenant while a device is away.
+// Pin the original recall-set lineage whenever a destination is available.
+priv fn bind_destination(q:u64,db:u64) -> bool needs { SQLite } {
+    if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return false }
+    let lineage=one_row(select_rows(db,"SELECT json_quote(recall_set_id) FROM memory_recall_sets ORDER BY rowid LIMIT 1","",false))
+    if lineage.len()<3 || !exec_sql(q,"CREATE TABLE IF NOT EXISTS profile_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),lineage TEXT NOT NULL)") { return false }
+    if scalar(q,"SELECT count(*) FROM profile_binding")==0 {
+        if !write_step(q,"INSERT INTO profile_binding VALUES(1,?1)",lineage) || scalar(q,"SELECT changes()")!=1 { return false }
+    }
+    select_rows(q,"SELECT 1 FROM profile_binding WHERE singleton=1 AND lineage=?1",lineage,true)=="[1]"
+}
+
 fn queue_key(text: str) -> str needs { SQLite } {
     let bytes = terminated("semantic")
     bytes.push_str_range(text,0,text.len())
@@ -29,17 +41,26 @@ priv fn deliver(db: u64, key: str, text: str, stage: bool) -> str needs { SQLite
     let digest = hex_digest(std.bytes.of_str(text),64)
     if digest.len() != 64 { return "" }
     let seen = select_rows(db,"SELECT digest='$digest' FROM blood_replays WHERE op=?1",key,true)
-    if seen == "[1]" && exec_sql(db,"COMMIT") { return "duplicate" }
+    if seen == "[1]" { return if exec_sql(db,"COMMIT") { "duplicate" } else { "" } }
+    if seen.is_empty() { return "" }
     if seen != "[]" { return "conflict" }
+    if key.len()==64 {
+        if stage { return "" }
+        let result=replay_change(db,text)
+        if result!="created" { return result }
+        if !write_step(db,"INSERT INTO blood_replays VALUES(?1,'$digest')",key) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+        return result
+    }
     let same = select_rows(db,"SELECT 1 FROM memories WHERE content=?1 AND kind='semantic' AND scope_json='{}' AND state<>'archived' LIMIT 1",text,true)
     let result = "duplicate"
     if same == "[]" {
+        if select_rows(db,"SELECT 1 FROM memories WHERE content_hash=?1 LIMIT 1",body_hash(text,false),true)!="[]" { return "conflict" }
         let uid = "offline-$key"
         let ok = if stage { proposal_tx(db,"stage",uid,text) } else { change_tx(db,"remember",uid,text,"technical") }
         if !ok { return "" }
         result = "created"
     } else if same != "[1]" { return "" }
-    if !write_step(db,"INSERT INTO blood_replays VALUES(?1,'$digest')",key) || !exec_sql(db,"COMMIT") { return "" }
+    if !write_step(db,"INSERT INTO blood_replays VALUES(?1,'$digest')",key) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
     result
 }
 
@@ -53,13 +74,19 @@ fn offline(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails 
         let fd = std.os.open(path,flags,384)?
         std.os.close(move fd)?
     }
-    let inspect = op == "status" || op == "render"
+    let inspect = op == "status" || op == "render" || op=="conflicts"
     let q = surface_open(path,!inspect)
     if q == 0 { return "" }
     defer SQLite.close(q)
     if !exec_sql(q,if inspect { "BEGIN" } else { "BEGIN IMMEDIATE" }) { return "" }
     if op == "init" {
-        if !exec_sql(q,"CREATE TABLE destination(path TEXT PRIMARY KEY, mode TEXT NOT NULL); CREATE TABLE pending(key TEXT UNIQUE NOT NULL,content TEXT NOT NULL,attempts INTEGER DEFAULT 0,parked INTEGER DEFAULT 0)") || !write_step(q,"INSERT INTO destination VALUES(?1,'${args[4]}')",args[3]) || !exec_sql(q,"COMMIT") { return "" }
+        if !exec_sql(q,"CREATE TABLE destination(path TEXT PRIMARY KEY, mode TEXT NOT NULL); CREATE TABLE pending(key TEXT UNIQUE NOT NULL,content TEXT NOT NULL,attempts INTEGER DEFAULT 0,parked INTEGER DEFAULT 0)") || !write_step(q,"INSERT INTO destination VALUES(?1,'${args[4]}')",args[3]) { return "" }
+        let target=surface_open(args[3],false)
+        if target!=0 {
+            defer SQLite.close(target)
+            if !bind_destination(q,target) { return "" }
+        }
+        if !exec_sql(q,"COMMIT") { return "" }
         return r#"{"initialized":true}"#
     }
     let n = scalar(q,"SELECT count(*) FROM pending")
@@ -74,6 +101,26 @@ fn offline(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails 
         return select_rows(q,"SELECT json_object('entries',count(*),'parked',coalesce(sum(parked),0),'attempts',coalesce(sum(attempts),0),'format','cortex-offline-1','note','') FROM pending","",false)
     }
     if args.len() != 4 { return "" }
+    if op=="import-jsonl" { return import_pending(q,args[3]) }
+    if op=="conflicts" && args[3]=="" {
+        return select_rows(q,"SELECT json_object('key',key,'attempts',attempts,'reason','conflict') FROM pending WHERE parked=1 ORDER BY rowid","",false)
+    }
+    if op=="retry" || op=="withdraw" {
+        let action=if op=="retry" { "UPDATE pending SET parked=0" } else { "DELETE FROM pending" }
+        if !write_step(q,"$action WHERE key=?1 AND parked=1",args[3]) || scalar(q,"SELECT changes()")!=1 || !exec_sql(q,"COMMIT") { return "" }
+        return r#"{"ok":true}"#
+    }
+    if op=="change" {
+        if scalar(q,"SELECT mode='local' FROM destination")!=1 { return "" }
+        let body=checked_change(q,args[3])
+        if body.is_empty() { return "" }
+        let key=hex_digest(std.bytes.of_str(body),64)
+        if key.len()!=64 { return "" }
+        let existing=select_rows(q,"SELECT content=?1 FROM pending WHERE key='$key'",body,true)
+        if existing=="[1]" { return r#"{"queued":false,"reason":"already queued"}"# }
+        if existing!="[]" || n>=500 || !write_step(q,"INSERT INTO pending(key,content) VALUES('$key',?1)",body) || scalar(q,"SELECT changes()")!=1 || !exec_sql(q,"COMMIT") { return "" }
+        return std.json.encode(key)
+    }
     if op == "enqueue" {
         let text = compact_query(args[3])
         if credential(args[3]) || credential(text) {
@@ -98,7 +145,9 @@ fn offline(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails 
     let db = surface_open(args[3],true)
     if db == 0 { return "" }
     defer SQLite.close(db)
-    let raw = select_rows(q,"SELECT json_array(key,content) FROM pending ORDER BY rowid","",false)
+    if !bind_destination(q,db) || !exec_sql(q,"COMMIT; BEGIN IMMEDIATE") || !bind_destination(q,db) ||
+        select_rows(q,"SELECT mode='stage' FROM destination WHERE path=?1",args[3],true)!="[$mode]" { return "" }
+    let raw = select_rows(q,"SELECT json_array(key,content,cast(parked as text)) FROM pending ORDER BY rowid","",false)
     let entries = try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
     let count: u64 = 0
     let stop = ""
@@ -106,7 +155,11 @@ fn offline(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails 
     for i in 0..entries.len() {
         let key = entries[i][0]
         let text = entries[i][1]
-        if !safe_field(text) || text.len() > 4000 || credential(text) || protected_class(text) != "technical" || text != compact_query(text) || key.len() != 16 || key != queue_key(text) { return "" }
+        if entries[i][2]=="1" { stop="entry $i: conflict"; note="explicit retry or withdrawal required"; break }
+        if entries[i][2]!="0" { return "" }
+        if key.len()==64 {
+            if stage || text.is_empty() || checked_change(q,text)!=text || key!=hex_digest(std.bytes.of_str(text),64) { return "" }
+        } else if !safe_field(text) || text.len() > 4000 || credential(text) || protected_class(text) != "technical" || text != compact_query(text) || key.len() != 16 || key != queue_key(text) { return "" }
         let done = deliver(db,key,text,stage)
         if done == "" || done == "conflict" {
             if !write_step(q,"UPDATE pending SET attempts=attempts+1,parked=${if done == "conflict" { "1" } else { "0" }} WHERE key=?1",key) { return "" }

@@ -270,46 +270,44 @@ SURFACE_ROWS = {
         "harness contract.",
     ),
     "offline_queue.py": (
-        ("sync.blood",),
-        ("tests/parity/offline.py",),
-        "SQLite queue local/stage replay and destination binding only; no JSONL "
-        "interchange, multi-node consistency or background worker.",
+        ("sync.blood", "offline_changes.blood"),
+        ("tests/parity/offline.py", "tests/parity/tenant_sync.py"),
+        "SQLite ordered replay, versioned local changes, parked conflicts and stage-only default JSONL import. No background worker, distributed consensus or arbitrary kinds.",
     ),
     "cross_project.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Aggregate project counts only; cross-project recall remains disabled.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator-authorized project pair and bounded token overlap only. No implicit bridging, FTS pool parity or script flag compatibility.",
     ),
     "scripts/cross_project.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Aggregate project counts only; cross-project recall remains disabled.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator-authorized project pair and bounded token overlap only. No implicit bridging, FTS pool parity or script flag compatibility.",
     ),
     "device_namespaces.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Explicit device narrowing only; no authentication or fleet tenancy.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Composite device, namespace and channel checks. No device authentication, implicit sync or scope removal.",
     ),
     "namespace.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Explicit namespace narrowing only; no authentication or scope widening.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Explicit operator namespace sets only. No derived metadata, harness context discovery or permissive empty audience.",
     ),
     "session_dedupe.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Distinct-session admission count only; one session cannot qualify a link.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator admission and unordered pair audit. No script flags or mutation of graph weights.",
     ),
     "scripts/session_dedupe.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Distinct-session admission count only; one session cannot qualify a link.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator admission and unordered pair audit. No script flags or mutation of graph weights.",
     ),
     "share_export.py": (
         ("federation.blood",),
         ("tests/parity/federation.py", "tests/parity/review_share.py"),
-        "Salted v1 verify and reviewed v2 narrowing import only; no transport, "
-        "sender authentication or v1 admission.",
+        "Redacted v1 export and verify, reviewed channel v2 import and reversible receiver revocation. No sender authentication, remote recall or v1 admission.",
     ),
     "dashboard.py": (
         ("viewer.blood", "viewer_assets.blood"),
@@ -718,8 +716,8 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(native + ('mechanics.blood','shadow_prune.blood','shadow_record.blood'), diff + ('tests/parity/jev_recorded.py','tests/parity/pruning_transport.py'),
                 'Candidate metadata and operator decisions, enabled empty CLI and one test-injected shadow decision. No default nonempty chat, application by model, or strand snapshots.')
         if path == 'fleet.py':
-            native, diff, remaining = done_row(('layer_merge.blood','main.blood','surface.blood'), ('tests/parity/layer_merge.py',),
-                'Two independent real synthetic searches and explicit post-authorization slot merge. No cross-store reads, discovery, policy enforcement, promotion, auditing or replication.')
+            native, diff, remaining = done_row(('fleet_grants.blood','tenancy.blood','federation.blood','layer_merge.blood','main.blood','surface.blood'), ('tests/parity/layer_merge.py','tests/parity/tenant_sync.py'),
+                'Explicit local grants with source revalidation, audit and bounded two-store reads. No daemon, authenticated principals, copied fleet DB, full retrieval scoring or provider wiring.')
         if path == 'latency_budget.py':
             native, diff, remaining = done_row(('reader.blood',), ('tests/parity/hybrid.py',),
                 'Explicit disabled, generous and expired hybrid deadlines versus budget_from, best lexical result retained. Not environment resolution or all search paths.')
