@@ -1,0 +1,4 @@
+namespace prefprobe
+
+struct Event { scope:u64, task:u64, episode:u64, rev:u64, value:u64, explicit:bool }
+struct Snapshot { scope:u64, task:u64, epoch:u64, value:u64, count:u64 }

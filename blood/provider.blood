@@ -1,0 +1,188 @@
+namespace cortex
+
+// Process-local registration. A store is supplied by the operator, never by a tool.
+struct Provider { name: str, path: str, initialized: bool, listed: Vec<str>, bodies: Vec<str>, reader: Option<RankSession>, writer: u64, resumed: bool }
+fn registry(name: str, path: str) -> Option<Provider> {
+    if name != "cortex" || !path.starts_with("/") || !safe_field(path) { return .None }
+    .Some(Provider { name:name.clone(),path:path.clone(),initialized:false,listed:[],bodies:[],reader:.None,writer:0,resumed:false })
+}
+
+fn preload(mut p: Provider) -> bool needs { SQLite, std.os.Libc } {
+    let valid = try { private_size(p.path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return false }
+    let .Some(s) = prepare_rank(p.path,6) else { return false }
+    defer release_rank(s)
+    p.initialized = scalar(s.db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1
+    p.initialized
+}
+
+fn clear_turn(mut p: Provider) {
+    p.listed = []
+    p.bodies = []
+}
+
+fn provider_fence() -> str { visibility_fence(false) }
+
+// Direct MCP remembers are unreviewed. They are local to the explicit
+// compatibility surface, never a new grant for provider prefetch.
+fn visibility_fence(direct: bool) -> str {
+    scoped_visibility(direct,false)
+}
+
+// ?1 is the trusted launch audience, never an MCP argument. Exact object
+// equality excludes composite or duplicate restrictions and wildcard scopes.
+fn scoped_visibility(direct: bool, channel_bound: bool) -> str {
+    let sql = "m.state IN ('active','cold') AND (m.approval_state IN ('operator_approved','automatic_approved')"
+    if direct { sql.push(" OR (m.approval_state='unreviewed' AND m.source_type IN ('mcp','cli') AND m.source_context='blood direct')") }
+    sql.push(") AND (json(m.scope_json)='{}'")
+    if channel_bound {
+        sql.push(" OR (length(?1) BETWEEN 1 AND 128 AND ?1 NOT GLOB '*[^A-Za-z0-9_.:-]*' AND json(m.scope_json)=json_object('channel',?1))")
+    }
+    sql.push(") AND ")
+    sql.push(base_fence())
+    sql
+}
+
+fn base_fence() -> str { applicability(false) }
+
+// Dated callers must supply records already filtered by prior_statement(true).
+// Never relax current membership, record role or context requirements.
+fn applicability(dated:bool) -> str {
+    let sql = "m.record_role IN ('canonical','claim') AND m.context_mode='standalone' AND json(m.preconditions_json)='{}' AND json(m.applicable_systems_json)='[]' AND json(m.applicable_versions_json)='[]' "
+    if dated {
+        sql.push("AND ((m.valid_from IS NOT NULL AND m.valid_to IS NOT NULL) OR NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id)) ")
+    } else {
+        sql.push("AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now')) AND (m.valid_to IS NULL OR julianday(m.valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id) AND NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id) ")
+    }
+    sql.push("AND EXISTS(SELECT 1 FROM memory_recall_memberships r JOIN memory_recall_sets s USING(recall_set_id) WHERE r.memory_id=m.id AND r.eligibility='primary' AND r.revoked_at IS NULL AND s.status='active')")
+    sql
+}
+
+fn lower_ascii(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        bytes.push_byte(if c >= 65 && c <= 90 { c+32 } else { c })
+    }
+    bytes.to_str() ?? ""
+}
+
+fn bounded_receipt(mut p: Provider, hits: Vec<Pick>, pool: Vec<Candidate>) -> str needs { CueRegex } {
+    let labels: Vec<str> = []
+    for h in hits {
+        if cue(h.id,r#"^[0-9a-f]{8}[0-9a-f-]*$"#) != 1 { continue }
+        let prefix = lower_ascii(cut_text(h.id,0,8))
+        let matches: u64 = 0
+        for peer in hits.view_of() {
+            if lower_ascii(peer.id).starts_with(prefix) { matches += 1 }
+        }
+        if matches != 1 || labels.contains("M:$prefix") { continue }
+        for c in pool.view_of() {
+            if c.id == h.id {
+                labels.push("M:$prefix")
+                p.listed.push(h.id.clone())
+                p.bodies.push(c.body.clone())
+                break
+            }
+        }
+        if labels.len() == 3 { break }
+    }
+    if labels.is_empty() { return "" }
+    "Cortex memory: ${comma_list(labels)}"
+}
+
+// No cached answer across WAL revisions. The shadow assessment never changes selection.
+fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> str needs { SQLite, CueRegex, std.os.Libc, std.sys.Env } fails { std.Malformed } {
+    clear_turn(mut p)
+    if !p.initialized || query.len() > 8192 || credential(query) { return "" }
+    let .Some(plan) = recall_plan(query) else { return "" }
+    let result = "{\"plan\":${std.json.encode(plan)},\"rows\":"
+    let ctx = if trial { "" } else { access_context() }
+    let logging = !ctx.is_empty()
+    if !plan.needs_memory && trace_enabled() { emit_slots("provider",[]) }
+    if !plan.needs_memory && !logging {
+        result.push(r#"[],"evidence":[],"shadow":[],"receipt":""}"#)
+        return result
+    }
+    if plan.temporal_mode != "current" { return "" }
+    let valid = try { private_size(p.path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return "" }
+    let .Some(s) = open_rank(p.path,plan.limit,trial || logging) else { return "" }
+    defer release_rank(s)
+    let expanded = expand_terms(query)?
+    if !exec_sql(s.db,if trial || logging { "BEGIN IMMEDIATE" } else { "BEGIN" }) { return "" }
+    if logging {
+        if !access_schema(s.db) { return "" }
+        if !p.resumed {
+            let block = resume_access(s.db,ctx)?
+            if block.is_empty() { return "" }
+            result = "{\"continuity\":$block,\"plan\":${std.json.encode(plan)},\"rows\":"
+        }
+        if !plan.needs_memory {
+            if !exec_sql(s.db,"COMMIT") { return "" }
+            p.resumed = true
+            result.push(r#"[],"evidence":[],"shadow":[],"receipt":""}"#)
+            return result
+        }
+    }
+    let raw = rank_pool(s,expanded)?
+    if raw.is_empty() { return "" }
+    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE ${provider_fence()} ORDER BY j.key",raw,true)
+    let candidates = try { std.json.decode<Vec<Candidate>>(eligible)? } catch { std.json.Bad { .. } => return "" }
+    let pool: Vec<Candidate> = []
+    for c in candidates {
+        if !safe_field(c.id) || c.id.len() > 128 || c.body.len() > 8192 || refused_write("",c.id,c.body) || protected_class(c.body) != "technical" { continue }
+        pool.push(c.clone())
+    }
+    let clean = std.json.encode(pool)
+    let scored=score_candidates(pool,expanded,plan.threshold,plan.graph_depth>1)?
+    apply_exclusions(mut scored,pool,query,plan.threshold)
+    let rows=select_hits(mut scored,plan.limit,plan.token_budget,false)
+    let inputs=select_rows(s.db,"SELECT json_object('id',j.value->>'id','direct',s.value->>'direct') FROM json_each(?1->0) j JOIN json_each(?1->1) s ON j.value->>'id'=s.value->>'id' ORDER BY j.key","[$rows,${std.json.encode(score_explanations(scored))}]",true)
+    if rows.is_empty() || inputs.is_empty() { return "" }
+    let task = task_class(s.db,query)
+    let shadow = calibrated(s.db,inputs,task)
+    if shadow.is_empty() { return "" }
+    let enforced = false
+    if trial {
+        let gate = select_rows(s.db,monitor_gate(),"",false)
+        if gate.is_empty() { return "" }
+        enforced = select_rows(s.db,"SELECT json_extract(?1,'$$[0].ready')",gate,true) == "[1]"
+        if !audit_trial(s.db,shadow,task,plan.mode,enforced) { return "" }
+        if enforced {
+            rows = select_rows(s.db,r#"SELECT a.value FROM json_each(?1,'$[0]') a JOIN json_each(?1,'$[1]') b ON (a.value->>'id')=(b.value->>'memory_id') WHERE (b.value->>'decision')<>'abstain' ORDER BY a.key"#,"[$rows,$shadow]",true)
+            if rows.is_empty() { return "" }
+        }
+    }
+    let evidence = select_rows(s.db,"SELECT json_object('id',m.id,'content',m.content,'kind',m.kind) FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') ORDER BY j.key",rows,true)
+    if logging && protected_class(query) == "technical" {
+        let input = "[$ctx,${std.json.encode(query)},$rows]"
+        let sql = "INSERT INTO access_log(memory_id,event,query,created_at,blood_channel,session_id) SELECT value->>'id','retrieved',?1->>1,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),?1->0->>0,?1->0->>1 FROM json_each(?1->2)"
+        if !write_step(s.db,sql,input) { return "" }
+    }
+    if evidence.is_empty() || !exec_sql(s.db,if trial || logging { "COMMIT" } else { "ROLLBACK" }) { return "" }
+    if SQLite.tracing()!=0 {
+        trace_rank(s.db,"provider",clean,rows,scored)
+    }
+    if logging { p.resumed = true }
+    let receipt = ""
+    if receipts {
+        let hits = try { std.json.decode<Vec<Pick>>(rows)? } catch { std.json.Bad { .. } => return "" }
+        receipt = bounded_receipt(mut p,hits,pool)
+    }
+    result.push("$rows,\"enforced\":${std.json.encode(enforced)},\"task_type\":${std.json.encode(task)},\"evidence\":$evidence,\"shadow\":$shadow,\"receipt\":${std.json.encode(receipt)}}")
+    result
+}
+// Synchronous candidate warming only: no selection, grade, query log or retention.
+fn queue_prefetch(p: Provider, query: str) -> bool needs { SQLite, CueRegex, std.os.Libc } fails { std.Malformed } {
+    if !p.initialized || query.len() > 8192 || credential(query) { return false }
+    let .Some(plan) = recall_plan(query) else { return false }
+    if !plan.needs_memory { return true }
+    let valid = try { private_size(p.path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid || plan.temporal_mode != "current" { return false }
+    let .Some(s) = prepare_rank(p.path,plan.limit) else { return false }
+    defer release_rank(s)
+    if !exec_sql(s.db,"BEGIN") { return false }
+    let rows = rank_pool(s,expand_terms(query)?)?
+    exec_sql(s.db,"ROLLBACK") && !rows.is_empty()
+}

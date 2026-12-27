@@ -1,0 +1,62 @@
+namespace cortex
+
+// The reference uses different assignment units and digest widths for the
+// two experiments. Never activate or insert an assignment in the reader.
+fn assignment_bucket(key:str,n:u64) -> Option<u64> needs { SQLite } {
+    let digest:Vec<u8>=Vec.filled(32,0)
+    if SQLite.digest(std.bytes.of_str(key),mut digest.view_of_mut())!=1 { return .None }
+    let bucket=0u64
+    for i in 0..n { bucket=bucket*256+digest[i].to_u64() }
+    .Some(bucket)
+}
+
+fn experiment_preview(db:u64,op:str,arg:str) -> str needs { SQLite,CueRegex } {
+    let fields=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if fields.is_empty() { return "" }
+    for field in fields {
+        if credential(field) { return "" }
+        for i in 0..field.len() {
+            let b=field.byte(i)
+            if b==0 || (b>=28 && b<=31) || b>127 { return "" }
+        }
+    }
+    if op=="coverage-check" {
+        let context=lower_ascii(compact_query(fields[0]))
+        for i in 1..fields.len() {
+            let needle=lower_ascii(compact_query(fields[i]))
+            if !needle.is_empty() && context.contains(needle) { return "[1.0]" }
+        }
+        return "[0.0]"
+    }
+    if op=="session-policy" {
+        if fields.len()!=1 { return "" }
+        let names:Vec<str>=["baseline","no_entity_anchor","no_usage_boost","no_rerank","no_density"]
+        let .Some(bucket)=assignment_bucket(fields[0],4) else { return "" }
+        let answer:Vec<str>=[names[bucket%names.len()].clone()]
+        return std.json.encode(answer)
+    }
+    if fields.len()!=3 { return "" }
+    let sql=r#"WITH active AS (SELECT experiment_id id FROM controlled_experiments
+        WHERE experiment_key='adaptive-vs-fixed-vs-no-memory-v1' AND status='active' ORDER BY started_at DESC LIMIT 1),
+        counts AS (SELECT condition,count(*) n FROM recall_experiment_assignments,active
+        WHERE experiment_id=id AND task_type=?1 GROUP BY condition),
+        modes(i,name) AS (VALUES(0,'adaptive'),(1,'fixed'),(2,'no_memory')),
+        tally AS (SELECT i,name,coalesce(n,0) used FROM modes LEFT JOIN counts ON name=condition)
+        SELECT json_array(id,cast((SELECT sum(used) FROM tally) AS TEXT),name) FROM active,tally
+        WHERE used=(SELECT min(used) FROM tally) AND NOT EXISTS(SELECT 1 FROM counts WHERE condition NOT IN (SELECT name FROM modes)) ORDER BY i"#
+    let raw=select_rows(db,sql,fields[2],true)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if rows.is_empty() { return "[null]" }
+    for row in rows { if row.len()!=3 { return "" } }
+    let hash=hex_digest(std.bytes.of_str(lower_ascii(compact_query(fields[1]))),64)
+    if hash.len()!=64 { return "" }
+    let buf=std.bytes.Bytes.new()
+    let parts:Vec<str>=[rows[0][0].clone(),fields[0].clone(),hash,rows[0][1].clone()]
+    for i in 0..parts.len() {
+        if i>0 { buf.push_byte(0) }
+        for j in 0..parts[i].len() { buf.push_byte(parts[i].byte(j)) }
+    }
+    let .Some(bucket)=assignment_bucket(buf.to_str() ?? "",6) else { return "" }
+    let mode=rows[bucket%rows.len()][2]
+    "[{\"condition\":\"$mode\",\"random_bucket\":$bucket}]"
+}

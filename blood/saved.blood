@@ -1,0 +1,79 @@
+namespace cortex
+
+// Untrusted stored specs are data, including when opened by a local operator.
+// The only fragments appended to SQL are fixed selectors and order choices.
+priv fn preset_install(db: u64) -> str needs { SQLite } {
+    let specs: Vec<str> = [r#"["new",{"limit":30,"sort":"recent"}]"#,r#"["pinned",{"limit":20,"pinned_only":true}]"#,r#"["unsure",{"limit":20,"sort":"confidence"}]"#,r#"["cold",{"limit":30,"sort":"recent","state":"cold"}]"#]
+    let names: Vec<str> = ["new","pinned","unsure","cold"]
+    let added = ""
+    let count: u64 = 0
+    for i in 0..specs.len() {
+        if !write_step(db,"INSERT INTO saved_views(name,spec_json,created_at) VALUES(?1->>0,?1->1,strftime('%Y-%m-%dT%H:%M:%f+00:00','now')) ON CONFLICT(name) DO NOTHING",specs[i]) { return "" }
+        if scalar(db,"SELECT changes()") == 1 {
+            if count==0 { added.push(": ") } else { added.push(", ") }
+            count+=1
+            added.push(names[i])
+        }
+    }
+    "installed $count preset(s)$added"
+}
+
+priv fn saved_query(db: u64, name: str, explain: bool) -> str needs { SQLite } {
+    let spec = one_row(select_rows(db,"SELECT spec_json FROM saved_views WHERE name=?1",name,true))
+    if spec.is_empty() { return "no saved view named '$name'" }
+    let valid = r#"SELECT json_type(?1)='object' AND count(*)=count(distinct key) AND NOT EXISTS(SELECT 1 FROM json_each(?1) WHERE key NOT IN ('state','kind','pinned_only','project','query','sort','limit') OR type='null' OR (key='sort' AND value NOT IN ('recent','oldest','confidence','kind')) OR (key='state' AND value NOT IN ('active','cold','archived','pending','superseded')) OR (key='limit' AND (type<>'integer' OR value NOT BETWEEN 1 AND 200)) OR (key='pinned_only' AND type NOT IN ('true','false')) OR (key IN ('project','query','kind') AND (type<>'text' OR instr(value,';') OR instr(value,'--')))) FROM json_each(?1)"#
+    if select_rows(db,valid,spec,true)!="[1]" { return "" }
+    let doc = std.json.Doc.parse(spec) catch { std.json.Bad { .. } => return "" }
+    let root = doc.root()
+    let clause = "WHERE state <> 'archived'"
+    let display = clause.clone()
+    if root.get("state").is_some() { clause="WHERE state=(?1->>'state')";display="WHERE state = ?" }
+    if root.get("kind").is_some() { clause.push(" AND kind=(?1->>'kind')");display.push(" AND kind = ?") }
+    if select_rows(db,"SELECT coalesce(?1->>'pinned_only',0)",spec,true)=="[1]" { clause.push(" AND pinned = 1"); display.push(" AND pinned = 1") }
+    if root.get("project").is_some() { clause.push(" AND scope_json LIKE '%\"'||(?1->>'project')||'\"%'");display.push(" AND scope_json LIKE ?") }
+    if root.get("query").is_some() { clause.push(" AND content LIKE '%'||(?1->>'query')||'%'");display.push(" AND content LIKE ?") }
+    let order = "created_at DESC, id DESC"
+    if root.get("sort") is .Some(node) {
+        let sort = node.as_str() ?? ""
+        if sort=="oldest" { order="created_at ASC, id ASC" }
+        if sort=="confidence" { order="confidence DESC, id ASC" }
+        if sort=="kind" { order="kind ASC, created_at DESC" }
+    }
+    let total = std.num.parse_u64(one_row(select_rows(db,"SELECT count(*) FROM memories $clause AND ?1 IS NOT NULL",spec,true))) ?? 0
+    if explain {
+        let sql = r#"SELECT json_quote('['||coalesce(group_concat(quote(v),', '),'')||']') FROM (SELECT ?1->>'state' v UNION ALL SELECT ?1->>'kind' UNION ALL SELECT '%"'||(?1->>'project')||'"%' UNION ALL SELECT '%'||(?1->>'query')||'%') WHERE v IS NOT NULL"#
+        let rows = select_rows(db,sql,spec,true)
+        let values = try { std.json.decode<Vec<str>>(rows)? } catch { std.json.Bad { .. } => return "" }
+        if values.len()!=1 { return "" }
+        return "$name: $total match(es)\n  $display ORDER BY $order\n  params ${values[0]}"
+    }
+    let raw = select_rows(db,"SELECT json_quote(printf('%s %-12s ',substr(id,1,8),substr(kind,1,12))||substr(content,1,70)) FROM memories $clause ORDER BY $order LIMIT coalesce(?1->>'limit',30)",spec,true)
+    let rows = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if !write_step(db,"UPDATE saved_views SET use_count=use_count+1,last_used_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE name=?1",name) { return "" }
+    let output = ""
+    for line in rows { output.push("$line\n") }
+    if total>rows.len() { output.push("… ${total-rows.len()} more of $total\n") }
+    output
+}
+
+fn saved_cli(args: Vec<str>) -> Option<str> needs { SQLite, std.os.Libc } {
+    let action = if args.len()>3 { args[3].clone() } else { "list" }
+    let db = surface_open(args[1],true)
+    if db==0 { return .None }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !exec_sql(db,"CREATE TABLE IF NOT EXISTS saved_views(name TEXT PRIMARY KEY,spec_json TEXT NOT NULL,created_at TEXT NOT NULL,last_used_at TEXT NOT NULL DEFAULT '',use_count INTEGER NOT NULL DEFAULT 0)") { return .None }
+    let out = ""
+    if action=="install" && args.len()==4 { out=preset_install(db) }
+    else if action=="list" && args.len()<=4 {
+        let raw = select_rows(db,r#"SELECT json_quote(printf('%-24s used %3d  ',substr(name,1,24),use_count)||'{'||coalesce((SELECT group_concat(quote(key)||': '||CASE type WHEN 'true' THEN 'True' WHEN 'false' THEN 'False' ELSE quote(value) END,', ') FROM json_each(spec_json)),'')||'}') FROM saved_views ORDER BY use_count,name"#,"",false)
+        let rows = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return .None }
+        if rows.is_empty() { out="no saved views; try: cortex-memory views install" }
+        for row in rows { if !out.is_empty() { out.push("\n") };out.push(row.clone()) }
+    } else if (action=="explain" || action=="run") && args.len()==5 && safe_field(args[4]) {
+        out=saved_query(db,args[4],action=="explain")
+        if out.is_empty() && action=="run" && scalar(db,"SELECT changes()") == 1 && exec_sql(db,"COMMIT") { return .Some("") }
+    }
+    if out.is_empty() || !exec_sql(db,"COMMIT") { return .None }
+    if !out.ends_with("\n") { out.push("\n") }
+    .Some(out)
+}

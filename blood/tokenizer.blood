@@ -1,0 +1,276 @@
+namespace cortex
+
+// Pure Blood BGE-small-en-v1.5 WordPiece tokenizer. No Python runtime.
+// Normalization covers the BERT normalizer's lowercase + NFD accent strip for
+// common scripts, control/whitespace cleanup, CJK spacing and punctuation
+// splitting, then greedy WordPiece with CLS/SEP and 256-token truncation.
+pub const MAX_TOKENS: u64 = 256
+
+priv const FOLD_PAIRS: str = "ÀaÁaÂaÃaÄaÅaÆæÇcÈeÉeÊeËeÌiÍiÎiÏiÐðÑnÒoÓoÔoÕoÖoØøÙuÚuÛuÜuÝyÞþàaáaâaãaäaåaçcèeéeêeëeìiíiîiïiñnòoóoôoõoöoùuúuûuüuýyÿyĀaāaĂaăaĄaąaĆcćcĈcĉcĊcċcČcčcĎdďdĐđĒeēeĔeĕeĖeėeĘeęeĚeěeĜgĝgĞgğgĠgġgĢgģgĤhĥhĦħĨiĩiĪiīiĬiĭiĮiįiİiĲĳĴjĵjĶkķkĹlĺlĻlļlĽlľlĿŀŁłŃnńnŅnņnŇnňnŊŋŌoōoŎoŏoŐoőoŒœŔrŕrŖrŗrŘrřrŚsśsŜsŝsŞsşsŠsšsŢtţtŤtťtŦŧŨuũuŪuūuŬuŭuŮuůuŰuűuŲuųuŴwŵwŶyŷyŸyŹzźzŻzżzŽzžzƁɓƂƃƄƅƆɔƇƈƉɖƊɗƋƌƎǝƏəƐɛƑƒƓɠƔɣƖɩƗɨƘƙƜɯƝɲƟɵƠoơoƢƣƤƥƦʀƧƨƩʃƬƭƮʈƯuưuƱʊƲʋƳƴƵƶƷʒƸƹƼƽǄǆǅǆǇǉǈǉǊǌǋǌǍaǎaǏiǐiǑoǒoǓuǔuǕuǖuǗuǘuǙuǚuǛuǜuǞaǟaǠaǡaǢæǣæǤǥǦgǧgǨkǩkǪoǫoǬoǭoǮʒǯʒǰjǱǳǲǳǴgǵgǶƕǷƿǸnǹnǺaǻaǼæǽæǾøǿøȀaȁaȂaȃaȄeȅeȆeȇeȈiȉiȊiȋiȌoȍoȎoȏoȐrȑrȒrȓrȔuȕuȖuȗuȘsșsȚtțtȜȝȞhȟhȠƞȢȣȤȥȦaȧaȨeȩeȪoȫoȬoȭoȮoȯoȰoȱoȲyȳyȺⱥȻȼȽƚȾⱦɁɂɃƀɄʉɅʌɆɇɈɉɊɋɌɍɎɏͰͱͲͳʹʹͶͷ;;Ϳϳ΅¨Άα··ΈεΉηΊιΌοΎυΏωΐιΑαΒβΓγΔδΕεΖζΗηΘθΙιΚκΛλΜμΝνΞξΟοΠπΡρΣσΤτΥυΦφΧχΨψΩωΪιΫυάαέεήηίιΰυϊιϋυόούυώωϏϗϓϒϔϒϘϙϚϛϜϝϞϟϠϡϢϣϤϥϦϧϨϩϪϫϬϭϮϯϴθϷϸϹϲϺϻϽͻϾͼϿͽЀеЁеЂђЃгЄєЅѕІіЇіЈјЉљЊњЋћЌкЍиЎуЏџАаБбВвГгДдЕеЖжЗзИиЙиКкЛлМмНнОоПпРрСсТтУуФфХхЦцЧчШшЩщЪъЫыЬьЭэЮюЯяйиѐеёеѓгїіќкѝиўуѠѡѢѣѤѥѦѧѨѩѪѫѬѭѮѯѰѱѲѳѴѵѶѵѷѵѸѹѺѻѼѽѾѿҀҁҊҋҌҍҎҏҐґҒғҔҕҖҗҘҙҚқҜҝҞҟҠҡҢңҤҥҦҧҨҩҪҫҬҭҮүҰұҲҳҴҵҶҷҸҹҺһҼҽҾҿӀӏӁжӂжӃӄӅӆӇӈӉӊӋӌӍӎӐаӑаӒаӓаӔӕӖеӗеӘәӚәӛәӜжӝжӞзӟзӠӡӢиӣиӤиӥиӦоӧоӨөӪөӫөӬэӭэӮуӯуӰуӱуӲуӳуӴчӵчӶӷӸыӹыӺӻӼӽӾӿԀԁԂԃԄԅԆԇԈԉԊԋԌԍԎԏԐԑԒԓԔԕԖԗԘԙԚԛԜԝԞԟԠԡԢԣԤԥԦԧԨԩԪԫԬԭԮԯԱաԲբԳգԴդԵեԶզԷէԸըԹթԺժԻիԼլԽխԾծԿկՀհՁձՂղՃճՄմՅյՆնՇշՈոՉչՊպՋջՌռՍսՎվՏտՐրՑցՒւՓփՔքՕօՖֆآاأاؤوإائيۀەۂہۓےऩनऱरऴळक़कख़खग़गज़जड़डढ़ढफ़फय़यড়ডঢ়ঢয়যਲ਼ਲਸ਼ਸਖ਼ਖਗ਼ਗਜ਼ਜਫ਼ਫୈେଡ଼ଡଢ଼ଢೀೕೇೕೈೖೊೂේෙགྷགཌྷཌདྷདབྷབཛྷཛཀྵཀဦဥႠⴀႡⴁႢⴂႣⴃႤⴄႥⴅႦⴆႧⴇႨⴈႩⴉႪⴊႫⴋႬⴌႭⴍႮⴎႯⴏႰⴐႱⴑႲⴒႳⴓႴⴔႵⴕႶⴖႷⴗႸⴘႹⴙႺⴚႻⴛႼⴜႽⴝႾⴞႿⴟჀⴠჁⴡჂⴢჃⴣჄⴤჅⴥჇⴧჍⴭᎠꭰᎡꭱᎢꭲᎣꭳᎤꭴᎥꭵᎦꭶᎧꭷᎨꭸᎩꭹᎪꭺᎫꭻᎬꭼᎭꭽᎮꭾᎯꭿᎰꮀᎱꮁᎲꮂᎳꮃᎴꮄᎵꮅᎶꮆᎷꮇᎸꮈᎹꮉᎺꮊᎻꮋᎼꮌᎽꮍᎾꮎᎿꮏᏀꮐᏁꮑᏂꮒᏃꮓᏄꮔᏅꮕᏆꮖᏇꮗᏈꮘᏉꮙᏊꮚᏋꮛᏌꮜᏍꮝᏎꮞᏏꮟᏐꮠᏑꮡᏒꮢᏓꮣᏔꮤᏕꮥᏖꮦᏗꮧᏘꮨᏙꮩᏚꮪᏛꮫᏜꮬᏝꮭᏞꮮᏟꮯᏠꮰᏡꮱᏢꮲᏣꮳᏤꮴᏥꮵᏦꮶᏧꮷᏨꮸᏩꮹᏪꮺᏫꮻᏬꮼᏭꮽᏮꮾᏯꮿᏰᏸᏱᏹᏲᏺᏳᏻᏴᏼᏵᏽᬻᬵᬽᬵᭃᬵᲉᲊᲐაᲑბᲒგᲓდᲔეᲕვᲖზᲗთᲘიᲙკᲚლᲛმᲜნᲝოᲞპᲟჟᲠრᲡსᲢტᲣუᲤფᲥქᲦღᲧყᲨშᲩჩᲪცᲫძᲬწᲭჭᲮხᲯჯᲰჰᲱჱᲲჲᲳჳᲴჴᲵჵᲶჶᲷჷᲸჸᲹჹᲺჺᲽჽᲾჾᲿჿḀaḁaḂbḃbḄbḅbḆbḇbḈcḉcḊdḋdḌdḍdḎdḏdḐdḑdḒdḓdḔeḕeḖeḗeḘeḙeḚeḛeḜeḝeḞfḟfḠgḡgḢhḣhḤhḥhḦhḧhḨhḩhḪhḫhḬiḭiḮiḯiḰkḱkḲkḳkḴkḵkḶlḷlḸlḹlḺlḻlḼlḽlḾmḿmṀmṁmṂmṃmṄnṅnṆnṇnṈnṉnṊnṋnṌoṍoṎoṏoṐoṑoṒoṓoṔpṕpṖpṗpṘrṙrṚrṛrṜrṝrṞrṟrṠsṡsṢsṣsṤsṥsṦsṧsṨsṩsṪtṫtṬtṭtṮtṯtṰtṱtṲuṳuṴuṵuṶuṷuṸuṹuṺuṻuṼvṽvṾvṿvẀwẁwẂwẃwẄwẅwẆwẇwẈwẉwẊxẋxẌxẍxẎyẏyẐzẑzẒzẓzẔzẕzẖhẗtẘwẙyẛſẞßẠaạaẢaảaẤaấaẦaầaẨaẩaẪaẫaẬaậaẮaắaẰaằaẲaẳaẴaẵaẶaặaẸeẹeẺeẻeẼeẽeẾeếeỀeềeỂeểeỄeễeỆeệeỈiỉiỊiịiỌoọoỎoỏoỐoốoỒoồoỔoổoỖoỗoỘoộoỚoớoỜoờoỞoởoỠoỡoỢoợoỤuụuỦuủuỨuứuỪuừuỬuửuỮuữuỰuựuỲyỳyỴyỵyỶyỷyỸyỹyỺỻỼỽỾỿἀαἁαἂαἃαἄαἅαἆαἇαἈαἉαἊαἋαἌαἍαἎαἏαἐεἑεἒεἓεἔεἕεἘεἙεἚεἛεἜεἝεἠηἡηἢηἣηἤηἥηἦηἧηἨηἩηἪηἫηἬηἭηἮηἯηἰιἱιἲιἳιἴιἵιἶιἷιἸιἹιἺιἻιἼιἽιἾιἿιὀοὁοὂοὃοὄοὅοὈοὉοὊοὋοὌοὍοὐυὑυὒυὓυὔυὕυὖυὗυὙυὛυὝυὟυὠωὡωὢωὣωὤωὥωὦωὧωὨωὩωὪωὫωὬωὭωὮωὯωὰαάαὲεέεὴηήηὶιίιὸοόοὺυύυὼωώωᾀαᾁαᾂαᾃαᾄαᾅαᾆαᾇαᾈαᾉαᾊαᾋαᾌαᾍαᾎαᾏαᾐηᾑηᾒηᾓηᾔηᾕηᾖηᾗηᾘηᾙηᾚηᾛηᾜηᾝηᾞηᾟηᾠωᾡωᾢωᾣωᾤωᾥωᾦωᾧωᾨωᾩωᾪωᾫωᾬωᾭωᾮωᾯωᾰαᾱαᾲαᾳαᾴαᾶαᾷαᾸαᾹαᾺαΆαᾼαιι῁¨ῂηῃηῄηῆηῇηῈεΈεῊηΉηῌη῍᾿῎᾿῏᾿ῐιῑιῒιΐιῖιῗιῘιῙιῚιΊι῝῾῞῾῟῾ῠυῡυῢυΰυῤρῥρῦυῧυῨυῩυῪυΎυῬρ῭¨΅¨``ῲωῳωῴωῶωῷωῸοΌοῺωΏωῼω´´ΩωKkÅaℲⅎⅠⅰⅡⅱⅢⅲⅣⅳⅤⅴⅥⅵⅦⅶⅧⅷⅨⅸⅩⅹⅪⅺⅫⅻⅬⅼⅭⅽⅮⅾⅯⅿↃↄ↚←↛→↮↔⇍⇐⇎⇔⇏⇒∄∃∉∈∌∋∤∣∦∥≁∼≄≃≇≅≉≈≠=≢≡≭≍≮<≯>≰≤≱≥≴≲≵≳≸≶≹≷⊀≺⊁≻⊄⊂⊅⊃⊈⊆⊉⊇⊬⊢⊭⊨⊮⊩⊯⊫⋠≼⋡≽⋢⊑⋣⊒⋪⊲⋫⊳⋬⊴⋭⊵〈〈〉〉ⒶⓐⒷⓑⒸⓒⒹⓓⒺⓔⒻⓕⒼⓖⒽⓗⒾⓘⒿⓙⓀⓚⓁⓛⓂⓜⓃⓝⓄⓞⓅⓟⓆⓠⓇⓡⓈⓢⓉⓣⓊⓤⓋⓥⓌⓦⓍⓧⓎⓨⓏⓩ⫝̸⫝ⰀⰰⰁⰱⰂⰲⰃⰳⰄⰴⰅⰵⰆⰶⰇⰷⰈⰸⰉⰹⰊⰺⰋⰻⰌⰼⰍⰽⰎⰾⰏⰿⰐⱀⰑⱁⰒⱂⰓⱃⰔⱄⰕⱅⰖⱆⰗⱇⰘⱈⰙⱉⰚⱊⰛⱋⰜⱌⰝⱍⰞⱎⰟⱏⰠⱐⰡⱑⰢⱒⰣⱓⰤⱔⰥⱕⰦⱖⰧⱗⰨⱘⰩⱙⰪⱚⰫⱛⰬⱜⰭⱝⰮⱞⰯⱟⱠⱡⱢɫⱣᵽⱤɽⱧⱨⱩⱪⱫⱬⱭɑⱮɱⱯɐⱰɒⱲⱳⱵⱶⱾȿⱿɀⲀⲁⲂⲃⲄⲅⲆⲇⲈⲉⲊⲋⲌⲍⲎⲏⲐⲑⲒⲓⲔⲕⲖⲗⲘⲙⲚⲛⲜⲝⲞⲟⲠⲡⲢⲣⲤⲥⲦⲧⲨⲩⲪⲫⲬⲭⲮⲯⲰⲱⲲⲳⲴⲵⲶⲷⲸⲹⲺⲻⲼⲽⲾⲿⳀⳁⳂⳃⳄⳅⳆⳇⳈⳉⳊⳋⳌⳍⳎⳏⳐⳑⳒⳓⳔⳕⳖⳗⳘⳙⳚⳛⳜⳝⳞⳟⳠⳡⳢⳣⳫⳬⳭⳮⳲⳳ"
+priv const PUNCT_RANGES: str = "¡¡§§««¶·»»¿¿;;··՚՟։֊־־׀׀׃׃׆׆׳״؉؊،؍؛؛؝؟٪٭۔۔܀܍߷߹࠰࠾࡞࡞।॥॰॰৽৽੶੶૰૰౷౷಄಄෴෴๏๏๚๛༄༒༔༔༺༽྅྅࿐࿔࿙࿚၊၏჻჻፠፨᐀᐀᙮᙮᚛᚜᛫᛭᜵᜶។៖៘៚᠀᠊᥄᥅᨞᨟᪠᪦᪨᪭᭎᭏᭚᭠᭽᭿᯼᯿᰻᰿᱾᱿᳀᳇᳓᳓‐‧‰⁃⁅⁑⁓⁞⁽⁾₍₎⌈⌋〈〉❨❵⟅⟆⟦⟯⦃⦘⧘⧛⧼⧽⳹⳼⳾⳿⵰⵰⸀⸮⸰⹏⹒⹝、〃〈】〔〟〰〰〽〽゠゠・・꓾꓿꘍꘏꙳꙳꙾꙾꛲꛷꡴꡷꣎꣏꣸꣺꣼꣼꤮꤯꥟꥟꧁꧍꧞꧟꩜꩟꫞꫟꫰꫱꯫꯫﴾﴿︐︙︰﹒﹔﹡﹣﹣﹨﹨﹪﹫！＃％＊，／：；？＠［］＿＿｛｛｝｝｟･𐄀𐄂𐎟𐎟𐏐𐏐𐕯𐕯𐡗𐡗𐤟𐤟𐤿𐤿𐩐𐩘𐩿𐩿𐫰𐫶𐬹𐬿𐮙𐮜𐵮𐵮𐺭𐺭𐽕𐽙𐾆𐾉𑁇𑁍𑂻𑂼𑂾𑃁𑅀𑅃𑅴𑅵𑇅𑇈𑇍𑇍𑇛𑇛𑇝𑇟𑈸𑈽𑊩𑊩𑏔𑏕𑏗𑏘𑑋𑑏𑑚𑑛𑑝𑑝𑓆𑓆𑗁𑗗𑙁𑙃𑙠𑙬𑚹𑚹𑜼𑜾𑠻𑠻𑥄𑥆𑧢𑧢𑨿𑩆𑪚𑪜𑪞𑪢𑬀𑬉𑯡𑯡𑱁𑱅𑱰𑱱𑻷𑻸𑽃𑽏𑿿𑿿𒑰𒑴𒿱𒿲𖩮𖩯𖫵𖫵𖬷𖬻𖭄𖭄𖵭𖵯𖺗𖺚𖿢𖿢𛲟𛲟𝪇𝪋𞗿𞗿𞥞𞥟"
+priv const MARK_RANGES: str = "ׇׇֽֿֿׁׂًؚٰٰܑܑ֑ׅٟ۪ۭ̀ͯ҃҇ׄؐۖۜ۟ۤۧۨܰ݊ަް߽߽࡙࡛ࣣ߫߳ࠖ࠙ࠛࠣࠥࠧࠩ࠭ࢗ࢟࣊࣡ःऺ़ाॏ॑ॗॢॣঁঃ়়াৄেৈো্ৗৗৢৣ৾৾ਁਃ਼਼ਾੂੇੈੋ੍ੑੑੰੱੵੵઁઃ઼઼ાૅેૉો્ૢૣૺ૿ଁଃ଼଼ାୄେୈୋ୍୕ୗୢୣஂஂாூெைொ்ௗௗఀఄ఼఼ాౄెైొ్ౕౖౢౣಁಃ಼಼ಾೄೆೈೊ್ೕೖೢೣೳೳഀഃ഻഼ാൄെൈൊ്ൗൗൢൣඁඃ්්ාුූූෘෟෲෳััิฺ็๎ັັິຼ່໎༹༹༘༙༵༵༷༷༾༿྄ཱ྆྇ྍྗྙྼ࿆࿆ါှၖၙၞၠၢၤၧၭၱၴႂႍႏႏႚႝ፝፟ᜒ᜕ᜲ᜴ᝒᝓᝲᝳ឴៓៝៝᠋᠍᠏᠏ᢅᢆᢩᢩᤠᤫᤰ᤻ᨗᨛᩕᩞ᩠᩿᩿᪽ᪿ᩼᪰ᫎᬀᬄ᬴᭄᭫᭳ᮀᮂᮡᮭ᯦᯳ᰤ᳔᳨᰷᳭᳭᳐᳒᳴᳴᳷⃥⵿⵿᷿᳹᷀⃐⃜⃡⃡⃰⳯⳱ⷠⷿ"
+
+@derive(std.Json)
+struct ModelJson {
+    vocab: Map<str, u64>,
+    unk_token: str = "[UNK]",
+    continuing_subword_prefix: str = "##",
+    max_input_chars_per_word: u64 = 100
+}
+
+@derive(std.Json)
+struct RootJson {
+    model: ModelJson
+}
+
+pub struct Tokenizer {
+    vocab: Map<str, u64>,
+    cls: u64,
+    sep: u64,
+    unk_token: str,
+    unk_id: u64,
+    prefix: str,
+    max_word_bytes: u64
+}
+
+/// Load a Hugging Face tokenizer.json and build the vocabulary map.
+pub fn Tokenizer.load(path: str) -> Option<Tokenizer> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let root = try { std.json.decode<RootJson>(text)? } catch { std.json.Bad { .. } => return .None }
+    let m = root.model
+    let cls = m.vocab.lookup_str("[CLS]") ?? 101
+    let sep = m.vocab.lookup_str("[SEP]") ?? 102
+    let unk_id = m.vocab.lookup_str(m.unk_token) ?? 100
+    let unk_token = m.unk_token.clone()
+    let prefix = m.continuing_subword_prefix.clone()
+    let max_word_bytes = m.max_input_chars_per_word
+    let vocab = m.vocab
+    .Some(Tokenizer { vocab, cls, sep, unk_token, unk_id, prefix, max_word_bytes })
+}
+
+priv fn in_ranges(c: u32, table: str) -> bool {
+    let pending: u32 = 0
+    let have: bool = false
+    for ch in table.chars() {
+        let v: u32 = ch
+        if !have {
+            pending = v
+            have = true
+        } else {
+            if c >= pending && c <= v { return true }
+            have = false
+        }
+    }
+    false
+}
+
+priv fn is_space(c: u32) -> bool {
+    if c == 32 || c == 9 || c == 10 || c == 13 { return true }
+    c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn is_control(c: u32) -> bool {
+    if c < 32 || c == 127 || (c >= 0x80 && c <= 0x9F) { return true }
+    if c == 0xAD || (c >= 0x600 && c <= 0x605) || c == 0x61C || c == 0x6DD || c == 0x70F || c == 0x180E { return true }
+    if (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206F) { return true }
+    if c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) || c == 0xFFFD { return true }
+    c >= 0xE000 && c <= 0xF8FF
+}
+
+priv fn is_cjk(c: u32) -> bool {
+    (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x20000 && c <= 0x2A6DF) || (c >= 0x2A700 && c <= 0x2B73F) || (c >= 0x2B740 && c <= 0x2B81F) || (c >= 0x2B820 && c <= 0x2CEAF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x2F800 && c <= 0x2FA1F)
+}
+
+priv fn is_punctuation(c: u32) -> bool {
+    if c < 128 {
+        return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+    }
+    in_ranges(c, PUNCT_RANGES)
+}
+
+priv fn fold_lookup(c: u32) -> Option<u32> {
+    if c >= 0x3000 { return .None }
+    let pending: u32 = 0
+    let have: bool = false
+    for ch in FOLD_PAIRS.chars() {
+        let v: u32 = ch
+        if !have {
+            pending = v
+            have = true
+        } else {
+            if pending == c { return .Some(v) }
+            have = false
+        }
+    }
+    .None
+}
+
+priv fn normalize(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let cp: u32 = d.c
+        if is_space(cp) {
+            b.push_byte(32)
+        } else if is_control(cp) {
+        } else if is_cjk(cp) {
+            b.push_byte(32)
+            b.push_scalar(cp)
+            b.push_byte(32)
+        } else if cp < 128 {
+            if cp >= 65 && cp <= 90 {
+                b.push_byte((cp + 32).to_u8())
+            } else {
+                b.push_byte(cp.to_u8())
+            }
+        } else if cp < 0x3000 {
+            if fold_lookup(cp) is .Some(v) {
+                b.push_scalar(v)
+            } else if in_ranges(cp, MARK_RANGES) {
+            } else {
+                b.push_scalar(cp)
+            }
+        } else if cp >= 0xFF21 && cp <= 0xFF3A {
+            b.push_scalar(cp + 32)
+        } else {
+            b.push_scalar(cp)
+        }
+        i += d.len
+    }
+    b.to_str() ?? ""
+}
+
+priv fn pretokenize(norm: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < norm.len() {
+        let d = std.text.decode_char(norm, i)
+        let cp: u32 = d.c
+        if cp == 32 {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else if is_punctuation(cp) {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+            out.push(norm[i..i + d.len].clone())
+        } else {
+            cur.push_scalar(cp)
+        }
+        i += d.len
+    }
+    if cur.len() > 0 { out.push(cur.to_str() ?? "") }
+    out
+}
+
+priv fn word_pieces(t: Tokenizer, word: str) -> Vec<str> {
+    let pieces: Vec<str> = []
+    if word.len() == 0 { return pieces }
+    if word.len() > t.max_word_bytes {
+        pieces.push(t.unk_token.clone())
+        return pieces
+    }
+    let bounds: Vec<u64> = []
+    bounds.push(0)
+    let pos: u64 = 0
+    while pos < word.len() {
+        let d = std.text.decode_char(word, pos)
+        pos += d.len
+        bounds.push(pos)
+    }
+    let nchars = bounds.len() - 1
+    let start: u64 = 0
+    while start < nchars {
+        let end: u64 = nchars
+        let matched: str = ""
+        let matched_end: u64 = 0
+        let found: bool = false
+        while end > start {
+            let a = bounds[start]
+            let b = bounds[end]
+            let sub = word[a..b].clone()
+            let cand = if start == 0 {
+                sub
+            } else {
+                let p = t.prefix.clone()
+                p.push(sub)
+                p
+            }
+            if t.vocab.lookup_str(cand) is .Some(_) {
+                matched = cand
+                matched_end = end
+                found = true
+                break
+            }
+            end -= 1
+        }
+        if !found {
+            let unknown: Vec<str> = []
+            unknown.push(t.unk_token.clone())
+            return unknown
+        }
+        pieces.push(matched)
+        start = matched_end
+    }
+    pieces
+}
+
+/// WordPiece tokens without CLS/SEP and without truncation. Literal BGE added
+/// tokens ([PAD], [UNK], [CLS], [SEP], [MASK]) pass through as single tokens.
+pub fn Tokenizer.tokenize(t: Tokenizer, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let specials: Vec<str> = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"]
+    let pos: u64 = 0
+    while pos < text.len() {
+        let best: u64 = text.len()
+        let best_len: u64 = 0
+        let matched: bool = false
+        for sp in specials {
+            let hit = try { text.find_from(sp, pos)? } catch { std.NotFound { .. } => text.len() }
+            if hit < best {
+                best = hit
+                best_len = sp.len()
+                matched = true
+            }
+        }
+        if best > pos {
+            let chunk = text[pos..best].clone()
+            for word in pretokenize(normalize(chunk)) {
+                for piece in word_pieces(t, word) {
+                    out.push(piece.clone())
+                }
+            }
+        }
+        if !matched { break }
+        out.push(text[best..best + best_len].clone())
+        pos = best + best_len
+    }
+    out
+}
+
+/// BGE single-sequence encoding: [CLS] + pieces + [SEP], truncated to 256 ids.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u64> {
+    t.encode_limit(text, MAX_TOKENS)
+}
+
+fn Tokenizer.encode_limit(t: Tokenizer, text: str, max_len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(t.cls)
+    let limit = max_len - 2
+    let count: u64 = 0
+    for piece in Tokenizer.tokenize(t, text) {
+        if count >= limit { break }
+        out.push(t.vocab.lookup_str(piece) ?? t.unk_id)
+        count += 1
+    }
+    out.push(t.sep)
+    out
+}

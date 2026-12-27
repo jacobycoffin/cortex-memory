@@ -1,0 +1,54 @@
+{
+  "absent": {
+    "cases": 40,
+    "extra_answers": 0,
+    "first_differences": 0,
+    "missed_answers": 0,
+    "ordered_differences": 0
+  },
+  "binary_sha256": "e06744585d63a5ad38dde0a10b14f1860b11544f3db4e2925ba88593e4ab13e6",
+  "blood": {
+    "absent_cases": 40,
+    "abstained": 40,
+    "median_ms": 2.5550243444740772,
+    "p95_ms": 4.556729458272457,
+    "peak_kib": 7668,
+    "repeated_differences": 0,
+    "target_cases": 80,
+    "target_hits": 80
+  },
+  "broad": {
+    "cases": 40,
+    "extra_answers": 0,
+    "first_differences": 0,
+    "missed_answers": 0,
+    "ordered_differences": 0
+  },
+  "documents": 512,
+  "exact": {
+    "cases": 40,
+    "extra_answers": 0,
+    "first_differences": 0,
+    "missed_answers": 0,
+    "ordered_differences": 0
+  },
+  "python": {
+    "absent_cases": 40,
+    "abstained": 40,
+    "median_ms": 13.808052521198988,
+    "p95_ms": 23.397665470838547,
+    "peak_kib": 44708,
+    "repeated_differences": 0,
+    "target_cases": 80,
+    "target_hits": 80
+  },
+  "queries": 160,
+  "question": {
+    "cases": 40,
+    "extra_answers": 0,
+    "first_differences": 0,
+    "missed_answers": 0,
+    "ordered_differences": 0
+  },
+  "workload_sha256": "b0aa73e7aacb55033e3c47c643d4dec644fd4372503688715af650334c100e0c"
+}

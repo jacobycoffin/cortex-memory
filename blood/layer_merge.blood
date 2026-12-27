@@ -1,0 +1,65 @@
+namespace cortex
+
+// Explicitly supplied, already-authorized candidates only. Return input
+// slots, not IDs or text. No tenant discovery, promotion, storage or I/O.
+@derive(std.Json)
+struct LayerHit { layer:str, content:str, score:f64, estimated_tokens:u64 }
+@derive(std.Json)
+struct MergeRequest { hits:Vec<LayerHit>, limit:u64, token_budget:u64, shared_max_share:f64 }
+
+fn merge_slots(payload:str) -> str needs { CueRegex } {
+    let request=try { std.json.decode<MergeRequest>(payload)? } catch { std.json.Bad { .. } => return "" }
+    if request.hits.len()>500 || request.limit>500 || request.token_budget>1000000 || !request.shared_max_share.is_finite() { return "" }
+    let share=if request.shared_max_share>1.0 { 1.0 } else if request.shared_max_share<0.0 { 0.0 } else { request.shared_max_share }
+    let exact=request.limit.to_f64()*share
+    let cap:u64=0
+    while (cap+1).to_f64()<=exact { cap+=1 }
+    let fraction=exact-cap.to_f64()
+    if fraction>0.5 || (fraction==0.5 && cap%2==1) { cap+=1 }
+    let seq:Vec<u64>=[]
+    let normalized:Vec<str>=[]
+    for i in 0..request.hits.len() {
+        let hit=request.hits[i]
+        if (hit.layer!="local" && hit.layer!="shared") || !hit.score.is_finite() || hit.content.len()>8192 { return "" }
+        if credential(hit.content) || protected_class(hit.content)!="technical" { return "" }
+        normalized.push(lower_ascii(compact_query(hit.content)))
+        seq.push(i)
+    }
+    seq.sort_by { a,b =>
+        let x=request.hits[a]
+        let y=request.hits[b]
+        if x.score>y.score { .Less } else if x.score<y.score { .Greater } else if x.layer!=y.layer { x.layer.cmp(y.layer) } else { a.cmp(b) }
+    }
+    let selected:Vec<u64>=[]
+    let keys:Vec<str>=[]
+    for i in seq {
+        let key=normalized[i]
+        if key.is_empty() { return "" }
+        if !keys.contains(key) { keys.push(key.clone()); selected.push(i); continue }
+        if request.hits[i].layer=="local" {
+            for j in 0..keys.len() {
+                if keys[j]==key && request.hits[selected[j]].layer=="shared" { selected[j]=i; break }
+            }
+        }
+    }
+    // Preserve first occurrence order across ties, including replaced slots.
+    let order:Vec<u64>=[]
+    for i in 0..selected.len() { order.push(i) }
+    order.sort_by { a,b =>
+        let x=request.hits[selected[a]]
+        let y=request.hits[selected[b]]
+        if x.score>y.score { .Less } else if x.score<y.score { .Greater } else if x.layer!=y.layer { x.layer.cmp(y.layer) } else { a.cmp(b) }
+    }
+    let out:Vec<u64>=[]
+    let left=request.token_budget
+    for j in order {
+        if out.len()>=request.limit { break }
+        let item=request.hits[selected[j]]
+        let cost=if item.estimated_tokens<1 { 1 } else { item.estimated_tokens }
+        if cost>left { continue }
+        if item.layer=="shared" { if cap==0 { continue }; cap-=1 }
+        left-=cost
+        out.push(selected[j])
+    }
+    std.json.encode(out)
+}

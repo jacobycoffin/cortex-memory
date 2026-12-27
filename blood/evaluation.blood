@@ -1,0 +1,72 @@
+namespace cortex
+
+// Frozen single-target cases: [query, expected_id], empty id means abstain.
+// Verify the supplied pin before decoding. All cases share one read snapshot.
+fn frozen_cases(path: str, pin: str, data: str, calibrate:bool) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.Malformed, std.os.Errno } {
+    if pin.len() != 64 || hex_digest(std.bytes.of_str(data),64) != pin { return "" }
+    if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() { return "" }
+    let cases = try { std.json.decode<Vec<Vec<str>>>(data)? } catch { std.json.Bad { .. } => return "" }
+    if cases.is_empty() { return "" }
+    let .Some(s) = prepare_rank(path,6) else { return "" }
+    defer release_rank(s)
+    if !exec_sql(s.db,"BEGIN") { return "" }
+    let targets: u64 = 0
+    let hits: u64 = 0
+    let first: u64 = 0
+    let abstained: u64 = 0
+    let suppressed:Vec<u64>=Vec.filled(9,0)
+    let lost:Vec<u64>=Vec.filled(9,0)
+    for item in cases {
+        let prior_hits=hits
+        if item.len() != 2 || item[0].is_empty() || item[0].len()>8192 || credential(item[0]) { return "" }
+        let query = expand_terms(item[0])?
+        let pool = rank_pool(s,query)?
+        // The frozen regression suite asks for graph_depth=0. Calibration
+        // uses the script's default depth one, including direct restart votes.
+        let output=""
+        if calibrate {
+            let eligible=select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' WHERE ${provider_fence()} ORDER BY j.key",pool,true)
+            let rows=try { std.json.decode<Vec<Candidate>>(eligible)? } catch { std.json.Bad { .. } => return "" }
+            let safe:Vec<Candidate>=[]
+            for row in rows {
+                if !refused_write("",row.id,row.body) && protected_class(row.body)=="technical" { safe.push(row.clone()) }
+            }
+            let scores=score_candidates(safe,query,0.16,false)?
+            if !expand_graph(s,mut scores,mut safe,query)? { return "" }
+            apply_exclusions(mut scores,safe,item[0],0.16)
+            output=select_hits(mut scores,6,700,false)
+        } else { output=ranked(pool,query,6,700,0.16,false,false)? }
+        let picks = try { std.json.decode<Vec<Pick>>(output)? } catch { std.json.Bad { .. } => return "" }
+        if item[1].is_empty() {
+            if picks.is_empty() { abstained += 1 }
+        } else {
+            targets += 1
+            for i in 0..picks.len() {
+                if picks[i].id == item[1] {
+                    hits += 1
+                    if i == 0 { first += 1 }
+                    break
+                }
+            }
+        }
+        if calibrate {
+            let top:f64=if picks.is_empty() { 0.0 } else { picks[0].score }
+            for i in 0..9 {
+                if top<(i+2).to_f64()/20.0 {
+                    suppressed[i]+=1
+                    if hits>prior_hits { lost[i]+=1 }
+                }
+            }
+        }
+    }
+    if calibrate {
+        let rows="["
+        for i in 0..9 {
+            let precision:f64=if suppressed[i]==0 { 0.0 } else { 1.0-lost[i].to_f64()/suppressed[i].to_f64() }
+            if i>0 { rows.push(",") }
+            rows.push("[${(i+2).to_f64()/20.0},${suppressed[i]},${lost[i]},$precision]")
+        }
+        return "{\"cases\":${cases.len()},\"hits\":$hits,\"thresholds\":$rows]}"
+    }
+    "{\"cases\":${cases.len()},\"targets\":$targets,\"hits\":$hits,\"first\":$first,\"correct_abstentions\":$abstained}"
+}

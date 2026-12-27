@@ -1,0 +1,50 @@
+namespace cortex
+
+fn evaluation_counts(db:u64,op:str,arg:str) -> str needs { SQLite,CueRegex } {
+    if op=="task-label" {
+        let label=task_class(db,arg)
+        if label.is_empty() { return "" }
+        return "[${std.json.encode(label)}]"
+    }
+    if op=="counter-separation" {
+        let query=r#"WITH counters AS (SELECT coalesce(sum(retrieved_count),0) r,coalesce(sum(selected_count),0) s,
+            coalesce(sum(injected_count),0) i,coalesce(sum(used_count),0) u FROM memories)
+            SELECT json_object('retrieved',r,'selected',s,'injected',i,'used',u,'used_per_offered',round(1.0*u/r,4),
+            'retrieval_counters_are_identical',json(CASE WHEN r=s AND s=i AND r>0 THEN 'true' ELSE 'false' END),
+            'note',CASE WHEN r=s AND s=i AND r>0 THEN 'retrieved/selected/injected are one counter, not three - do not build precision or validity metrics on them' ELSE 'counters are separated' END) FROM counters"#
+        return select_rows(db,query,"",false)
+    }
+    if op=="preload-cpu" {
+        let query=r#"WITH data AS (SELECT (?1->>1)-(?1->>0) delta,?1->>2 n WHERE json_type(?1)='array' AND json_array_length(?1)=3
+            AND json_type(?1,'$[0]') IN ('integer','real') AND json_type(?1,'$[1]') IN ('integer','real') AND json_type(?1,'$[2]')='integer'
+            AND (?1->>0) BETWEEN 0 AND 1e100 AND (?1->>1) BETWEEN 0 AND 1e100)
+            SELECT json_object('total_ms',round(delta,6),'per_request_ms',round(delta*1.0/n,6)) FROM data WHERE n>0"#
+        let result=select_rows(db,query,arg,true)
+        if result=="[]" { return "" }
+        return result
+    }
+    // FastTwoSum: x*8 and x*2 are exact binary scalings. When x*10 rounds
+    // onto a half, the residual tells which side the input was on. True
+    // halves use the even digit, not SQLite's round-away-from-zero.
+    // The cost report rounds n*p to the nearest even rank, unlike recall p95.
+    let query=r#"WITH runs AS (SELECT session_id,estimated_tokens,rendered_tokens,abstained,candidate_count,selected_count,created_at FROM recall_runs),
+        basis AS (SELECT count(*) n,count(*) FILTER(WHERE rendered_tokens>0)>0 rendered FROM runs),
+        amounts AS (SELECT *,coalesce(CASE WHEN rendered THEN rendered_tokens ELSE estimated_tokens END,0) tokens FROM runs CROSS JOIN basis),
+        ranked AS (SELECT *,row_number() OVER(ORDER BY tokens) pos FROM amounts),
+        means AS (SELECT avg(tokens) t,avg(coalesce(candidate_count,0)) c,avg(coalesce(selected_count,0)) s FROM amounts),
+        inputs(k,x) AS (SELECT 1,t FROM means UNION ALL SELECT 2,c FROM means UNION ALL SELECT 3,s FROM means),
+        digits AS (SELECT k,x*10 y,x*2-(x*10-x*8) residual FROM inputs),
+        rounded AS (SELECT k,(cast(y AS INTEGER)+CASE WHEN y-cast(y AS INTEGER)>0.5 OR
+            (y-cast(y AS INTEGER)=0.5 AND (residual>0 OR (residual=0 AND cast(y AS INTEGER)%2=1))) THEN 1 ELSE 0 END)/10.0 value FROM digits),
+        aux AS (SELECT coalesce(sum(input_tokens),0) inp,coalesce(sum(output_tokens),0) outp,count(*) calls FROM review_copilot_interpretations)
+        SELECT CASE WHEN count(*)=0 THEN json_object('turns',0,'warning','no recall_runs in the window') ELSE
+            json_object('turns',n,'sessions',count(DISTINCT nullif(session_id,'')),'token_source',CASE WHEN rendered THEN 'rendered_tokens' ELSE 'estimated_tokens' END,
+            'tokens_total',sum(tokens),'tokens_mean',(SELECT value FROM rounded WHERE k=1),'tokens_max',max(tokens),
+            'tokens_p50',max(tokens) FILTER(WHERE pos=max(1,(n+1)/2-(n%4=1))),
+            'tokens_p95',max(tokens) FILTER(WHERE pos=max(1,(19*n+10)/20-(19*n%40=10))),
+            'abstained',count(*) FILTER(WHERE abstained),'candidates_mean',(SELECT value FROM rounded WHERE k=2),
+            'selected_mean',(SELECT value FROM rounded WHERE k=3),'first_at',min(created_at),'last_at',max(created_at),
+            'aux_input_tokens',inp,'aux_output_tokens',outp,'aux_calls',calls,
+            'warning',CASE WHEN NOT rendered THEN 'rendered_tokens is zero for every row: nothing writes it, so this reports estimated_tokens instead. See backlog item 215.' END) END FROM ranked CROSS JOIN aux"#
+    select_rows(db,query,"",false)
+}

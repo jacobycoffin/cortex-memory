@@ -1,0 +1,65 @@
+namespace cortex
+
+// Compare only supplied synthetic reports. No file discovery, private-history
+// comparison, policy activation, or hidden change to the caller's tolerance.
+fn compare_reports(db:u64,arg:str) -> str needs { SQLite } {
+    let sql=r#"WITH pair AS (SELECT ?1->0 a,?1->1 b,?1->>2 tol WHERE json_valid(?1)),
+    inputs AS (SELECT * FROM pair WHERE json_type(?1,'$[2]') IN ('real','integer') AND tol BETWEEN 0 AND 1e300
+      AND a->>'evaluation'='synthetic-recall-performance' AND b->>'evaluation'=a->>'evaluation'
+      AND a->>'schema_version'=b->>'schema_version' AND a->>'memory_count'=b->>'memory_count'
+      AND a->>'seed'=b->>'seed' AND a->>'repetitions'=b->>'repetitions' AND b->>'repetitions'>=20
+      AND json_type(b,'$.repetitions')='integer'),
+    arms(i,name) AS (VALUES(0,'raw'),(1,'core'),(2,'hermes')),
+    metrics(j,metric) AS (VALUES(0,'synthetic_hit_at_k'),(1,'p50_ms'),(2,'p95_ms')),
+    paths AS (SELECT i*3+j pos,name,metric,'$.conditions.'||name||'.'||metric path,j=0 quality FROM arms,metrics),
+    scores AS (SELECT pos,name,metric,quality,tol,json_extract(a,path) old,json_extract(b,path) new FROM inputs,paths
+      WHERE json_type(a,path) IN ('integer','real') AND json_type(b,path) IN ('integer','real')),
+    checked AS (SELECT pos,CASE WHEN quality THEN new+1e-9>=old ELSE new<=old*(1.0+tol/100.0) END ok,
+        json_object('condition',name,'metric',metric,'baseline',old,'candidate',new) payload FROM scores
+        WHERE min(old,new)>=0 AND max(old,new)<=CASE WHEN quality THEN 1 ELSE 1e300 END),
+    warm AS (SELECT 10+j.id pos,j.type='true' ok,json_object('condition',j.key,'metric','preloaded_selection_parity') payload
+        FROM inputs,json_each(b,'$.correctness.preloaded_selection_matches_uncached') j),
+    combined AS (SELECT * FROM checked UNION ALL SELECT * FROM warm ORDER BY pos)
+    SELECT json_object('evaluation','retrieval-report-comparison','evidence_type','synthetic',
+        'passed',json(CASE WHEN min(ok) THEN 'true' ELSE 'false' END),
+        'checks',json_group_array(json_set(payload,'$.passed',json(CASE WHEN ok THEN 'true' ELSE 'false' END))),
+        'claim_boundary','Same inputs and host required. Aggregate checks do not establish answer accuracy or authorize policy activation.')
+        FROM combined HAVING (SELECT count(*) FROM checked)=9
+        AND (SELECT coalesce(json_type(b,'$.correctness.preloaded_selection_matches_uncached'),'object') FROM inputs)='object'
+        AND NOT EXISTS(
+        SELECT 1 FROM warm WHERE payload->>'condition' NOT IN ('core','hermes') OR payload->>'condition' IS NULL)"#
+    let result=select_rows(db,sql,arg,true)
+    if result=="[]" { return "" }
+    result
+}
+
+@derive(std.Json)
+struct PreloadEvidence { control:Vec<Vec<str>>,warmed:Vec<Vec<str>>,consumed:Vec<bool> }
+
+fn preload_check(arg:str) -> str {
+    let data=try { std.json.decode<PreloadEvidence>(arg)? } catch { std.json.Bad { .. } => return "" }
+    let compared:u64=0
+    let matched=true
+    if data.control.len()==data.warmed.len() {
+        for i in 0..std.num.min(data.control.len(),data.consumed.len()) {
+            if !data.consumed[i] { continue }
+            compared+=1
+            if std.json.encode(data.control[i])!=std.json.encode(data.warmed[i]) { matched=false }
+        }
+    }
+    let ok=matched && compared>0
+    "[{\"compared_cases\":$compared,\"selections_match\":$ok}]"
+}
+
+// AUC from ranks, including half credit for ties. Both oracle probes return
+// 0.5 on a one-class sample; this does not indicate a usable classifier.
+fn abstention_auc(db:u64,arg:str) -> str needs { SQLite } {
+    let sql=r#"WITH sample AS (SELECT value->>0 v,value->>1 hit FROM json_each(?1)
+      WHERE json_type(value,'$[0]') IN ('integer','real') AND abs(value->>0)<=1e300 AND json_type(value,'$[1]') IN ('true','false')),
+      ranks AS (SELECT hit,rank() OVER (ORDER BY v)+(count(*) OVER (PARTITION BY v)-1)*0.5 r FROM sample),
+      counts AS (SELECT count(*) n,coalesce(sum(hit),0) p,sum(r*hit) total FROM ranks)
+      SELECT coalesce((total-p*(p+1)/2.0)/(p*(n-p)),0.5) FROM counts WHERE json_type(?1)='array' AND n=json_array_length(?1)"#
+    let result=select_rows(db,sql,arg,true)
+    if result=="[]" { return "" }
+    result
+}

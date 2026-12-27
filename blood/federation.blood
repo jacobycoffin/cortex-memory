@@ -1,0 +1,274 @@
+namespace cortex
+
+// Explicit operator devices. Eligibility is computed for both endpoints in
+// the same transaction. Unknown scope components cannot turn into shared rows.
+fn normalize_device(raw: str) -> str {
+    let name = lower_ascii(raw.trim())
+    let out = ""
+    let dash = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 128 { return "" }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+            if dash && !out.is_empty() { out.push("-") }
+            out.push(cut_text(name,i,i+1))
+            dash = false
+        } else { dash = true }
+    }
+    if out.len()>32 { return cut_text(out,0,32) }
+    out
+}
+
+@derive(std.Json)
+struct DeviceItem { id: str, content: str, device: str }
+@derive(std.Json)
+struct VisibleItem { id: str, content: str, scope: str }
+
+fn device_read(db: u64, device: str, root: str) -> str needs { SQLite, CueRegex } {
+    let name = normalize_device(device)
+    if name.is_empty() || credential(device) { return "" }
+    let sql = "SELECT json_object('id',m.id,'content',m.content,'device',coalesce(m.scope_json->>'device','')) FROM (SELECT * FROM memories WHERE state<>'archived' ORDER BY created_at DESC LIMIT 200) m WHERE m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND ${base_fence()} AND (json(m.scope_json)='{}' OR (json_type(m.scope_json,'$$.device')='text' AND json_remove(m.scope_json,'$$.device')='{}' AND length(m.scope_json->>'device')>0)) ORDER BY m.created_at DESC"
+    let raw = select_rows(db,sql,"",false)
+    let rows = try { std.json.decode<Vec<DeviceItem>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let kept: Vec<VisibleItem> = []
+    let ids: Vec<str> = []
+    for row in rows {
+        if !row.device.is_empty() && normalize_device(row.device)!=name { continue }
+        if refused_write("",row.id,row.content) || protected_class(row.content)!="technical" { continue }
+        kept.push(VisibleItem {id:row.id.clone(),content:row.content.clone(),scope:if row.device.is_empty() { "shared" } else { "own" }})
+        ids.push(row.id.clone())
+    }
+    if root.is_empty() { return std.json.encode(kept) }
+    if !ids.contains(root) { return "[]" }
+    let input = "[${std.json.encode(root)},${std.json.encode(ids)}]"
+    select_rows(db,r#"WITH allowed AS (SELECT value FROM json_each(?1,'$[1]')) SELECT json_quote(CASE WHEN src_id=(?1->>0) THEN dst_id ELSE src_id END) FROM edges WHERE (src_id=(?1->>0) OR dst_id=(?1->>0)) AND src_id IN allowed AND dst_id IN allowed ORDER BY weight DESC,evidence_count DESC LIMIT 30"#,input,true)
+}
+
+fn admission_sessions(db: u64, left: str, right: str) -> str needs { SQLite } {
+    let count: i32 = 0
+    let exists = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='co_retrieval_observations'")
+    if exists < 0 { return "" }
+    if exists == 1 {
+        let pair: Vec<str> = [left.clone(),right.clone()]
+        let result = select_rows(db,"SELECT count(distinct session_id) FROM co_retrieval_observations WHERE session_id<>'' AND ((left_id=(?1->>0) AND right_id=(?1->>1)) OR (left_id=(?1->>1) AND right_id=(?1->>0)))",std.json.encode(pair),true)
+        let numbers = try { std.json.decode<Vec<i32>>(result)? } catch { std.json.Bad { .. } => return "" }
+        if numbers.len()!=1 { return "" }
+        count = numbers[0]
+    }
+    let reason = if count>=2 { "$count distinct sessions" } else { "$count distinct session(s), 2 required — one session cannot make a link" }
+    "{\"allowed\":${std.json.encode(count>=2)},\"sessions\":$count,\"reason\":\"$reason\"}"
+}
+
+priv fn mask_field(text: str, pattern: str, replacement: str) -> str needs { CueRegex } {
+    let spans = spans_for(text,pattern)
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i+1<spans.len() {
+        out.push(cut_text(text,last,spans[i]))
+        out.push(replacement)
+        last = spans[i+1]
+        i += 2
+    }
+    out.push(cut_text(text,last,text.len()))
+    out
+}
+
+@derive(std.Json)
+struct SharedRow { id: str, kind: str, text: str, confidence: f64, created_at: str }
+
+// Restrict output to new private files. No send, import or implicit all-rows mode.
+priv fn new_private(path: str, bytes: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags: i32 = std.os.o_nofollow() | (if std.os.macos() { 2562 } else { 194 })
+    let fd = std.os.open(path,flags,384)?
+    defer std.os.close(move fd)?
+    std.os.write_all(fd,std.bytes.of_str(bytes))?
+    std.os.sync(fd)?
+}
+
+fn share_slice(db: u64, target: str, ids: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    if !target.starts_with("/") || !safe_field(target) || ids.len()>30000 { return "" }
+    let wanted = try { std.json.decode<Vec<str>>(ids)? } catch { std.json.Bad { .. } => return "" }
+    if wanted.is_empty() || wanted.len()>200 { return "" }
+    let raw = select_rows(db,"SELECT json_object('id',m.id,'kind',m.kind,'text',m.content,'confidence',round(m.confidence,3),'created_at',substr(m.created_at,1,19)) FROM json_each(?1) j JOIN memories m ON m.id=j.value WHERE ${provider_fence()} ORDER BY j.key",ids,true)
+    let rows = try { std.json.decode<Vec<SharedRow>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let payload = ""
+    let count: u64 = 0
+    let paths: u64 = 0
+    let ips: u64 = 0
+    let emails: u64 = 0
+    for row in rows {
+        if credential(row.text) || protected_class(row.text)!="technical" || cue(row.id,r#"^[a-z0-9_-]{1,128}$"#)!=1 || credential(row.id) || cue(row.kind,r#"^[a-z_]{1,32}$"#)!=1 || cue(row.created_at,r#"^[0-9T: -]{19}$"#)!=1 { continue }
+        if !safe_field(row.text) || row.text.len()>8192 || cue(row.text,r#"\b(password|passwd|secret|token|credential|passphrase|api[_ -]?key)\b"#)!=0 { continue }
+        let a = mask_field(row.text,r#"()(/(root|home/[a-z0-9_.-]+|Users/[a-z0-9_.-]+)/[^[:space:]"']*)"#,"<home>")
+        let b = mask_field(a,r#"()([a-z0-9_.+-]+@[a-z0-9_-]+[.][a-z0-9_.-]+)"#,"<email>")
+        let text = mask_field(b,r#"()([0-9]{1,3}([.][0-9]{1,3}){3})"#,"<ip>")
+        if text.contains("@") || text.contains("/") || text.contains("\\") || cue(text,r#"[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+|[0-9a-f]*:[0-9a-f]*:"#)!=0 { continue }
+        if a!=row.text { paths+=1 }
+        if a!=b { emails+=1 }
+        if text!=b { ips+=1 }
+        let item = SharedRow { id:row.id.clone(),kind:row.kind.clone(),text:text.clone(),confidence:row.confidence,created_at:row.created_at.clone() }
+        payload.push("${std.json.encode(item)}\n")
+        count+=1
+    }
+    let hash = hex_digest(std.bytes.of_str(payload),64)
+    if hash.len()!=64 { return "" }
+    let stamp = one_row(select_rows(db,"SELECT json_quote(strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))","",false))
+    if stamp.is_empty() { return "" }
+    let manifest = "{\"format\":\"cortex-share-1\",\"schema_version\":1,\"generated_at\":$stamp,\"exported\":$count,\"refused\":${wanted.len()-count},\"sha256\":\"$hash\",\"bytes\":${payload.len()},\"mask_private_ips\":true,\"genericised\":{\"ip\":$ips,\"email\":$emails,\"path\":$paths}}"
+    new_private(target,payload)?
+    new_private("$target.manifest.json",manifest)?
+    manifest
+}
+
+// Verify only an explicit private pair. Never parse or import the payload as
+// memories. A matching digest does not authenticate a sender.
+priv fn verify_share(db:u64,path:str) -> str needs { SQLite, CueRegex } {
+    if !path.starts_with("/") || !safe_field(path) || credential(path) { return "" }
+    let file=terminated(path)
+    let sidecar=terminated("$path.manifest.json")
+    let header:Vec<u8>=Vec.filled(16384,0)
+    let size=SQLite.private_read(sidecar.view_of(),mut header.view_of_mut())
+    if size<=0 { return "" }
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..size.to_u64() { bytes.push_byte(header[i]) }
+    let manifest=bytes.to_str() ?? ""
+    if select_rows(db,r#"SELECT 1 WHERE (?1->>'format')='cortex-share-1' AND json_type(?1,'$.exported')='integer' AND length(?1->>'sha256')=64 AND (?1->>'sha256') NOT GLOB '*[^a-f0-9]*'"#,manifest,true)!="[1]" { return "" }
+    let buffer:Vec<u8>=Vec.filled(4194305,0)
+    let n=SQLite.private_read(file.view_of(),mut buffer.view_of_mut())
+    if n<=0 { return "" }
+    let content=std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { content.push_byte(buffer[i]) }
+    let text=content.to_str() ?? ""
+    if text.is_empty() { return "" }
+    let hash=hex_digest(std.bytes.of_str(text),64)
+    if hash.len()!=64 { return "" }
+    let lines:u64=0
+    for line in text.lines() { if !line.trim().is_empty() { lines+=1 } }
+    let sql="SELECT json_object('ok',json(iif((?1->>'sha256')='$hash' AND (?1->>'exported')=$lines,'true','false')),'sha256','$hash','expected',?1->>'sha256','lines',$lines,'expected_lines',?1->>'exported','refused',cast(coalesce(?1->>'refused',0) AS INTEGER),'format',?1->>'format')"
+    one_row(select_rows(db,sql,manifest,true))
+}
+
+priv fn project_totals(db:u64,home:str) -> str needs { SQLite, CueRegex } {
+    if credential(home) || !safe_field(home) { return "" }
+    let sql=r#"WITH all_rows AS MATERIALIZED (SELECT rowid seq,CASE WHEN json_valid(scope_json) THEN trim(coalesce(nullif(scope_json->>'active_project',''),scope_json->>'project','')) ELSE '' END name FROM memories WHERE state NOT IN ('tombstoned','deleted')),
+        projects AS (SELECT name,count(*) n FROM all_rows WHERE name<>'' GROUP BY name ORDER BY n DESC,min(seq) LIMIT 10)
+        SELECT json_object('memories',count(*),'unscoped',count(*) FILTER(WHERE name=''),'scoped',count(*) FILTER(WHERE name<>''),
+            'projects',(SELECT json_group_object(name,n) FROM projects),'min_similarity',0.6,'max_bridges',2,'enabled',json('false'),'active_project',?1) FROM all_rows"#
+    let out=one_row(select_rows(db,sql,home,true))
+    if credential(out) { return "" }
+    out
+}
+
+// Single-record, private, offline transfer. Sender supplies the digest separately;
+// it protects integrity, not identity. Only the receiver issues a review token.
+@derive(std.Json)
+struct ShareV2 { format: str, origin: str, audience: str, source_id: str, text: str }
+
+priv fn valid_share(row: ShareV2) -> bool needs { SQLite, CueRegex } {
+    for label in [row.origin.clone(),row.audience.clone(),row.source_id.clone()] {
+        if label.is_empty() || label.len()>128 || credential(label) || cue(label,r#"[^a-zA-Z0-9_.-]"#)!=0 { return false }
+    }
+    row.format=="cortex-share-2" && safe_field(row.text) && row.text.len()<=8192 &&
+        row.text==compact_query(row.text) && !body_hash(row.text,false).is_empty() &&
+        !refused_write("",row.source_id,row.text) && protected_class(row.text)=="technical" &&
+        cue(row.text,r#"[/@\\]|\b(password|passwd|secret|token|credential|passphrase|api[_ -]?key)\b|[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+|::"#)==0
+}
+
+priv fn export_v2(db:u64,path:str,request:str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    if !path.starts_with("/") || !safe_field(path) || request.len()>1024 { return "" }
+    let args=try { std.json.decode<Vec<str>>(request)? } catch { std.json.Bad { .. } => return "" }
+    if args.len()!=3 { return "" }
+    let raw=select_rows(db,"SELECT json_quote(m.content) FROM memories m WHERE m.id=?1 AND m.kind='semantic' AND m.valid_to IS NULL AND m.source_type<>'blood_share_v2' AND ${provider_fence()}",args[2],true)
+    let bodies=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if bodies.len()!=1 { return "" }
+    let item=ShareV2 {format:"cortex-share-2",origin:args[0].clone(),audience:args[1].clone(),source_id:args[2].clone(),text:bodies[0].clone()}
+    if !valid_share(item) { return "" }
+    let payload=std.json.encode(item)
+    let digest=hex_digest(std.bytes.of_str(payload),64)
+    if digest.len()!=64 { return "" }
+    new_private(path,payload)?
+    "{\"sha256\":\"$digest\"}"
+}
+
+priv fn receive_v2(db:u64,path:str,proof:str,review:bool) -> str needs { SQLite, CueRegex } {
+    if !path.starts_with("/") || !safe_field(path) || proof.len()!=64 || cue(proof,r#"[^0-9a-f]"#)!=0 { return "" }
+    let file=terminated(path)
+    let buffer:Vec<u8>=Vec.filled(20001,0)
+    let n=SQLite.private_read(file.view_of(),mut buffer.view_of_mut())
+    if n<=0 || n>20000 { return "" }
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { bytes.push_byte(buffer[i]) }
+    let raw=bytes.to_str() ?? ""
+    let row=try { std.json.decode<ShareV2>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if raw!=std.json.encode(row) || !valid_share(row) { return "" }
+    let digest=hex_digest(std.bytes.of_str(raw),64)
+    let key=body_hash("${row.origin}:${row.source_id}",false)
+    if digest.len()!=64 || key.len()!=64 { return "" }
+    let receipt="blood_share_v2:$key"
+    if review {
+        if digest!=proof || !write_step(db,"INSERT INTO meta(key,value) VALUES(?1,'$digest:'||lower(hex(randomblob(32)))) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>'accepted'",receipt) || scalar(db,"SELECT changes()")!=1 { return "" }
+        let token=one_row(select_rows(db,"SELECT json_quote(substr(value,66)) FROM meta WHERE key=?1",receipt,true))
+        if token.len()!=66 || !exec_sql(db,"COMMIT") { return "" }
+        return "{\"review\":$raw,\"token\":$token}"
+    }
+    let pair:Vec<str>=[receipt,"$digest:$proof"]
+    if !write_step(db,"UPDATE meta SET value='accepted' WHERE key=(?1->>0) AND value=(?1->>1)",std.json.encode(pair)) || scalar(db,"SELECT changes()")!=1 { return "" }
+    let uid=cut_text(key,0,32)
+    let hash=body_hash(row.text,false)
+    let now="strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    let sql="INSERT INTO memories(id,content,content_hash,source_type,source_ref,approval_state,scope_json,created_at,updated_at,observed_at,record_role) SELECT '$uid',?1->>'text','$hash','blood_share_v2',json_object('origin',?1->>'origin','source_id',?1->>'source_id','sha256','$digest'),'operator_approved',json_object('channel',?1->>'audience'),$now,$now,$now,'claim' WHERE NOT EXISTS(SELECT 1 FROM memories WHERE content_hash='$hash') AND NOT EXISTS(SELECT 1 FROM memory_fts WHERE memory_id='$uid') AND NOT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id='$uid')"
+    if !write_step(db,sql,raw) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if !write_step(db,"INSERT INTO memory_context_terms VALUES('$uid','mode','','standalone'),('$uid','scope','channel',lower(?1))",row.audience) ||
+        !write_step(db,"INSERT INTO memory_fts(memory_id,content) VALUES('$uid',?1)",row.text) || !reindex_features(db,uid,row.text) ||
+        !decision_tx(db,uid,row.text,false,false) || !version_tx(db,uid,"created",true) || !present_tx(db,uid,false) ||
+        !write_step(db,"UPDATE memory_presentations SET applies_when='Channel: '||?1,retention_reason='Reviewed local import' WHERE memory_id='$uid'",row.audience) ||
+        select_rows(db,"SELECT 1 FROM memories m WHERE m.id='$uid' AND ${scoped_visibility(false,true)}",row.audience,true)!="[1]" || !exec_sql(db,"COMMIT") { return "" }
+    "{\"accepted\":true,\"id\":\"$uid\"}"
+}
+
+fn federation(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    if args.len()<4 || args.len()>5 { return "" }
+    let assign = args[2]=="set-device" && args.len()==5
+    let receiving = args.len()==5 && (args[2]=="review-v2" || args[2]=="accept-v2")
+    let db = surface_open(args[1],assign || receiving)
+    if db == 0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,if assign || receiving { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if args[2]=="projects" && args.len()==4 { return project_totals(db,args[3]) }
+    if args[2]=="verify" && args.len()==4 { return verify_share(db,args[3]) }
+    if receiving { return receive_v2(db,args[3],args[4],args[2]=="review-v2") }
+    if args.len()==5 && args[2]=="export-v2" { return export_v2(db,args[3],args[4])? }
+    if assign { return assign_device(db,args[3],args[4]) }
+    if args[2]=="visible" && args.len()==4 { return device_read(db,args[3],"") }
+    if args.len()!=5 { return "" }
+    if args[2]=="neighbors" && safe_field(args[4]) { return device_read(db,args[3],args[4]) }
+    if args[2]=="sessions" { return admission_sessions(db,args[3],args[4]) }
+    if args[2]=="export" { return share_slice(db,args[3],args[4])? }
+    ""
+}
+// Narrowing only. Preserve every other scope field; never silently move
+// a memory between devices, even if another writer raced the assignment.
+priv fn assign_device(db: u64, uid: str, device: str) -> str needs { SQLite, CueRegex } {
+    if credential(uid) || credential(device) {
+        let _ = refusal_tx(db)
+        return ""
+    }
+    let name = normalize_device(device)
+    if name.is_empty() || !safe_field(uid) || !safe_field(device) || device.len()>128 { return "" }
+    let holds = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
+    if holds!=0 && select_rows(db,"SELECT 1 FROM legal_holds WHERE memory_id=?1 AND released_at IS NULL",uid,true)!="[]" { return "" }
+    let found = select_rows(db,"SELECT json_quote(coalesce(scope_json->>'device','')) FROM memories WHERE id=?1 AND state IN ('active','cold') AND protected=0 AND json_type(scope_json)='object'",uid,true)
+    let current = try { std.json.decode<Vec<str>>(found)? } catch { std.json.Bad { .. } => return "" }
+    if current.len()!=1 { return "" }
+    if !current[0].is_empty() && normalize_device(current[0])!=name { return r#"{"ok":false,"reason":"device conflict"}"# }
+    if current[0].is_empty() {
+        let pair: Vec<str> = [uid.clone(),name.clone()]
+        let data = std.json.encode(pair)
+        let sql = r#"UPDATE memories SET scope_json=json_set(scope_json,'$.device',?1->>1),updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id=(?1->>0) AND json_type(scope_json,'$.device') IS NULL"#
+        if !write_step(db,sql,data) || scalar(db,"SELECT changes()")!=1 || !write_step(db,"INSERT INTO memory_context_terms VALUES(?1->>0,'scope','device',?1->>1)",data) || !version_tx(db,uid,"device restriction",false) { return "" }
+    }
+    let result = one_row(select_rows(db,"SELECT json_object('ok',json('true'),'device',?1->>1,'scope',json(scope_json)) FROM memories WHERE id=(?1->>0)","[${std.json.encode(uid)},${std.json.encode(name)}]",true))
+    if result.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    result
+}

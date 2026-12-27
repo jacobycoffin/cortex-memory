@@ -1,0 +1,252 @@
+namespace cortex
+// Offline recall lab ca1bfce.
+
+// Bounded evidence fusion. Experimental lab constants only.
+
+priv fn fusion_allowed(ids: Vec<u64>, id: u64) -> bool {
+    for a in ids {
+        if a == id { return true }
+    }
+    false
+}
+
+fn fuse_evidence(signals: Vec<Signal>, allowed: Vec<u64>) -> Choice {
+    // Ignore zero and disallowed signals before any validation.
+    // For each allowed id, keep the maximum of each channel across repeats.
+    let ids: Vec<u64> = []
+    let lexical: Vec<u64> = []
+    let semantic: Vec<u64> = []
+    let graph: Vec<u64> = []
+    for s in signals {
+        if s.id == 0 { continue }
+        if !fusion_allowed(allowed, s.id) { continue }
+        if s.lexical > 1000 || s.semantic > 1000 || s.graph > 1000 {
+            return Choice { id:0, score:0, reason:"invalid" }
+        }
+        let idx = ids.len()
+        for i in 0..ids.len() {
+            if ids[i] == s.id {
+                idx = i
+                break
+            }
+        }
+        if idx == ids.len() {
+            ids.push(s.id)
+            lexical.push(s.lexical)
+            semantic.push(s.semantic)
+            graph.push(s.graph)
+        } else {
+            if s.lexical > lexical[idx] { lexical[idx] = s.lexical }
+            if s.semantic > semantic[idx] { semantic[idx] = s.semantic }
+            if s.graph > graph[idx] { graph[idx] = s.graph }
+        }
+    }
+    if ids.len() == 0 {
+        return Choice { id:0, score:0, reason:"weak" }
+    }
+    let best_id: u64 = 0
+    let best_score: u64 = 0
+    let second_score: u64 = 0
+    let has_best = false
+    let has_second = false
+    for i in 0..ids.len() {
+        let score = (4 * lexical[i] + 5 * semantic[i] + graph[i]) / 10
+        if !has_best || score > best_score {
+            if has_best {
+                second_score = best_score
+                has_second = true
+            }
+            best_id = ids[i]
+            best_score = score
+            has_best = true
+        } else if !has_second || score > second_score {
+            second_score = score
+            has_second = true
+        }
+    }
+    if best_score < 400 {
+        return Choice { id:0, score:0, reason:"weak" }
+    }
+    if has_second && best_score - second_score < 50 {
+        return Choice { id:0, score:0, reason:"ambiguous" }
+    }
+    Choice { id:best_id, score:best_score, reason:"selected" }
+}
+
+test "semantic 900 alone scores 450 and selects" {
+    let c = fuse_evidence([Signal { id:1, lexical:0, semantic:900, graph:0 }], [1])
+    assert c.id == 1 && c.score == 450 && c.reason == "selected"
+}
+
+test "lexical 1000 alone scores 400 and selects at the threshold" {
+    let c = fuse_evidence([Signal { id:1, lexical:1000, semantic:0, graph:0 }], [1])
+    assert c.id == 1 && c.score == 400 && c.reason == "selected"
+}
+
+test "lexical 999 floors below the threshold and is weak" {
+    let c = fuse_evidence([Signal { id:1, lexical:999, semantic:0, graph:0 }], [1])
+    assert c.id == 0 && c.score == 0 && c.reason == "weak"
+}
+
+test "graph alone is weak" {
+    let c = fuse_evidence([Signal { id:1, lexical:0, semantic:0, graph:1000 }], [1])
+    assert c.id == 0 && c.score == 0 && c.reason == "weak"
+}
+
+test "channels combine by weighted integer floor" {
+    let c = fuse_evidence([Signal { id:1, lexical:300, semantic:500, graph:600 }], [1])
+    assert c.id == 1 && c.score == 430 && c.reason == "selected"
+    let d = fuse_evidence([Signal { id:1, lexical:3, semantic:0, graph:0 }], [1])
+    assert d.id == 0 && d.score == 0 && d.reason == "weak"
+}
+
+test "gap of exactly fifty selects and forty nine abstains" {
+    let ok = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:900, graph:0 },
+        Signal { id:2, lexical:1000, semantic:0, graph:0 }
+    ], [1,2])
+    assert ok.id == 1 && ok.score == 450 && ok.reason == "selected"
+    let near = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:898, graph:0 },
+        Signal { id:2, lexical:1000, semantic:0, graph:0 }
+    ], [1,2])
+    assert near.id == 0 && near.score == 0 && near.reason == "ambiguous"
+    let near2 = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:900, graph:0 },
+        Signal { id:2, lexical:0, semantic:802, graph:0 }
+    ], [1,2])
+    assert near2.id == 0 && near2.score == 0 && near2.reason == "ambiguous"
+}
+
+test "ties abstain" {
+    let c = fuse_evidence([
+        Signal { id:1, lexical:1000, semantic:0, graph:0 },
+        Signal { id:2, lexical:1000, semantic:0, graph:0 }
+    ], [1,2])
+    assert c.id == 0 && c.score == 0 && c.reason == "ambiguous"
+    let d = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:900, graph:0 },
+        Signal { id:2, lexical:0, semantic:900, graph:0 }
+    ], [2,1])
+    assert d.id == 0 && d.score == 0 && d.reason == "ambiguous"
+}
+
+test "duplicates combine by per-channel maximum and never sum" {
+    let c = fuse_evidence([
+        Signal { id:1, lexical:500, semantic:0, graph:0 },
+        Signal { id:1, lexical:700, semantic:0, graph:0 }
+    ], [1])
+    assert c.id == 0 && c.score == 0 && c.reason == "weak"
+    let d = fuse_evidence([
+        Signal { id:1, lexical:600, semantic:0, graph:0 },
+        Signal { id:1, lexical:0, semantic:400, graph:0 }
+    ], [1])
+    assert d.id == 1 && d.score == 440 && d.reason == "selected"
+    let e = fuse_evidence([
+        Signal { id:1, lexical:1000, semantic:0, graph:0 },
+        Signal { id:1, lexical:1000, semantic:0, graph:0 }
+    ], [1])
+    assert e.id == 1 && e.score == 400 && e.reason == "selected"
+}
+
+test "allowed channel above one thousand is invalid" {
+    let a = fuse_evidence([Signal { id:1, lexical:1001, semantic:0, graph:0 }], [1])
+    assert a.id == 0 && a.score == 0 && a.reason == "invalid"
+    let b = fuse_evidence([Signal { id:1, lexical:0, semantic:1001, graph:0 }], [1])
+    assert b.id == 0 && b.score == 0 && b.reason == "invalid"
+    let c = fuse_evidence([Signal { id:1, lexical:0, semantic:0, graph:1001 }], [1])
+    assert c.id == 0 && c.score == 0 && c.reason == "invalid"
+    let d = fuse_evidence([
+        Signal { id:1, lexical:1000, semantic:0, graph:0 },
+        Signal { id:1, lexical:1001, semantic:0, graph:0 }
+    ], [1])
+    assert d.id == 0 && d.score == 0 && d.reason == "invalid"
+}
+
+test "disallowed and zero signals are ignored before validation" {
+    let a = fuse_evidence([
+        Signal { id:1, lexical:1000, semantic:0, graph:0 },
+        Signal { id:2, lexical:5000, semantic:5000, graph:5000 }
+    ], [1])
+    assert a.id == 1 && a.score == 400 && a.reason == "selected"
+    let b = fuse_evidence([
+        Signal { id:0, lexical:5000, semantic:5000, graph:5000 }
+    ], [0,1])
+    assert b.id == 0 && b.score == 0 && b.reason == "weak"
+    let c = fuse_evidence([
+        Signal { id:2, lexical:5000, semantic:0, graph:0 }
+    ], [1])
+    assert c.id == 0 && c.score == 0 && c.reason == "weak"
+}
+
+test "order of signals and duplicates does not change the outcome" {
+    let a = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:900, graph:0 },
+        Signal { id:2, lexical:1000, semantic:0, graph:0 }
+    ], [1,2])
+    let b = fuse_evidence([
+        Signal { id:2, lexical:1000, semantic:0, graph:0 },
+        Signal { id:1, lexical:0, semantic:900, graph:0 }
+    ], [2,1])
+    assert a.id == b.id && a.score == b.score && a.reason == b.reason
+    let c = fuse_evidence([
+        Signal { id:1, lexical:300, semantic:0, graph:0 },
+        Signal { id:1, lexical:0, semantic:800, graph:0 }
+    ], [1])
+    let d = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:800, graph:0 },
+        Signal { id:1, lexical:300, semantic:0, graph:0 }
+    ], [1])
+    assert c.id == 1 && c.score == 520 && c.reason == "selected"
+    assert c.id == d.id && c.score == d.score && c.reason == d.reason
+}
+
+test "empty inputs and missing channels" {
+    let a = fuse_evidence([], [1])
+    assert a.id == 0 && a.score == 0 && a.reason == "weak"
+    let b = fuse_evidence([Signal { id:1, lexical:0, semantic:900, graph:0 }], [])
+    assert b.id == 0 && b.score == 0 && b.reason == "weak"
+    let c = fuse_evidence([Signal { id:1, lexical:1000, semantic:0, graph:0 }], [1])
+    assert c.id == 1 && c.score == 400 && c.reason == "selected"
+}
+
+test "allowed ids without signals do not become candidates" {
+    let c = fuse_evidence([Signal { id:1, lexical:0, semantic:900, graph:0 }], [1,2,3])
+    assert c.id == 1 && c.score == 450 && c.reason == "selected"
+    let d = fuse_evidence([Signal { id:1, lexical:0, semantic:900, graph:0 }], [1,1])
+    assert d.id == 1 && d.score == 450 && d.reason == "selected"
+}
+
+test "invalid takes precedence over scoring" {
+    let c = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:900, graph:0 },
+        Signal { id:2, lexical:1001, semantic:0, graph:0 }
+    ], [1,2])
+    assert c.id == 0 && c.score == 0 && c.reason == "invalid"
+}
+
+test "channel boundary exactly one thousand is accepted" {
+    let a = fuse_evidence([Signal { id:1, lexical:1000, semantic:0, graph:0 }], [1])
+    assert a.id == 1 && a.score == 400 && a.reason == "selected"
+    let b = fuse_evidence([Signal { id:1, lexical:0, semantic:1000, graph:0 }], [1])
+    assert b.id == 1 && b.score == 500 && b.reason == "selected"
+    let c = fuse_evidence([Signal { id:1, lexical:0, semantic:0, graph:1000 }], [1])
+    assert c.id == 0 && c.score == 0 && c.reason == "weak"
+}
+
+test "close runner below the threshold still abstains" {
+    let c = fuse_evidence([
+        Signal { id:1, lexical:0, semantic:840, graph:0 },
+        Signal { id:2, lexical:999, semantic:0, graph:0 }
+    ], [1,2])
+    assert c.id == 0 && c.score == 0 && c.reason == "ambiguous"
+}
+
+test "full input bound handles duplicates and selects" {
+    let signals: Vec<Signal> = []
+    for i in 0..64 { signals.push(Signal { id:1, lexical:0, semantic:900, graph:0 }) }
+    for i in 0..64 { signals.push(Signal { id:2, lexical:1000, semantic:0, graph:0 }) }
+    assert signals.len() == 128
+    let c = fuse_evidence(signals, [1,2])
+    assert c.id == 1 && c.score == 450 && c.reason == "selected"
+}

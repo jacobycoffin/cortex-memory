@@ -1,0 +1,171 @@
+namespace cortex
+
+@derive(std.Json)
+struct PulseUsage { used: i64, rows: i64 }
+
+// Query-string parsing follows cortex-http::util::query_value: first pair wins,
+// '+' is a space and only complete %XX hex escapes are decoded.
+fn pulse_hex(byte: u8) -> i32 {
+    if byte >= 48 && byte <= 57 { return (byte - 48).to_i32() }
+    if byte >= 65 && byte <= 70 { return (byte - 65 + 10).to_i32() }
+    if byte >= 97 && byte <= 102 { return (byte - 97 + 10).to_i32() }
+    -1
+}
+
+fn pulse_decode(input: str, plus_is_space: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if plus_is_space && b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 && i + 2 < input.len() {
+            let hi = pulse_hex(input.byte(i+1))
+            let lo = pulse_hex(input.byte(i+2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Rust i64::from_str: optional sign, digits only, overflow falls back.
+fn pulse_parse_dim(raw: str, fallback: i64) -> i64 {
+    let text = raw.trim()
+    if text.is_empty() { return fallback }
+    let first = text.byte(0)
+    let negative = first == 45
+    let signed = negative || first == 43
+    let start: u64 = if signed { 1 } else { 0 }
+    if start >= text.len() { return fallback }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let acc: u64 = 0
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return fallback }
+        let digit = (c - 48).to_u64()
+        if acc > (limit - digit) / 10 { return fallback }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    if negative || acc == 0 { return 1 }
+    if acc > 80 { return 80 }
+    acc.to_i64()
+}
+
+fn pulse_query_dim(query: str, key: str, fallback: i64) -> i64 {
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq = pair.len()
+        let i: u64 = 0
+        while i < pair.len() {
+            if pair.byte(i) == 61 {
+                eq = i
+                break
+            }
+            i += 1
+        }
+        if pulse_decode(cut_text(pair,0,eq),true) == key {
+            let raw = if eq < pair.len() { cut_text(pair,eq+1,pair.len()) } else { "" }
+            return pulse_parse_dim(pulse_decode(raw,true),fallback)
+        }
+    }
+    fallback
+}
+
+// usage_level from cortex-store: 0 below any use, then quartile thresholds.
+fn pulse_level(used: i64, rows: i64) -> u8 {
+    if rows <= 0 || used <= 0 { return 0 }
+    if used * 4 <= rows { return 1 }
+    if used * 2 <= rows { return 2 }
+    if used * 4 <= rows * 3 { return 3 }
+    4
+}
+
+fn pulse_buckets(db: u64, cells: u64) -> str needs { SQLite } {
+    if cells == 0 { return "" }
+    let sql = "SELECT json_object('used',SUM(CASE WHEN used=1 THEN 1 ELSE 0 END),'rows',COUNT(*)) FROM usage_records GROUP BY task_id ORDER BY MIN(created_at) DESC LIMIT $cells"
+    let raw = select_rows(db,sql,"",false)
+    if raw.is_empty() { return "" }
+    let buckets = try { std.json.decode<Vec<PulseUsage>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let levels: Vec<u8> = []
+    for row in buckets { levels.push(pulse_level(row.used,row.rows)) }
+    let count = levels.len()
+    let kept = if count > cells { cells } else { count }
+    let pad = cells - kept
+    let out = "["
+    let first = true
+    for z in 0..pad {
+        if first { first = false } else { out.push(",") }
+        out.push("0")
+    }
+    for i in 0..kept {
+        if first { first = false } else { out.push(",") }
+        let level = levels[kept - 1 - i].to_u64()
+        out.push("${level}")
+    }
+    out.push("]")
+    out
+}
+
+fn pulse_body_sql(now: i64, buckets: str) -> str {
+    let sql = "SELECT json_object("
+    sql.push("'schema_version',1,")
+    sql.push("'buckets',json('$buckets'),")
+    sql.push("'status',json_object(")
+    sql.push("'memories',json_object(")
+    sql.push("'active',(SELECT count(*) FROM memories WHERE state='active'),")
+    sql.push("'cold',(SELECT count(*) FROM memories WHERE state='cold'),")
+    sql.push("'archived',(SELECT count(*) FROM memories WHERE state='archived'),")
+    sql.push("'other',(SELECT count(*) FROM memories WHERE state IS NULL OR state NOT IN ('active','cold','archived'))),")
+    sql.push("'recalled_7d',(SELECT nullif(count(DISTINCT memory_id),0) FROM access_log WHERE event IN ('retrieved','selected','injected') AND datetime(created_at)>=datetime($now-604800,'unixepoch')),")
+    sql.push("'last_dream',json(coalesce((SELECT json_object(")
+    sql.push("'state',CASE WHEN status='running' THEN 'running' WHEN status='failed' AND within=1 THEN 'failed' WHEN status IN ('completed','reverted','revert_partial') AND within=1 THEN 'fresh' ELSE 'stale' END,")
+    sql.push("'at',CASE WHEN status='running' THEN started_at ELSE coalesce(completed_at,started_at) END,")
+    sql.push("'mode',mode,'run_id',run_id) FROM (")
+    sql.push("SELECT run_id,mode,status,started_at,completed_at,")
+    sql.push("CASE WHEN strftime('%s',completed_at) IS NOT NULL AND (CAST(strftime('%s',completed_at) AS INTEGER)>$now OR $now-CAST(strftime('%s',completed_at) AS INTEGER)<=129600) THEN 1 ELSE 0 END AS within ")
+    sql.push("FROM sleep_runs ORDER BY started_at DESC LIMIT 1)),")
+    sql.push("json_object('state','not run yet','at',null,'mode',null,'run_id',null)))),")
+    sql.push("'note',CASE WHEN (SELECT count(*) FROM memories)=0 THEN 'the store is empty' END)")
+    sql
+}
+
+// Python retrieval_revision is local to a connection, not a database-wide
+// generation. This handle is read-only and fresh: it has no local mutations.
+fn viewer_health(path: str) -> str needs { SQLite, std.os.Libc } {
+    let db=surface_open(path,false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let sql="SELECT json_object('schema_version',1,'store_schema',cast(value AS integer),'revision_scope','fresh_connection','retrieval_revision',json_array(total_changes(),(SELECT data_version FROM pragma_data_version)),'memories',(SELECT count(*) FROM memories)) FROM meta WHERE key='schema_version'"
+    one_row(select_rows(db,sql,"",false))
+}
+
+// One fresh read transaction per call; close on every path, never write.
+fn pulse_http(path: str, query: str) -> str needs { SQLite, std.os.Libc } {
+    let cols = pulse_query_dim(query,"cols",40)
+    let rows = pulse_query_dim(query,"rows",6)
+    let cells = (cols * rows).to_u64()
+    let db = surface_open(path,false)
+    if db == 0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    let clock = select_rows(db,"SELECT CAST(strftime('%s','now') AS INTEGER)","",false)
+    let times = try { std.json.decode<Vec<i64>>(clock)? } catch { std.json.Bad { .. } => return "" }
+    if times.len() != 1 || times[0] < 0 { return "" }
+    let buckets = pulse_buckets(db,cells)
+    if buckets.is_empty() { return "" }
+    let sql = pulse_body_sql(times[0],buckets)
+    one_row(select_rows(db,sql,"",false))
+}

@@ -1,0 +1,64 @@
+namespace cortex
+
+@derive(std.Json)
+struct RoleGate { memory_id:str, role:str, eligible:bool, reason:str }
+
+// A diagnostic second pass over the same model-off, context-free pool.
+fn refinery_shadow(path:str,query:str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.Malformed, std.os.Errno } {
+    if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() || credential(query) || query.len()>2000 { return "" }
+    let .Some(s)=prepare_rank(path,6) else { return "" }
+    defer release_rank(s)
+    if !exec_sql(s.db,"BEGIN") { return "" }
+    let expanded=expand_terms(query)?
+    let raw=rank_pool(s,expanded)?
+    if raw.is_empty() { return "" }
+    let live=ranked(raw,expanded,6,700,0.16,false,false)?
+    let ordered=ranked(raw,expanded,500,1000000,0.16,false,false)?
+    if live.is_empty() || ordered.is_empty() { return "" }
+    let picks=try { std.json.decode<Vec<Pick>>(live)? } catch { std.json.Bad { .. } => return "" }
+    let pool=try { std.json.decode<Vec<Candidate>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let meta=select_rows(s.db,"SELECT json_array(uid,record_role,cast(currentness_confidence AS TEXT)) FROM json_each(?1) j JOIN (SELECT id AS uid,record_role,currentness_confidence FROM memories) m ON uid=(j.value->>'id') ORDER BY j.key",ordered,true)
+    let roles=try { std.json.decode<Vec<Vec<str>>>(meta)? } catch { std.json.Bad { .. } => return "" }
+    let q=query_words(expanded,true)?
+    let tech=spans_for(query,r#"()([A-Za-z0-9]+([._/-][A-Za-z0-9]+)+|[a-z0-9]+_[a-z0-9_]+)"#)
+    let selected:Vec<str>=[]
+    let shadow:Vec<str>=[]
+    let gates:Vec<RoleGate>=[]
+    let cost:u64=0
+    let consumed:u64=0
+    for pick in picks { selected.push(pick.id.clone()); cost+=pick.cost }
+    for row in roles {
+        if shadow.len()>=6 { break }
+        for c in pool.view_of() {
+            if c.id!=row[0] { continue }
+            let role=row[1]
+            let words=query_words(c.body,false)?
+            let strength=lexical_strength(q.len(),words.len(),common(q,words),c.bm)
+            let phrase=expanded.trim().len()>=8 && c.body.contains(expanded)
+            let eligible=true
+            let reason="canonical records keep normal eligibility"
+            if role=="claim" { eligible=false; reason="unsupported claims stay gated until reviewed or evidence-backed" }
+            else if role=="reference" {
+                let technical=false
+                for j in 0..(tech.len()/2) { if c.body.contains(cut_text(query,tech[2*j],tech[2*j+1])) { technical=true } }
+                eligible=strength>=0.22 || phrase || technical
+                reason=if eligible { "reference evidence has direct lexical, scope, entity, system, version, or exact technical support" } else { "reference evidence lacks direct support and cannot ride graph expansion alone" }
+            } else if role=="event" {
+                eligible=(std.num.parse_f64(row[2]) ?? 0.0)>=0.35 || strength>=0.30 || phrase
+                reason=if eligible { "event remains temporally relevant or directly requested" } else { "event fell outside its temporal relevance window" }
+            }
+            if eligible && consumed+c.cost>700 { break }
+            if eligible { consumed+=c.cost; shadow.push(c.id.clone()) }
+            if gates.len()<50 { gates.push(RoleGate {memory_id:c.id.clone(),role:role.clone(),eligible,reason}) }
+            break
+        }
+    }
+    let a:Vec<str>=[]
+    let b:Vec<str>=[]
+    for id in selected.view_of() { if !shadow.contains(id) { a.push(id.clone()) } }
+    for id in shadow.view_of() { if !selected.contains(id) { b.push(id.clone()) } }
+    let input="[${std.json.encode(selected)},${std.json.encode(shadow)},${std.json.encode(a)},${std.json.encode(b)},${std.json.encode(gates)},$cost,$consumed,${scalar_count(query)}]"
+    one_row(select_rows(s.db,r#"SELECT json_object('policy_version','role_tier_shadow_v1','query_length',?1->>7,'live_selected_ids',?1->0,'shadow_selected_ids',?1->1,
+        'identical',json(iif((?1->0)=(?1->1),'true','false')),'only_live_ids',?1->2,'only_shadow_ids',?1->3,'role_gates',?1->4,'live_estimated_tokens',?1->>5,'shadow_estimated_tokens',?1->>6,
+        'claim_boundary','Shadow results never affect injected context. Activation requires labeled cases and a paired evaluation showing no unacceptable loss.')"#,input,true))
+}

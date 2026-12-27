@@ -1,0 +1,17 @@
+[Unit]
+Description=Cortex status snapshot
+After=local-fs.target
+ConditionPathExists=@@ROOT@@/package/cortex-bin
+
+[Service]
+Type=oneshot
+ExecStart=@@ROOT@@/package/cortex-bin --db @@ROOT@@/cortex.db status --json
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@@ROOT@@
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictSUIDSGID=true

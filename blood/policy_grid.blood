@@ -1,0 +1,51 @@
+namespace cortex
+
+// Stateless policy arithmetic only. No transport, model, log or write handle.
+@derive(std.Json)
+struct AdmissionPoint { source:str, kind:str, available:bool, score:f64, boost:f64 }
+@derive(std.Json)
+struct PruningPoint { state:str, choice:str, available:bool, confidence:f64, useful:f64, foundational:f64, harmful:f64, evidence:bool }
+@derive(std.Json)
+struct PolicyGrid { admission:Vec<AdmissionPoint>, pruning:Vec<PruningPoint> }
+@derive(std.Json)
+struct AdmissionBranch { path:str, branch:str, audit:bool }
+@derive(std.Json)
+struct PruningBranch { branch:str, confidence:f64, guard:str }
+@derive(std.Json)
+struct GridReport { admission:Vec<AdmissionBranch>, pruning:Vec<PruningBranch> }
+
+fn policy_grid(raw:str) -> str {
+    let grid=try { std.json.decode<PolicyGrid>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if grid.admission.len()>1000 || grid.pruning.len()>1000 { return "" }
+    let admission:Vec<AdmissionBranch>=[]
+    let pruning:Vec<PruningBranch>=[]
+    for point in grid.admission {
+        if !point.score.is_finite() || !point.boost.is_finite() { return "" }
+        let source=lower_ascii(point.source)
+        let key=if source=="semantic" || source=="builtin_memory" { source.clone() } else { lower_ascii(point.kind) }
+        let manual=key=="builtin_memory"
+        let strict=key=="semantic"
+        let path=if manual { "builtin_memory_review" } else if strict { "semantic_strict" } else { "default_p1" }
+        let reject=if strict { 0.35 } else { 0.40 }
+        let admit=if strict { 0.65 } else { 0.60 }
+        let score=if point.boost>0.0 { point.score+point.boost } else { point.score }
+        let branch=if manual || !point.available { "defer" } else if score>=admit { "remember" } else if score<=reject { "reject" } else { "defer" }
+        admission.push(AdmissionBranch { path,branch,audit:manual || strict })
+    }
+    let choices:Vec<str>=["cool","archive","quarantine","keep","orphan_strand"]
+    for point in grid.pruning {
+        if !point.confidence.is_finite() || !point.useful.is_finite() || !point.foundational.is_finite() || !point.harmful.is_finite() { return "" }
+        let branch="keep"
+        let confidence=if point.confidence>1.0 { 1.0 } else if point.confidence<0.0 { 0.0 } else { point.confidence }
+        let guard=""
+        if !point.available { guard="answers unavailable";confidence=0.0 }
+        else if !choices.contains(point.choice) { guard="no valid action choice";confidence=0.0 }
+        else if point.foundational>=0.60 { guard="foundational" }
+        else if point.useful>=0.60 { guard="still_useful" }
+        else if point.choice=="quarantine" && (!point.evidence || point.harmful<0.60) { guard="quarantine needs harm evidence";branch="cool" }
+        else if point.choice=="archive" && point.state!="cold" { guard="archive needs a cold memory";branch="cool" }
+        else { guard="jev choice";branch=point.choice.clone() }
+        pruning.push(PruningBranch { branch,confidence,guard })
+    }
+    std.json.encode(GridReport { admission,pruning })
+}

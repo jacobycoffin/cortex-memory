@@ -1,0 +1,183 @@
+namespace cortex
+
+// Only the fixed identifiers/declarations below (cortex_schema.py at d084c8c95).
+priv fn ensure_column(db: u64, table: str, field: str, spec: str) -> bool needs { SQLite } {
+    let exists = scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='$table'")
+    if exists != 1 { return exists == 0 }
+    let present = scalar(db,"SELECT count(*) FROM pragma_table_info('$table') WHERE name='$field'")
+    if present != 0 { return present == 1 }
+    if !exec_sql(db,"ALTER TABLE $table ADD COLUMN $field $spec") { return false }
+    field != "decision_scope" || exec_sql(db,"UPDATE operator_review_decisions SET decision_scope='policy_evidence'")
+}
+
+// Materialize just the IDs: changing postings cannot invalidate a live cursor.
+// Consume a bounded page even for stop-word-only rows that produce no keys.
+priv fn backfill_indexes(db: u64) -> bool needs { SQLite } {
+    if !exec_sql(db,"CREATE TEMP TABLE missing AS SELECT id FROM memories m WHERE NOT EXISTS(SELECT 1 FROM memory_features f WHERE f.memory_id=m.id)") { return false }
+    while true {
+        let page = select_rows(db,"SELECT json_array(m.id,m.content) FROM temp.missing x JOIN memories m ON m.id=x.id ORDER BY x.rowid LIMIT 64","",false)
+        let rows = try { std.json.decode<Vec<Vec<str>>>(page)? } catch { std.json.Bad { .. } => return false }
+        if rows.is_empty() { break }
+        for row in rows {
+            if row.len() != 2 || !reindex_features(db,row[0],row[1]) { return false }
+        }
+        if !exec_sql(db,"DELETE FROM temp.missing WHERE rowid IN (SELECT rowid FROM temp.missing ORDER BY rowid LIMIT 64)") { return false }
+    }
+    if !exec_sql(db,"DROP TABLE temp.missing; CREATE TEMP TABLE missing AS SELECT * FROM memories m WHERE NOT EXISTS(SELECT 1 FROM memory_context_terms t WHERE t.memory_id=m.id)") { return false }
+    if !exec_sql(db,"INSERT INTO memory_context_terms SELECT id,'mode','',lower(trim(context_mode)) FROM temp.missing") { return false }
+    let kinds: Vec<str> = ["scope","precondition","entity","system","version"]
+    let cols: Vec<str> = ["scope_json","preconditions_json","entities_json","applicable_systems_json","applicable_versions_json"]
+    for i in 0..kinds.len() {
+        let key = if i < 2 { "lower(trim(j.key))" } else { "''" }
+        let guard = if i < 2 { " AND trim(j.key)<>''" } else { "" }
+        if !exec_sql(db,"INSERT INTO memory_context_terms SELECT DISTINCT m.id,'${kinds[i]}',$key,lower(trim(j.value)) FROM temp.missing m,json_each(m.${cols[i]}) j WHERE trim(j.value)<>''$guard") { return false }
+    }
+    exec_sql(db,"DROP TABLE temp.missing")
+}
+
+// Recover proof, never create an edge or infer a reason from similarity.
+// Snapshot eligibility before inserting: one pair can have many shared tasks.
+priv fn backfill_edge_reasons(db:u64) -> bool needs { SQLite, CueRegex } {
+    let sql=r#"CREATE TEMP TABLE legacy_links AS
+        SELECT e.src_id s,e.dst_id d,e.relation r
+        FROM edges e JOIN memories a ON a.id=e.src_id JOIN memories b ON b.id=e.dst_id
+        WHERE NOT EXISTS(SELECT 1 FROM edge_evidence v WHERE v.src_id=e.src_id
+            AND v.dst_id=e.dst_id AND v.relation=e.relation AND v.evidence_type!='legacy_unattributed')
+        AND (e.relation IN ('vault_link','co_used') OR
+             (e.relation='supersedes' AND (a.supersedes_id=b.id OR b.supersedes_id=a.id)) OR
+             (e.relation='contradicts' AND a.subject!='' AND a.subject=b.subject AND a.predicate IS b.predicate
+              AND coalesce(a.object_value,'')<>coalesce(b.object_value,'')
+              AND NOT EXISTS (SELECT 1 FROM json_each(json_array(a.valid_from,a.valid_to,b.valid_from,b.valid_to))
+                   WHERE nullif(value,'') IS NOT NULL AND (julianday(value) IS NULL OR value GLOB '*.[0-9][0-9][0-9][0-9]*'))
+              AND (nullif(a.valid_from,'') IS NULL OR nullif(b.valid_to,'') IS NULL OR julianday(a.valid_from)<=julianday(b.valid_to))
+              AND (nullif(b.valid_from,'') IS NULL OR nullif(a.valid_to,'') IS NULL OR julianday(b.valid_from)<=julianday(a.valid_to))));
+        CREATE TEMP TABLE reasons AS
+        SELECT s,d,r,NULL task FROM legacy_links WHERE r<>'co_used'
+        UNION ALL
+        SELECT s,d,r,t FROM (
+            SELECT s,d,r,t,row_number() OVER(PARTITION BY s,d ORDER BY stamp DESC) pos FROM (
+                SELECT l.s,l.d,l.r,a.task_id t,max(a.created_at) stamp FROM legacy_links l
+                JOIN usage_records a ON a.memory_id=l.s AND a.used=1
+                WHERE l.r='co_used' AND a.task_id<>'' AND EXISTS(SELECT 1 FROM usage_records b
+                    WHERE b.memory_id=l.d AND b.used=1 AND b.task_id=a.task_id)
+                GROUP BY l.s,l.d,a.task_id
+            )
+        ) WHERE pos<=20;
+        CREATE INDEX temp.reason_keys ON reasons(s,d,r);"#
+    if !exec_sql(db,sql) { return false }
+    // Don't copy credentials or truncate ambiguous identifiers into proof keys.
+    let cursor="0"
+    while true {
+        let page=select_rows(db,"SELECT json_array(cast(rowid AS text),s,d,coalesce(task,'')) FROM temp.reasons WHERE rowid>$cursor ORDER BY rowid LIMIT 64","",false)
+        let rows=try { std.json.decode<Vec<Vec<str>>>(page)? } catch { std.json.Bad { .. } => return false }
+        if rows.is_empty() { break }
+        for row in rows {
+            if row.len()!=4 || row[1].len()+row[2].len()>210 || row[3].len()>160 { return false }
+            for i in 1..4 {
+                if i==3 && row[i].is_empty() { continue }
+                if !safe_field(row[i]) || row[i].trim()!=row[i] || row[i].contains("  ") || credential(row[i]) { return false }
+            }
+            cursor=row[0].clone()
+        }
+    }
+    let insert=r#"
+        INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,task_id,metadata_json,created_at)
+        SELECT UUID_EXPR,s,d,r,
+          CASE r WHEN 'vault_link' THEN 'migrated_explicit_wikilink' WHEN 'supersedes' THEN 'migrated_version_lineage'
+            WHEN 'contradicts' THEN 'migrated_structured_claim_conflict' ELSE 'migrated_shared_task_use' END,
+          substr(CASE r WHEN 'vault_link' THEN 'legacy-vault-link:'||s||':'||d WHEN 'supersedes' THEN 'legacy-supersedes:'||s||':'||d
+            WHEN 'contradicts' THEN 'legacy-claim-conflict:'||s||':'||d ELSE 'legacy-shared-task:'||task END,1,240),
+          CASE r WHEN 'vault_link' THEN 'The legacy vault importer created this relation only for an explicit wikilink. The original link label predates per-link evidence logging.'
+            WHEN 'supersedes' THEN 'The stored version-lineage field identifies one memory as the replacement for the other.'
+            WHEN 'contradicts' THEN 'Both memories make the same structured claim for overlapping validity windows but store different values.'
+            ELSE 'Both memories were attributed as used in the same recorded task.' END,
+          substr(task,1,160),json_object('migration',CASE r WHEN 'vault_link' THEN 'legacy vault_link relation'
+            WHEN 'supersedes' THEN 'verified supersedes_id lineage' WHEN 'contradicts' THEN 'verified structured claim conflict'
+            ELSE 'verified shared usage task' END),strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM reasons;"#
+    if !exec_sql(db,std.text.replace(insert,"UUID_EXPR",storage_uuid())) || scalar(db,"SELECT changes()=(SELECT count(*) FROM temp.reasons)")!=1 { return false }
+    let finish=r#"UPDATE edges SET evidence_count=max(evidence_count,(SELECT count(*) FROM edge_evidence v
+            WHERE v.src_id=edges.src_id AND v.dst_id=edges.dst_id AND v.relation=edges.relation))
+        WHERE EXISTS(SELECT 1 FROM reasons WHERE s=edges.src_id AND d=edges.dst_id AND r=edges.relation);
+        DROP TABLE temp.reasons; DROP TABLE temp.legacy_links;"#
+    exec_sql(db,finish)
+}
+
+// Caller holds BEGIN IMMEDIATE. Failure closes the handle without committing.
+fn upgrade_schema(db: u64) -> bool needs { SQLite, CueRegex } {
+    if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value=printf('%d',CAST(value AS INTEGER)) AND CAST(value AS INTEGER) BETWEEN 1 AND 34") != 1 { return false }
+    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='memories' AND type='table'") != 1 { return false }
+    if !exec_sql(db,"DROP TRIGGER IF EXISTS cortex_revision_memory_insert; DROP TRIGGER IF EXISTS cortex_revision_memory_delete; DROP TRIGGER IF EXISTS cortex_revision_memory_material_update; DROP TRIGGER IF EXISTS cortex_revision_edge_insert; DROP TRIGGER IF EXISTS cortex_revision_edge_update; DROP TRIGGER IF EXISTS cortex_revision_edge_delete; DROP TRIGGER IF EXISTS cortex_revision_tool_stats_insert; DROP TRIGGER IF EXISTS cortex_revision_tool_stats_update; DROP TRIGGER IF EXISTS cortex_revision_tool_stats_delete; DROP TRIGGER IF EXISTS cortex_revision_workflow_stats_insert; DROP TRIGGER IF EXISTS cortex_revision_workflow_stats_update; DROP TRIGGER IF EXISTS cortex_revision_workflow_stats_delete;") { return false }
+    if !ensure_column(db,"memories","source_category","TEXT NOT NULL DEFAULT 'AGENT_INFERENCE'") { return false }
+    if !ensure_column(db,"memories","origin_source_category","TEXT NOT NULL DEFAULT 'AGENT_INFERENCE'") { return false }
+    if !ensure_column(db,"memories","approval_state","TEXT NOT NULL DEFAULT 'unreviewed'") { return false }
+    if !ensure_column(db,"memories","observed_at","TEXT") { return false }
+    if !ensure_column(db,"memories","subject","TEXT") { return false }
+    if !ensure_column(db,"memories","predicate","TEXT") { return false }
+    if !ensure_column(db,"memories","object_value","TEXT") { return false }
+    if !ensure_column(db,"memories","extraction_method","TEXT NOT NULL DEFAULT 'unknown'") { return false }
+    if !ensure_column(db,"memories","currentness_confidence","REAL NOT NULL DEFAULT 0.7") { return false }
+    if !ensure_column(db,"memories","uniqueness","REAL NOT NULL DEFAULT 1.0") { return false }
+    if !ensure_column(db,"memories","protected","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","dirty","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","dirty_reason","TEXT") { return false }
+    if !ensure_column(db,"memories","supersedes_id","TEXT") { return false }
+    if !ensure_column(db,"memories","selected_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","validated_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","helpful_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","harmful_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","last_helpful_at","TEXT") { return false }
+    if !ensure_column(db,"memories","strength","REAL NOT NULL DEFAULT 1.0") { return false }
+    if !ensure_column(db,"memories","lability_until","TEXT") { return false }
+    if !ensure_column(db,"memories","context_mode","TEXT NOT NULL DEFAULT 'standalone'") { return false }
+    if !ensure_column(db,"memories","scope_json","TEXT NOT NULL DEFAULT '{}'") { return false }
+    if !ensure_column(db,"memories","entities_json","TEXT NOT NULL DEFAULT '[]'") { return false }
+    if !ensure_column(db,"memories","preconditions_json","TEXT NOT NULL DEFAULT '{}'") { return false }
+    if !ensure_column(db,"memories","source_context","TEXT") { return false }
+    if !ensure_column(db,"memories","applicable_systems_json","TEXT NOT NULL DEFAULT '[]'") { return false }
+    if !ensure_column(db,"memories","applicable_versions_json","TEXT NOT NULL DEFAULT '[]'") { return false }
+    if !ensure_column(db,"memories","metadata_completeness","REAL NOT NULL DEFAULT 1.0") { return false }
+    if !ensure_column(db,"memories","record_role","TEXT NOT NULL DEFAULT 'canonical'") { return false }
+    if !ensure_column(db,"memories","role_method","TEXT NOT NULL DEFAULT 'legacy_default'") { return false }
+    if !ensure_column(db,"memories","role_version","TEXT") { return false }
+    if !ensure_column(db,"memories","role_reviewed_at","TEXT") { return false }
+    if !ensure_column(db,"memories","stranded","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memories","stranded_reason","TEXT") { return false }
+    if !ensure_column(db,"memories","stranded_at","TEXT") { return false }
+    if !ensure_column(db,"memory_creation_proposals","positive_feedback_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memory_creation_proposals","strong_feedback_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memory_creation_proposals","last_feedback_at","TEXT") { return false }
+    if !ensure_column(db,"memory_creation_proposals","review_started_at","TEXT") { return false }
+    if !ensure_column(db,"task_outcome_labels","prior_outcome","TEXT NOT NULL DEFAULT 'used'") { return false }
+    if !ensure_column(db,"task_outcome_labels","reversed_by","TEXT") { return false }
+    if !ensure_column(db,"recall_runs","task_id","TEXT") { return false }
+    if !ensure_column(db,"recall_runs","stage_ms_json","TEXT NOT NULL DEFAULT '{}'") { return false }
+    if !ensure_column(db,"recall_runs","rendered_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"recall_runs","withheld_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"recall_runs","rendered_tokens","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"recall_budget_observations","rendered_count","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"recall_budget_observations","rendered_tokens","INTEGER NOT NULL DEFAULT 0") { return false }
+    if !ensure_column(db,"memory_traces","retrieval_context_json","TEXT NOT NULL DEFAULT '{}'") { return false }
+    if !ensure_column(db,"memory_write_decisions","source_type","TEXT NOT NULL DEFAULT 'conversation'") { return false }
+    if !ensure_column(db,"memory_write_decisions","quality_flags_json","TEXT NOT NULL DEFAULT '[]'") { return false }
+    if !ensure_column(db,"operator_review_decisions","decision_scope","TEXT NOT NULL DEFAULT 'item_only'") { return false }
+    let ddl = schema_objects()
+    let kinds: Vec<str> = ["CREATE TABLE", "CREATE VIRTUAL TABLE", "CREATE INDEX", "CREATE UNIQUE INDEX", "CREATE TRIGGER"]
+    for kind in kinds { ddl = std.text.replace(ddl,"$kind ","$kind IF NOT EXISTS ") }
+    if !exec_sql(db,ddl) { return false }
+    // An unknown legacy mode is not permission to clear scope or requirements.
+    if scalar(db,"SELECT count(*) FROM memories WHERE context_mode IS NULL OR context_mode NOT IN ('standalone','context_dependent')")!=0 { return false }
+    if scalar(db,"SELECT group_concat(name,',')='feature,memory_id,weight' FROM (SELECT name FROM pragma_index_info('idx_memory_features_feature') ORDER BY seqno)") != 1 {
+        if !exec_sql(db,"DROP INDEX idx_memory_features_feature; CREATE INDEX idx_memory_features_feature ON memory_features(feature,memory_id,weight)") { return false }
+    }
+    if !exec_sql(db,"UPDATE memories SET observed_at=COALESCE(observed_at, created_at);\nUPDATE memories\n           SET origin_source_category=CASE\n             WHEN origin_source_category IS NULL OR origin_source_category='' THEN source_category\n             WHEN origin_source_category='AGENT_INFERENCE'\n                  AND source_category<>'AGENT_INFERENCE' THEN source_category\n             ELSE origin_source_category END,\n               approval_state=CASE\n             WHEN approval_state IS NULL OR approval_state='' THEN\n               CASE\n                 WHEN source_category='OPERATOR_APPROVED' THEN 'operator_approved'\n                 WHEN source_category='AUTOMATIC_APPROVED' THEN 'automatic_approved'\n                 ELSE 'unreviewed' END\n             WHEN approval_state='unreviewed' AND source_category='OPERATOR_APPROVED'\n               THEN 'operator_approved'\n             WHEN approval_state='unreviewed' AND source_category='AUTOMATIC_APPROVED'\n               THEN 'automatic_approved'\n             ELSE approval_state END;\nUPDATE memories\n           SET origin_source_category=(\n             SELECT p.source_category\n             FROM memory_creation_proposals p\n             JOIN operator_review_decisions d ON d.review_id=p.review_id\n             WHERE p.result_memory_id=memories.id\n               AND json_extract(d.effect_json,'$$.memory_created')=1\n             ORDER BY p.decided_at DESC LIMIT 1\n           )\n           WHERE origin_source_category IN (\n             'AGENT_INFERENCE','OPERATOR_APPROVED','AUTOMATIC_APPROVED'\n           )\n             AND EXISTS(\n               SELECT 1\n               FROM memory_creation_proposals p\n               JOIN operator_review_decisions d ON d.review_id=p.review_id\n               WHERE p.result_memory_id=memories.id\n                 AND json_extract(d.effect_json,'$$.memory_created')=1\n             );") { return false }
+    let old = scalar(db,"SELECT instr(sql,'proposal_id TEXT REFERENCES')>0 FROM sqlite_master WHERE name='operator_review_decisions'")
+    if old < 0 { return false }
+    if old == 1 && !exec_sql(db,"\n            CREATE TABLE IF NOT EXISTS operator_review_decisions_v26 (\n                review_id TEXT PRIMARY KEY,\n                item_type TEXT NOT NULL,\n                item_key TEXT NOT NULL,\n                proposal_id TEXT,\n                src_id TEXT,\n                dst_id TEXT,\n                action TEXT NOT NULL,\n                reason_code TEXT NOT NULL,\n                reason_text TEXT,\n                prior_json TEXT NOT NULL DEFAULT '{}',\n                effect_json TEXT NOT NULL DEFAULT '{}',\n                learning_signal_json TEXT NOT NULL DEFAULT '{}',\n                decision_scope TEXT NOT NULL DEFAULT 'item_only'\n                  CHECK(decision_scope IN ('item_only','exact_duplicates','policy_evidence')),\n                actor TEXT NOT NULL,\n                created_at TEXT NOT NULL,\n                reversed_at TEXT\n            );\n\n\n\n\n\n            INSERT INTO operator_review_decisions_v26(\n                review_id, item_type, item_key, proposal_id, src_id, dst_id,\n                action, reason_code, reason_text, prior_json, effect_json,\n                learning_signal_json, decision_scope, actor, created_at, reversed_at\n            )\n            SELECT review_id, item_type, item_key, proposal_id, src_id, dst_id,\n                   action, reason_code, reason_text, prior_json, effect_json,\n                   learning_signal_json, COALESCE(decision_scope, 'policy_evidence'),\n                   actor, created_at, reversed_at\n            FROM operator_review_decisions;\n            DROP TABLE operator_review_decisions;\n            ALTER TABLE operator_review_decisions_v26 RENAME TO operator_review_decisions;\n            CREATE INDEX IF NOT EXISTS idx_operator_review_created\n              ON operator_review_decisions(created_at DESC);\n            CREATE INDEX IF NOT EXISTS idx_operator_review_item\n              ON operator_review_decisions(item_type,item_key,created_at DESC);\n            CREATE INDEX IF NOT EXISTS idx_operator_review_proposal\n              ON operator_review_decisions(proposal_id, reversed_at);") { return false }
+    if !exec_sql(db,std.text.replace(schema_roots(),"INSERT INTO","INSERT OR IGNORE INTO")) { return false }
+    if scalar(db,"SELECT count(*) FROM memory_recall_sets WHERE status='active'") == 0 {
+        if !exec_sql(db,schema_baseline()) || !exec_sql(db,"INSERT INTO memory_recall_memberships(recall_set_id,memory_id,eligibility,origin,actor,reason,created_at) SELECT recall_set_id,id,'primary','legacy_migration','schema-migration','Preserve pre-recall-set retrieval behavior.',activated_at FROM memory_recall_sets CROSS JOIN memories WHERE status='active'") { return false }
+    }
+    if !backfill_indexes(db) || !backfill_edge_reasons(db) { return false }
+    if !exec_sql(db,"DELETE FROM feature_stats; INSERT INTO feature_stats(feature,document_frequency) SELECT feature,count(*) FROM memory_features GROUP BY feature; INSERT OR REPLACE INTO meta VALUES('feature_stats_backfill_version','2026-09-12'); UPDATE meta SET value='34' WHERE key='schema_version'") { return false }
+    scalar(db,"SELECT count(*) FROM pragma_foreign_key_check") == 0 && scalar(db,"SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1 && exec_sql(db,"COMMIT")
+}

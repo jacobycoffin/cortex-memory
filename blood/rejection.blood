@@ -1,0 +1,76 @@
+namespace cortex
+
+// Never emit a stored sample or arbitrary operator reason. Only the standard
+// vocabulary can be reproduced without leaking unrelated material.
+priv fn rejection_reason(code:str) -> str {
+    match code {
+        "duplicate" => "restates a memory the store already has",
+        "ephemeral" => "true only for a moment; not worth a record",
+        "not_factual" => "opinion, guess or speculation rather than a fact",
+        "assistant_status" => "the assistant reporting its own progress",
+        "trivial" => "too small to be worth recalling later",
+        "low_confidence" => "the judge could not tell what was being claimed",
+        "unsafe" => "contains a secret or something that must not be stored",
+        "out_of_scope" => "about another project, person or system entirely",
+        _ => ""
+    }
+}
+
+priv fn rejection_terms(text:str) -> Vec<str> needs { CueRegex } {
+    let stop=" a an and are as at be been but by for from has have i if in into is it its of on or our that the their them then there these they this to was we were what when where which who why will with you your "
+    let raw=lower_ascii(text)
+    let offsets=spans_for(raw,r#"()([a-z0-9][a-z0-9._/-]*)"#)
+    let terms:Vec<str>=[]
+    for i in 0..(offsets.len()/2) {
+        let term=cut_text(raw,offsets[i*2],offsets[i*2+1])
+        if term.len()>1 && !stop.contains(" $term ") && !terms.contains(term) { terms.push(term) }
+    }
+    terms.sort_by { a,b => a.cmp(b) }
+    let result:Vec<str>=[]
+    for i in 0..std.num.min(terms.len(),12) { result.push(terms[i].clone()) }
+    result
+}
+
+fn rejection_check(db:u64,text:str) -> str needs { SQLite,CueRegex } {
+    if text.trim().is_empty() || credential(text) || protected_class(text)!="technical" { return "" }
+    let terms=rejection_terms(text)
+    if terms.len()<3 { return "[]" }
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='rejection_rules' AND type='table'")
+    if exists==0 { return "[]" }
+    if exists!=1 { return "" }
+    let sql=r#"SELECT json_array(rule_id,reason_code,coalesce(reason_text,''),signature) FROM rejection_rules ORDER BY rowid"#
+    let rows=select_rows(db,sql,"",false)
+    let data=try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return "" }
+    let best:f64=0.0
+    let winner:Vec<str>=[]
+    for row in data {
+        if row.len()!=4 || row[3].len()>8192 { return "" }
+        let other=row[3].split(" ")
+        let shared:u64=0
+        for term in terms.view_of() { if other.contains(term) { shared+=1 } }
+        let score=shared.to_f64()/(terms.len()+other.len()-shared).to_f64()
+        if score<0.60 || score<=best { continue }
+        // Python compares each raw score against the rounded incumbent.
+        best=(score*1000.0).round_ties_even()/1000.0
+        winner=row.clone()
+    }
+    if winner.is_empty() { return "[]" }
+    let reason=rejection_reason(winner[1])
+    if cue(winner[0],r#"^[0-9a-f]{20}$"#)!=1 || reason.is_empty() || (!winner[2].is_empty() && winner[2]!=reason) { return "" }
+    // With two capped signatures, the only x.xx5 ties at or above 0.60
+    // are .625 (even down), .615 (binary below midpoint), .875 (even up).
+    let fields:Vec<str>=[winner[0].clone(),winner[1].clone(),reason]
+    select_rows(db,"SELECT json_object('rule_id',?1->>0,'reason_code',?1->>1,'reason',?1->>2,'similarity',round($best,3),'description',printf('%s (%.2f): %s',?1->>1,CASE round($best,3) WHEN 0.625 THEN 0.62 WHEN 0.615 THEN 0.61 ELSE round($best,3) END,?1->>2))",std.json.encode(fields),true)
+}
+
+fn rejection_summary(db:u64) -> str needs { SQLite } {
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='rejection_rules'")==0 { return "[]" }
+    let sql="SELECT json_array(reason_code,cast(count(*) AS TEXT),cast(sum(hits) AS TEXT)) FROM rejection_rules GROUP BY reason_code ORDER BY sum(hits) DESC,count(*) DESC"
+    let rows=select_rows(db,sql,"",false)
+    let data=try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return "" }
+    for row in data {
+        if row.len()!=3 || rejection_reason(row[0]).is_empty() { return "" }
+        let count=std.num.parse_u64(row[2]) ?? return ""
+    }
+    rows
+}

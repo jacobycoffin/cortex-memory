@@ -1,0 +1,823 @@
+namespace cortex
+
+// Operator projections only. Never use raw store results as provider context.
+fn query_words(query: str, capped: bool) -> Vec<str> fails { std.Malformed } {
+    let stop: Vec<str> = ["a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "hers", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my", "of", "on", "or", "our", "she", "so", "that", "the", "their", "them", "there", "they", "this", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your"]
+    let buf = std.bytes.Bytes.new()
+    for i in 0..query.len() {
+        let c = query.byte(i)
+        if c >= 65 && c <= 90 { buf.push_byte(c+32) }
+        else if c >= 128 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 39 || c == 45 { buf.push_byte(c) }
+        else { buf.push_byte(32) }
+    }
+    let folded = buf.to_str()?
+    let seen: Vec<str> = []
+    for word in move folded.split(" ") {
+        if word.len() < 2 { continue }
+        let a: u64 = 0
+        let b = word.len()
+        while a < b && (word.byte(a) == 39 || word.byte(a) == 45) { a += 1 }
+        while b > a && (word.byte(b-1) == 39 || word.byte(b-1) == 45) { b -= 1 }
+        if a == b { continue }
+        let trimmed = std.bytes.Bytes.new()
+        trimmed.push_str_range(word,a,b-a)
+        let t = trimmed.to_str()?
+        if stop.contains(t) || seen.contains(t) { continue }
+        seen.push(t)
+        if capped && seen.len() == 24 { break }
+    }
+    seen
+}
+
+priv fn match_expression(query: str) -> str fails { std.Malformed } {
+    let result = ""
+    for t in query_words(query,true)? {
+        if !result.is_empty() { result.push(" OR ") }
+        result.push("\"$t\"")
+    }
+    result
+}
+
+priv fn fts_statement(empty_query: bool, cap: u64) -> str {
+    let eligibility = " JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' WHERE m.state IN ('active','cold') AND rm.eligibility='primary' "
+    if empty_query {
+        return "SELECT json_object('id',m.id,'fts_rank',8.0) FROM memories m $eligibility ORDER BY m.pinned DESC,m.updated_at DESC LIMIT $cap"
+    }
+    "SELECT json_object('id',m.id,'fts_rank',bm25(memory_fts)) FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id $eligibility AND memory_fts MATCH ?1 ORDER BY bm25(memory_fts) LIMIT $cap"
+}
+
+// Read-only corroboration. This does not authorize a confirmed event.
+fn confirmation_tokens(text:str) -> Vec<str> needs { CueRegex } {
+    let skip=" the and for with that this from into over under vault note path section notes "
+    let out:Vec<str>=[]
+    let spans=spans_for(text,r#"()([a-zA-Z0-9][a-zA-Z0-9_'-]*)"#)
+    for i in 0..(spans.len()/2) {
+        let word=lower_ascii(cut_text(text,spans[2*i],spans[2*i+1]))
+        if !skip.contains(" $word ") && !out.contains(word) { out.push(word) }
+    }
+    out
+}
+
+priv fn correction_marker(text:str) -> bool needs { CueRegex } {
+    let contrast=r#"(^|[^a-z0-9_])(no longer|instead of|rather than|moved to|changed to|changed from|switched to|replaced by|supersed[a-z0-9_]*|correction|actually it'?s|actually,? it is|was wrong|that'?s wrong|now it'?s|now it is|deprecated|obsolete|stopped using|not anymore|is now|are now)([^a-z0-9_]|$)"#
+    cue(lower_ascii(text),contrast)!=0
+}
+
+priv fn confirmation(db:u64,text:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    other_confirmation(db,text,"")?
+}
+
+priv fn other_confirmation(db:u64,text:str,exclude:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    if text.len()>8192 || credential(text) || protected_class(text)!="technical" { return "" }
+    if correction_marker(text) { return "[]" }
+    let words=confirmation_tokens(text)
+    if words.is_empty() { return "[]" }
+    words.sort_by { a,b => a.cmp(b) }
+    let key=""
+    for i in 0..std.num.min(words.len(),16) { key.push("${words[i]} ") }
+    let queries:Vec<str>=[key,text.clone()]
+    let best="[]"
+    let top:f64=0.0
+    let seen:Vec<str>=[]
+    for query in queries {
+        let fts=match_expression(query)?
+        if fts.is_empty() { continue }
+        let rows=select_rows(db,fts_statement(false,200),fts,true)
+        if rows.is_empty() { return "" }
+        let sql="SELECT json_array(m.id,m.content) FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' WHERE ${provider_fence()} ORDER BY j.key"
+        let candidates=select_rows(db,sql,rows,true)
+        let data=try { std.json.decode<Vec<Vec<str>>>(candidates)? } catch { std.json.Bad { .. } => return "" }
+        for row in data {
+            if row[0]==exclude || seen.contains(row[0]) { continue }
+            seen.push(row[0].clone())
+            if row[1].len()>8192 || credential(row[0]) || credential(row[1]) || protected_class(row[1])!="technical" { continue }
+            let other=confirmation_tokens(row[1])
+            let shared:u64=0
+            for word in words.view_of() { if other.contains(word) { shared+=1 } }
+            if shared==0 { continue }
+            let similarity=shared.to_f64()/(words.len()+other.len()-shared).to_f64()
+            let contained=shared.to_f64()/std.num.min(words.len(),other.len()).to_f64()
+            if similarity<=top || similarity<0.60 || (similarity<0.85 && contained<0.80) { continue }
+            let reason=if similarity>=0.85 { "near-verbatim restatement" } else { "restated with high containment" }
+            top=similarity
+            best=select_rows(db,"SELECT json_object('memory_id',?1,'similarity',round($similarity,4),'containment',round($contained,4),'reason','$reason')",row[0],true)
+        }
+    }
+    best
+}
+
+priv fn collect_rows(stmt: u64) -> str needs { SQLite } {
+    let result = "["
+    while true {
+        let rc = SQLite.step(stmt)
+        if rc == 101 { result.push("]"); return result }
+        if rc != 100 { return "" }
+        let n = SQLite.size(stmt,0)
+        if n <= 0 || n > 8388608 || result.len() + n.to_u64() > 16777216 { return "" }
+        let row: Vec<u8> = Vec.filled(n.to_u64(),0)
+        if SQLite.copy(stmt,mut row.view_of_mut()) != 1 { return "" }
+        let bytes = std.bytes.Bytes.new()
+        for c in row { bytes.push_byte(c) }
+        let text = bytes.to_str() ?? ""
+        if text.is_empty() { return "" }
+        if result.len() > 1 { result.push(",") }
+        result.push(text)
+    }
+    ""
+}
+
+fn select_rows(db: u64, sql: str, value: str, bind_value: bool) -> str needs { SQLite } {
+    let buf = terminated(sql)
+    let out: Vec<u64> = [0]
+    if SQLite.prepare(db,buf.view_of(),-1,mut out.view_of_mut(),0) != 0 || out[0] == 0 { return "" }
+    let stmt = out[0]
+    let result = ""
+    if !bind_value || SQLite.bind(stmt,std.bytes.of_str(value)) == 0 { result = collect_rows(stmt) }
+    if SQLite.finalize(stmt) != 0 { return "" }
+    result
+}
+
+fn private_size(path: str) -> Option<i64> needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path,std.os.o_nofollow() | (if std.os.macos() { 4 } else { 2048 }),0)?
+    defer std.os.close(move fd)?
+    let st = fd.fstat()?
+    let .Some(uid) = std.os.current_euid() else { return .None }
+    if (std.sys.stat_mode(st) & 61503) != 32768 || std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 { return .None }
+    .Some(std.sys.stat_size(st))
+}
+
+fn read_db(path: str, op: str, arg: str, limit: u64, budget: u64) -> str needs { SQLite, std.os.Libc, CueRegex } fails { std.Malformed, std.os.Errno } {
+    if !path.starts_with("/") || !safe_field(path) || arg.len() > 8192 { return "" }
+    let .Some(size) = private_size(path)? else { return "" }
+    if op == "rank-context" { return contextual_rank(path,arg)? }
+    if op=="lesson-drift" && arg.is_empty() { return lesson_drift(path)? }
+    if op=="rank-seeds" {
+        let .Some(session)=prepare_rank(path,limit) else { return "" }
+        defer release_rank(session)
+        return score_query(session,arg,limit,budget,0.16,false,false,true)?
+    }
+    if op == "rank" || op == "assess" { return rank_once(path,arg,limit,budget,0.16,false,op == "assess")? }
+    let sql = ""
+    let value = arg.clone()
+    let bind_value = true
+    let report = op == "core-members" || op == "vault-headers" || op == "backfill-plan"
+    if op == "replay" && !arg.is_empty() { bind_value = true }
+    else if op == "timings" && arg.is_empty() {
+        sql = timings_sql()
+        bind_value = false
+    } else if op == "storage-cost" && arg.is_empty() {
+        sql = "SELECT json_object('kind',coalesce(nullif(kind,''),'unknown'),'memories',count(*),'content_bytes',sum(length(content))) FROM memories GROUP BY coalesce(kind,'') ORDER BY sum(length(content)) DESC"
+        bind_value = false
+    } else if op == "provenance" {
+        let ids = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+        if ids.len() != 2 && ids.len() != 3 { return "" }
+        sql = provenance_sql()
+    } else if op == "preamble" { bind_value = false }
+    else if op == "belief" || op == "outcomes" {
+        if !safe_field(arg) || credential(arg) { return "" }
+        if op == "belief" { sql = belief_query() }
+    } else if (op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts") && arg.is_empty() { bind_value=false }
+    else if learning_report(op) && arg.is_empty() { bind_value=false }
+    else if op=="association-polarity" || op=="relation-proposals" || ((op=="relations-report" || op=="association-report" || op=="episode-support") && arg.is_empty()) { bind_value=false }
+    else if op=="tool-choice" || op=="command-evidence" || op=="tool-outcome" || ((op=="tool-links" || op=="tool-call-summary") && arg.is_empty()) { bind_value=false }
+    else if op=="edge-quarantine" && arg.is_empty() { bind_value=false }
+    else if op=="period-impact" || op=="entity-impact" || op=="preview-history" { bind_value=false }
+    else if op=="metadata-changes" || op=="summary-drift" || ((op=="derived-summary" || op=="summary-status" || op=="metadata-summary") && arg.is_empty()) { bind_value=false }
+    else if op=="citation-check" || op=="receipt-preview" { bind_value=false }
+    else if op=="preference-check" || op=="regret-on" || op=="regret-off" || (op=="preference-summary" && arg.is_empty()) { bind_value=false }
+    else if op=="latency-percentiles" || op=="cache-reduction" || op=="benchmark-summary" { bind_value=false }
+    else if op=="session-policy" || op=="coverage-check" || op=="assignment-preview" { bind_value=false }
+    else if (op=="confidence-summary" && arg.is_empty()) || op=="refresh-pressure" { bind_value=false }
+    else if op=="event-counts" || op=="quote-overlap" || (op=="quote-counts" && arg.is_empty()) { bind_value=false }
+    else if op=="task-label" || op=="preload-cpu" || ((op=="counter-separation" || op=="turn-cost") && arg.is_empty()) { bind_value=false }
+    else if op=="rank-factors" || op=="contrast-check" || (op=="prefix-coverage" && arg.is_empty()) { bind_value=false }
+    else if op=="digest-counts" { bind_value=false }
+    else if op=="public-file-check" || op=="swap-metrics" { bind_value=false }
+    else if op=="preparation-counts" || op=="adaptive-counts" { bind_value=false }
+    else if op=="compare-reports" || op=="abstention-auc" || op=="preload-check" { bind_value=false }
+    else if (op=="compaction-plan" || op=="compaction-history") && arg.is_empty() { bind_value=false }
+    else if op=="core-restore-plan" || op=="core-export" || op=="core-plan" || op=="core-history-counts" || op=="core-dedupe" || op=="claim-pair" || op=="directive-preview" { bind_value=false }
+    else if op=="passes-user" || op=="passes-assistant" || (op=="disagreements" && arg.is_empty()) { bind_value=false }
+    else if op=="compare-facts" || op=="judge-fact" { bind_value=false }
+    else if op=="expiry-preview" || op=="expiry-summary" || op=="decay-on" || op=="decay-off" || op=="edge-fade" || (op=="confirmation-report" && arg.is_empty()) || op == "rejection-check" || (op == "rejection-summary" && arg.is_empty()) || op == "dry-run" || op == "confirmation" || op == "preflight" || op == "promotion" || op == "write-budget" { bind_value = false }
+    else if op=="quota" || op=="quota-check" || op=="quota-report" {
+        let cap=std.num.parse_u64(arg.trim()) ?? 6000
+        if cap==0 { cap=6000 }
+        if cap>2147483647 { return "" }
+        let common="WITH size(n) AS (SELECT count(*) FROM memories WHERE state IN ('active','cold')), q AS (SELECT n,n*1.0/$cap AS ratio,CASE WHEN n*1.0/$cap<0.85 THEN 'ok' WHEN n<$cap THEN 'warn' ELSE 'full' END AS band FROM size) "
+        if op=="quota-report" {
+            sql="$common SELECT json_quote(printf('%d/$cap active memories (%d%%) — %s',n,CAST(round(ratio*100) AS INT)-(ratio*100=CAST(ratio*100 AS INT)+0.5 AND CAST(ratio*100 AS INT)%2=0),band)) FROM q"
+        } else {
+            // Exact binary halfway cases at 3 decimal places have odd
+            // sixteenths. Python rounds the even lower thousandth down.
+            let detail=if op=="quota-check" { ", 'pct',CASE WHEN (16*n)%$cap=0 AND (16*n/$cap)%4=1 THEN CAST(ratio*1000 AS INT)/1000.0 ELSE round(ratio,3) END,'warn_at',0.85,'would_sweep',json(CASE WHEN band='ok' THEN 'false' ELSE 'true' END)" } else { "" }
+            sql="$common SELECT json_object('active',n,'limit',$cap,'band',band$detail) FROM q"
+        }
+        bind_value=false
+    }
+    else if op=="write-rubric" || (op=="volatility-report" && arg.is_empty()) { bind_value=false }
+    else if op=="importance-distribution" && arg.is_empty() {
+        bind_value=false
+        sql="WITH active AS (SELECT coalesce(nullif(kind,''),'unknown') kind,importance FROM memories WHERE state='active') SELECT json_object('active',count(*),'mean',coalesce(round(avg(importance),3),0.0),'flat',count(*) FILTER(WHERE abs(importance-0.5)<1e-9),'by_kind',(SELECT json_group_object(kind,val) FROM (SELECT kind,round(avg(importance),3) val FROM active GROUP BY kind ORDER BY kind))) FROM active"
+    }
+    else if op=="dispute-summary" && arg.is_empty() { bind_value=false }
+    else if (op=="context-tags" || op=="scope-coverage") && arg.is_empty() {
+        sql=scope_report(op=="context-tags"); bind_value=false
+    }
+    else if op=="fact-answer" || op=="constraint-check" || op=="context-fit" || op=="fact-chain" || op=="provenance-report" || op=="abstention-summary" || op=="abstention-check" || op=="latency-profile" || op=="project-plan" || op=="project-preview" || op=="pruning-preview" || op=="triage" || op=="procedure-report" { bind_value=false }
+    else if report && arg.is_empty() {
+        bind_value = false
+    } else if (op == "missing-embeddings" || op == "missing-short-embeddings") && !arg.is_empty() {
+        if op == "missing-short-embeddings" && !arg.ends_with("#short") { value.push("#short") }
+        sql = "SELECT json_quote(m.id) FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id=m.id AND e.model_id=?1 WHERE m.state IN ('active','cold') AND e.memory_id IS NULL ORDER BY m.updated_at DESC,m.id LIMIT 500"
+    } else if op == "texts" || op == "short-texts" {
+        let ids = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+        value = std.json.encode(ids)
+        sql = storage_texts(op == "short-texts")
+    } else if op == "get" && !arg.is_empty() {
+        // Resolve the optional registry column under the same read snapshot.
+        bind_value = true
+    } else if op == "continuity" {
+        sql = continuity_query()
+    } else if op == "floor" {
+        let channels = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+        if channels.is_empty() { return "" }
+        for channel in channels { if channel.trim().is_empty() { return "" } }
+        value = std.json.encode(channels)
+        sql = floor_query(limit)
+    } else if op == "prompt" && arg.is_empty() {
+        sql = prompt_query(limit)
+        bind_value = false
+    } else if op == "fts" {
+        value = match_expression(arg)?
+        bind_value = !value.is_empty()
+        sql = fts_statement(!bind_value,40)
+    } else if op == "features" {
+        value = feature_keys(arg)?
+        sql = feature_statement(40)
+    } else if (op == "status" || op == "sleep-status") && arg.is_empty() {
+        bind_value = false
+    } else if entity_operation(op) && !arg.trim().is_empty() {
+        let fields: Vec<str> = [arg.trim().clone(),entity_key(arg)]
+        value = std.json.encode(fields)
+    } else if op == "tool-workflow-guidance" || op == "tool-workflow-stats" {
+        let keys = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+        if keys.len() != 2 { return "" }
+        sql = workflow_query(op == "tool-workflow-guidance")
+    } else if op == "experience" && !arg.is_empty() {
+        sql = experience_query()
+    } else if op == "retention" && arg.is_empty() {
+        bind_value = false
+    } else if op == "monitor-gate" && arg.is_empty() {
+        sql = monitor_gate()
+        bind_value = false
+    } else if op == "calibrate" {
+        sql = calibration_query()
+    } else if op == "stats" && arg.is_empty() {
+        sql = stats_query()
+        value = "[${std.json.encode(path)},${size}]"
+    } else {
+        sql = operator_query(op)
+        if sql.is_empty() || arg.is_empty() { return "" }
+        if op == "believed" { value = view_instant(arg) }
+        if op == "learned" || op == "retired" {
+            let parts = arg.split("/")
+            if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return "" }
+            let interval: Vec<str> = [view_instant(parts[0]),view_instant(parts[1])]
+            value = std.json.encode(interval)
+        }
+    }
+    let name = terminated(path)
+    let handle: Vec<u64> = [0]
+    // READONLY | NOFOLLOW, no CREATE and no URI parsing.
+    let rc = SQLite.open(name.view_of(),mut handle.view_of_mut(),DB_READ,0)
+    let db = handle[0]
+    if db == 0 { return "" }
+    let result = ""
+    let setup = terminated("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN")
+    if rc == 0 && SQLite.exec(db,setup.view_of(),0,0,0) == 0 && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if report { sql = storage_report(db,op) }
+        if op == "preamble" { sql = preamble_query(scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='constraints'") == 1) }
+        if op == "outcomes" { sql = outcome_query(scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_outcomes'") == 1) }
+        if op == "get" { sql = storage_get(scalar(db,"SELECT count(*) FROM pragma_table_info('memories') WHERE name='retention_class'") == 1) }
+        if op == "status" || op == "sleep-status" {
+            let measured = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='procedure_outcomes'")
+            if measured >= 0 { sql = headless_query(op == "sleep-status",measured == 1) }
+        }
+        if entity_operation(op) {
+            let aliases = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='entity_aliases'")
+            if aliases >= 0 { sql = entity_query(op,aliases == 1) }
+        }
+        if op == "retention" {
+            let holds = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='legal_holds'")
+            if holds >= 0 { sql = retention_query(holds == 1) }
+        }
+        if op=="dispute-summary" {
+            // Never return opposition IDs, excerpts or free-text reasons.
+            let pairs=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='disputes'")==0 { "SELECT NULL left_id,NULL right_id WHERE 0" } else { "SELECT left_id,right_id FROM disputes WHERE resolved_at IS NULL" }
+            sql="WITH pairs AS ($pairs), members AS (SELECT left_id FROM pairs UNION SELECT right_id FROM pairs) SELECT json_object('open',min(10000,count(*)),'memories',(SELECT count(*) FROM members)) FROM pairs"
+        }
+        if op=="volatility-report" {
+            let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_volatility'")==0 { "(SELECT NULL volatility WHERE 0)" } else { "memory_volatility" }
+            sql="SELECT json_object('assigned',count(*),'counts',json_object('durable',count(*) FILTER(WHERE volatility='durable'),'seasonal',count(*) FILTER(WHERE volatility='seasonal'),'ephemeral',count(*) FILTER(WHERE volatility='ephemeral')),'multipliers',json_object('ephemeral',0.5,'seasonal',0.75,'durable',1.5)) FROM $source"
+        }
+        if op=="fact-answer" || op=="constraint-check" { result=fact_answer(db,arg,op=="constraint-check") }
+        else if op=="fact-chain" || op=="provenance-report" { result=fact_provenance(db,arg,op=="provenance-report") }
+        else if op=="context-fit" { result=context_fit(db,arg) }
+        else if op=="abstention-summary" { result=shadow_summary(db,arg) }
+        else if op=="abstention-check" { result=shadow_guard(arg) }
+        else if op=="latency-profile" { result=latency_profile(db,arg) }
+        else if op=="project-plan" { result=project_plan(db,arg) ?? "" }
+        else if op=="project-preview" { result=project_preview(db,arg) ?? "" }
+        else if op=="procedure-report" { result=procedure_report(db,arg) }
+        else if op=="write-rubric" { result=write_rubric(db,arg) }
+        else if op=="pruning-preview" { result=prune_preview(db,arg) }
+        else if op=="triage" { result=triage_preview(db,arg) }
+        else if op == "replay" { result = verified_replay(db,arg) }
+        else if op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts" { result=replay_counts(db,op) }
+        else if learning_report(op) { result=learning_counts(db,op) }
+        else if op=="association-polarity" { result=association_polarity(arg) }
+        else if op=="relation-proposals" { result=relation_proposals(db,arg) }
+        else if op=="association-report" || op=="relations-report" { result=relation_report(db,op=="association-report") }
+        else if op=="episode-support" { result=episode_summary(db) ?? "" }
+        else if op=="tool-choice" { result=tool_choice(db,arg) }
+        else if op=="command-evidence" { result=command_evidence(db,arg) }
+        else if op=="tool-outcome" { result=tool_outcome(db,arg) ?? "" }
+        else if op=="tool-links" || op=="tool-call-summary" { result=tool_link_report(db,op=="tool-call-summary") }
+        else if op=="edge-quarantine" { result=quarantine_summary(db) }
+        else if op=="period-impact" { result=period_impact(db,arg) }
+        else if op=="entity-impact" { result=entity_impact(db,arg) }
+        else if op=="preview-history" { result=preview_history(db,arg) }
+        else if op=="metadata-changes" { result=metadata_changes(db,arg) }
+        else if op=="metadata-summary" { result=metadata_summary(db) }
+        else if op=="derived-summary" || op=="summary-status" { result=derived_summary(db,op=="summary-status") }
+        else if op=="summary-drift" { result=summary_drift(db,arg) ?? "" }
+        else if op=="citation-check" { result=citation_detect(db,arg) }
+        else if op=="receipt-preview" { result=receipt_preview(arg) }
+        else if op=="preference-check" { result=preference_check(arg) }
+        else if op=="preference-summary" { result=preference_report(db) }
+        else if op=="regret-on" || op=="regret-off" { result=revival_summary(db,arg,op=="regret-on") }
+        else if op=="compare-reports" { result=compare_reports(db,arg) }
+        else if op=="latency-percentiles" || op=="cache-reduction" || op=="benchmark-summary" { result=benchmark_report(db,op,arg) }
+        else if op=="session-policy" || op=="coverage-check" || op=="assignment-preview" { result=experiment_preview(db,op,arg) }
+        else if op=="confidence-summary" { result=confidence_summary(db) }
+        else if op=="refresh-pressure" { result=refresh_pressure(db,arg) }
+        else if op=="event-counts" { result=event_counts(db,arg) }
+        else if op=="quote-counts" { result=quote_counts(db) }
+        else if op=="quote-overlap" { result=quote_overlap(arg) }
+        else if op=="task-label" || op=="preload-cpu" || op=="counter-separation" || op=="turn-cost" { result=evaluation_counts(db,op,arg) }
+        else if op=="rank-factors" || op=="contrast-check" || op=="prefix-coverage" { result=viewer_metric(db,op,arg) }
+        else if op=="digest-counts" { result=digest_counts(db,arg) }
+        else if op=="public-file-check" { result=public_file_check(arg) }
+        else if op=="swap-metrics" { result=swap_metrics(db,arg) }
+        else if op=="preparation-counts" || op=="adaptive-counts" { result=ablation_counts(db,op,arg) }
+        else if op=="abstention-auc" { result=abstention_auc(db,arg) }
+        else if op=="preload-check" { result=preload_check(arg) }
+        else if op=="compaction-plan" || op=="compaction-history" { result=compaction_plan(db,op=="compaction-history") }
+        else if op=="core-export" { result=core_export(db,arg) }
+        else if op=="core-restore-plan" { result=core_restore_plan(db,arg) }
+        else if op=="core-plan" { result=core_plan(db,arg) }
+        else if op=="core-history-counts" { result=core_history_counts(db,arg) }
+        else if op=="directive-preview" { result=directive_preview(arg) }
+        else if op=="claim-pair" { result=claim_pair(arg) }
+        else if op=="core-dedupe" { result=core_dedupe(arg) }
+        else if op=="passes-user" || op=="passes-assistant" { result=compare_passes(arg,if op=="passes-user" { "user" } else { "assistant" }) }
+        else if op=="disagreements" { result=disagreement_report(db) }
+        else if op=="compare-facts" || op=="judge-fact" { result=prediction(db,arg,op=="judge-fact") }
+        else if op=="expiry-preview" { result=expiry_preview(db,arg) }
+        else if op=="expiry-summary" { result=expiry_summary(db,arg) }
+        else if op=="decay-on" || op=="decay-off" { result=decay_summary(db,arg,op=="decay-on") }
+        else if op=="edge-fade" { result=edge_fade_summary(db,arg) }
+        else if op == "rejection-check" { result=rejection_check(db,arg) }
+        else if op == "rejection-summary" { result=rejection_summary(db) }
+        else if op == "dry-run" { result = dry_projection(db,arg) ?? "" }
+        else if op=="confirmation-report" { result=confirmation_report(db) ?? "" }
+        else if op == "confirmation" { result = confirmation(db,arg) ?? "" }
+        else if op == "preflight" { result = preflight(db,arg) }
+        else if op == "promotion" { result = promotion_check(db,arg) }
+        else if op == "write-budget" { result = check_budget(db,arg) }
+        else if !sql.is_empty() { result = select_rows(db,sql,value,bind_value) }
+    }
+    if SQLite.close(db) != 0 { return "" }
+    if op == "preamble" {
+        let cap = if arg.is_empty() { 900 } else { std.num.parse_u64(arg) ?? 0 }
+        return preamble(result,if cap < 120 { 120 } else { cap })?
+    }
+    if op == "continuity" { return continuity_block(result)? }
+    if op == "floor" {
+        return render_floor(result,limit,budget)?
+    }
+    if op == "prompt" { return compile_prompt(result,budget)? }
+    result
+}
+
+struct RankSession { db: u64, cap:u64, lex: u64, features: u64, prior: u64 }
+
+priv fn prepare_read(db: u64, sql: str) -> u64 needs { SQLite } {
+    let out: Vec<u64> = [0]
+    let buf = terminated(sql)
+    if SQLite.prepare(db,buf.view_of(),-1,mut out.view_of_mut(),0) != 0 { return 0 }
+    out[0]
+}
+
+fn release_rank(s: RankSession) needs { SQLite } {
+    let _ = SQLite.finalize(s.lex)
+    let _ = SQLite.finalize(s.features)
+    let _ = SQLite.finalize(s.prior)
+    let _ = SQLite.close(s.db)
+}
+
+priv fn command(db: u64, sql: str) -> bool needs { SQLite } {
+    let buf = terminated(sql)
+    SQLite.exec(db,buf.view_of(),0,0,0) == 0
+}
+
+fn prepare_rank(path: str, limit: u64) -> Option<RankSession> needs { SQLite } {
+    open_rank(path,limit,false)
+}
+
+fn open_rank(path: str, limit: u64, trial: bool) -> Option<RankSession> needs { SQLite } {
+    open_lookup(path,limit,trial,false,false)
+}
+
+fn open_lookup(path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Option<RankSession> needs { SQLite } {
+    if trial && (archive || evidence) { return .None }
+    let name = terminated(path)
+    let handle: Vec<u64> = [0]
+    let rc = SQLite.open(name.view_of(),mut handle.view_of_mut(),if trial { DB_WRITE } else { DB_READ },0)
+    let db = handle[0]
+    if db == 0 { return .None }
+    if rc != 0 || !command(db,if trial { "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON" } else { "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON" }) {
+        let _ = SQLite.close(db)
+        return .None
+    }
+    let cap = if limit > 5 { limit*8 } else { 40 }
+    let lex=lookup_filter(fts_statement(false,cap),archive,evidence)
+    // Python feature_search does not receive evidence_lookup.
+    let features=lookup_filter(feature_statement(cap),archive,false)
+    let s = RankSession {db,cap,lex:prepare_read(db,lex),features:prepare_read(db,features),prior:prepare_read(db,rank_statement())}
+    if s.lex == 0 || s.features == 0 || s.prior == 0 { release_rank(s); return .None }
+    .Some(s)
+}
+
+priv fn bound_rows(stmt: u64, value: str) -> str needs { SQLite } {
+    if SQLite.bind(stmt,std.bytes.of_str(value)) != 0 { return "" }
+    let rows = collect_rows(stmt)
+    let rc = SQLite.reset(stmt)
+    if SQLite.clear_bindings(stmt) != 0 || rc != 0 { return "" }
+    rows
+}
+
+@derive(std.Json)
+struct RankContext { query: str, systems: Vec<str>, versions: Vec<str>, as_of: str }
+
+// Operator-only. Do not bind this context to provider or MCP visibility.
+priv fn contextual_rank(path: str, arg: str) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
+    let ctx = try { std.json.decode<RankContext>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if !ctx.as_of.is_empty() && cue(ctx.as_of,"^[0-9]{4}-[0-9]{2}-[0-9]{2}$$") == 0 { return "" }
+    let expanded = expand_terms(ctx.query)?
+    let .Some(s) = prepare_rank(path,10) else { return "" }
+    defer release_rank(s)
+    if !command(s.db,"BEGIN") { return "" }
+    if !ctx.as_of.is_empty() && select_rows(s.db,"SELECT date(?1,'+0 days') IS ?1",ctx.as_of,true) != "[1]" { return "" }
+    let rows = query_pool(s,expanded,std.json.encode(ctx))?
+    if rows.is_empty() { return "" }
+    let items = try { std.json.decode<Vec<Candidate>>(rows)? } catch { std.json.Bad { .. } => return "" }
+    let pool = score_candidates(items,expanded,0.16,false)?
+    apply_exclusions(mut pool,items,ctx.query,0.16)
+    let hits = select_hits(mut pool,10,1000000,false)
+    trace_rank(s.db,"context",rows,hits,pool)
+    hits
+}
+
+// Report dispute state from this snapshot, never text or the opposing ID.
+fn planned_rows(path: str, query: str, plan: RecallPlan) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let .Some(s) = prepare_rank(path,plan.limit) else { return "" }
+    defer release_rank(s)
+    if !command(s.db,"BEGIN") { return "" }
+    let expanded = expand_terms(query)?
+    let context = ""
+    if plan.temporal_mode == "historical" {
+        let .Some(date) = plan.as_of else { return "" }
+        let ctx = RankContext { query:query.clone(), systems:[], versions:[], as_of:date.clone() }
+        context = std.json.encode(ctx)
+    }
+    let raw = query_pool(s,expanded,context)?
+    if raw.is_empty() { return "" }
+    let candidates = try { std.json.decode<Vec<Candidate>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let scores = score_candidates(candidates,expanded,plan.threshold,plan.graph_depth>1)?
+    if context.is_empty() {
+        let ids = select_rows(s.db,"SELECT DISTINCT json_quote(supersedes_id) FROM memories WHERE supersedes_id IS NOT NULL AND supersedes_id!=''","",false)
+        let prior = try { std.json.decode<Vec<str>>(ids)? } catch { std.json.Bad { .. } => return "" }
+        for i in 0..scores.len() {
+            if prior.contains(scores[i].hit.id) { scores[i].hit.score *= 0.35 }
+        }
+    }
+    apply_exclusions(mut scores,candidates,query,plan.threshold)
+    let hits = select_hits(mut scores,plan.limit,plan.token_budget,false)
+    if hits.is_empty() { return "" }
+    if SQLite.tracing()!=0 { trace_rank(s.db,"planned",raw,hits,scores) }
+    let status = "CASE "
+    if scalar(s.db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='disputes'")==1 {
+        status.push("WHEN EXISTS(SELECT 1 FROM disputes WHERE resolved_at IS NULL AND (left_id=j.value->>'id' OR right_id=j.value->>'id')) THEN 'disputed' ")
+    }
+    status.push("WHEN EXISTS(SELECT 1 FROM memories WHERE supersedes_id=j.value->>'id') OR EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=j.value->>'id') THEN 'superseded' ELSE 'current' END")
+    select_rows(s.db,"SELECT json_patch(j.value,json_object('status',$status)) FROM json_each(?1) j ORDER BY j.key",hits,true)
+}
+
+// Explicit model-backed operator query. Read vectors and lexical evidence
+// under one snapshot; never use a vector alone as a visibility grant.
+fn model_rank(path:str, folder:str, query:str, mcp:bool, brief:bool, limit:u64, audience:str) -> str needs { SQLite, CueRegex, Ort, std.os.Libc, std.sys.Fs } fails { std.Malformed } {
+    if !path.starts_with("/") || !safe_field(path) || !safe_field(query) || query.len()>2000 || credential(query) { return "" }
+    let valid = try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return "" }
+    let .Some(tok)=Tokenizer.load("$folder/tokenizer.json") else { return "" }
+    if Ort.load(std.bytes.of_str("$folder/model_optimized.onnx"))!=1 { return "" }
+    // MemoryRetriever._semantic_fusion embeds the raw, unprefixed query.
+    let .Some(q)=embedding(tok,query) else { return "" }
+    let n:u64=if brief { 6 } else { limit }
+    let .Some(s)=prepare_rank(path,n) else { return "" }
+    defer release_rank(s)
+    if !command(s.db,"BEGIN") { return "" }
+    let expanded=expand_terms(query)?
+    let raw=rank_pool(s,expanded)?
+    if raw.is_empty() { return "" }
+    let sql="SELECT m.id,e.vector FROM memory_embeddings e JOIN memories m ON m.id=e.memory_id WHERE e.model_id='BAAI/bge-small-en-v1.5' AND e.dim=384 AND ${provider_fence()} ORDER BY m.id"
+    let stmt=prepare_read(s.db,sql)
+    if stmt==0 { return "" }
+    defer SQLite.finalize(stmt)
+    let v:Vec<f32>=Vec.filled(384,0.0)
+    let neighbors:Vec<SemanticHit> = []
+    let scanned:u64=0
+    while true {
+        let rc=SQLite.step(stmt)
+        if rc==101 { break }
+        if rc!=100 { return "" }
+        let .Some(id)=row_text(stmt) else { return "" }
+        if SQLite.vector(stmt,mut v.view_of_mut())!=1 { continue }
+        let norm:f32=0.0
+        let dot:f32=0.0
+        for i in 0..384 { norm+=v[i]*v[i]; dot+=v[i]*q[i] }
+        if !norm.is_finite() || norm<=0.0 || !dot.is_finite() { continue }
+        scanned+=1
+        let sim=dot/norm.sqrt()
+        if sim>0.60 { neighbors.push(SemanticHit {idx:0,id,sim}) }
+    }
+    neighbors.sort_by { a,b => if a.sim==b.sim { a.id.cmp(b.id) } else if a.sim>b.sim { .Less } else { .Greater } }
+    let signals:Vec<Pick> = []
+    for i in 0..std.num.min(neighbors.len(),20) {
+        let x=(neighbors[i].sim.to_f64()-0.60)/0.20
+        let score=if x>=1.0 { 1.0 } else { x*x }
+        signals.push(Pick {id:neighbors[i].id.clone(),score,cost:i})
+    }
+    let vector=std.json.encode(signals)
+    let extra=edge_gate(s.db,bound_rows(s.prior,"[$vector,[]]"))
+    if extra.is_empty() { return "" }
+    let merge=r#"WITH basic AS (SELECT value obj,value->>'id' mid FROM json_each(?1->0)),
+        all_rows AS (SELECT obj,mid FROM basic UNION ALL SELECT value,value->>'id' FROM json_each(?1->1) WHERE value->>'id' NOT IN (SELECT mid FROM basic))
+        SELECT obj FROM all_rows JOIN memories m ON m.id=mid WHERE "#
+    merge.push(if mcp { direct_fence(s.db,false) } else { provider_fence() })
+    let merged=select_rows(s.db,merge,"[$raw,$extra]",true)
+    let ids=select_rows(s.db,"SELECT json_quote(value->>'id') FROM json_each(?1)",raw,true)
+    let base_ids=try { std.json.decode<Vec<str>>(ids)? } catch { std.json.Bad { .. } => return "" }
+    let candidates=try { std.json.decode<Vec<Candidate>>(merged)? } catch { std.json.Bad { .. } => return "" }
+    let safe:Vec<Candidate> = []
+    let pool:Vec<Scored> = []
+    let added:Vec<Scored> = []
+    for item in candidates {
+        if !safe_field(item.id) || refused_write("",item.id,item.body) || protected_class(item.body)!="technical" { continue }
+        if base_ids.contains(item.id) { safe.push(item.clone()) }
+        let semantic=false
+        for h in signals { if h.id==item.id { semantic=true; break } }
+        let scored=score_candidates([item.clone()],expanded,0.16,semantic)?
+        if scored.is_empty() { continue }
+        if base_ids.contains(item.id) { pool.push(scored[0].clone()) }
+        else { added.push(scored[0].clone()) }
+    }
+    // Only original lexical/feature candidates vote. A vector-only hit must
+    // not create its own graph bonus or double-count a lexical contribution.
+    if !expand_graph(s,mut pool,mut safe,expanded)? { return "" }
+    let original=pool.len()
+    for row in added {
+        let exists=false
+        for c in safe { if c.id==row.hit.id { exists=true;break } }
+        if exists { continue }
+        for c in candidates { if c.id==row.hit.id { safe.push(c.clone());break } }
+        pool.push(row.clone())
+    }
+    for i in 0..pool.len() {
+        for h in signals {
+            if h.id!=pool[i].hit.id { continue }
+            let lift:f64=if i>=original { 0.20 } else { 0.0 }
+            if pool[i].rejection==5 { pool[i].rejection=if pool[i].hit.score<0.16 { 4 } else { 0 } }
+            pool[i].fusion=h.score*0.25/(61.0+h.cost.to_f64())
+            pool[i].lift=h.score*lift
+            pool[i].hit.score+=h.score*(0.25/(61.0+h.cost.to_f64())+lift)
+            if pool[i].hit.score>1.0 { pool[i].hit.score=1.0 }
+        }
+    }
+    apply_exclusions(mut pool,safe,query,0.16)
+    let picks=select_hits(mut pool,n,900,false)
+    if mcp {
+        let audit=if SQLite.tracing()!=0 { std.json.encode(safe) } else { "" }
+        return direct_render(s,picks,pool,audit,brief,limit,audience)
+    }
+    if SQLite.tracing()!=0 { trace_rank(s.db,"model",std.json.encode(safe),picks,pool) }
+    let result=select_rows(s.db,r#"SELECT json_object('id',?1->0->0->>'id','score',?1->0->0->>'score','vectors',?1->>2,'semantic',json(CASE WHEN EXISTS(SELECT 1 FROM json_each(?1->1) WHERE value->>'id'=?1->0->0->>'id') THEN 'true' ELSE 'false' END))"#,"[$picks,$vector,$scanned]",true)
+    one_row(result)
+}
+
+// Shared candidate generation. Caller owns one snapshot through assessment.
+fn rank_pool(s: RankSession, expanded: str) -> str needs { CueRegex, SQLite } fails { std.Malformed } {
+    query_pool(s,expanded,"")?
+}
+
+// Match whole ASCII names, longest first. Restrict the vocabulary before
+// matching: even a hidden longer name must not suppress an allowed match.
+priv fn entity_phrase(text:str) -> str fails { std.Malformed } {
+    let bytes=std.bytes.Bytes.new()
+    let space=true
+    for i in 0..text.len() {
+        let ch=text.byte(i)
+        if ch>=65 && ch<=90 { bytes.push_byte(ch+32); space=false }
+        else if (ch>=97 && ch<=122) || (ch>=48 && ch<=57) { bytes.push_byte(ch); space=false }
+        else if !space { bytes.push_byte(32); space=true }
+    }
+    let folded=bytes.to_str()?
+    folded.trim()
+}
+
+priv fn entity_pool(db:u64,query:str,cap:u64) -> str needs { SQLite } fails { std.Malformed } {
+    if scalar(db,"SELECT EXISTS(SELECT 1 FROM memories WHERE entities_json!='[]')")==0 { return "[]" }
+    let source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.context_mode='standalone' AND m.scope_json='{}' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes') AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') "
+    let raw=select_rows(db,"SELECT json_quote(name) FROM (SELECT e.value name $source GROUP BY e.value ORDER BY count(*) DESC LIMIT 2000) WHERE length(trim(name))>=3 AND name GLOB '*[a-zA-Z]*' AND instr(name,'›')=0 ORDER BY length(name) DESC,lower(name),name","",false)
+    let names=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "[]" }
+    let padded=" ${entity_phrase(query)?} "
+    let matches:Vec<str>=[]
+    for name in names {
+        let needle=entity_phrase(name)?
+        if needle.is_empty() || !padded.contains(" $needle ") { continue }
+        let covered=false
+        for known in matches { if lower_ascii(known).contains(needle) { covered=true; break } }
+        if !covered { matches.push(name.clone()) }
+        if matches.len()==5 { break }
+    }
+    if matches.is_empty() { return "[]" }
+    select_rows(db,"SELECT json_object('id',m.id,'anchor',1.0*count(*)/json_array_length(m.entities_json)) $source AND e.value IN (SELECT value FROM json_each(?1)) GROUP BY m.id LIMIT $cap",std.json.encode(matches),true)
+}
+
+priv fn query_pool(s: RankSession, expanded: str, context: str) -> str needs { CueRegex, SQLite } fails { std.Malformed } {
+    let fts = match_expression(expanded)?
+    let keys = feature_keys(expanded)?
+    let rows = ""
+    if scalar(s.db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if fts.is_empty() { rows = "[]" }
+        else {
+            let lex = bound_rows(s.lex,fts)
+            let features = bound_rows(s.features,keys)
+            if !lex.is_empty() && !features.is_empty() {
+                let anchored=entity_pool(s.db,expanded,s.cap)?
+                if anchored.is_empty() { return "" }
+                if context.is_empty() { rows = bound_rows(s.prior,"[$lex,$features,{},$anchored]") }
+                else { rows = select_rows(s.db,prior_statement(true),"[$lex,$features,$context,$anchored]",true) }
+            }
+        }
+    }
+    edge_gate(s.db,rows)
+}
+
+priv fn score_query(s: RankSession, arg: str, limit: u64, budget: u64, threshold: f64, deep: bool, monitor: bool, seeds:bool) -> str needs { CueRegex, SQLite } fails { std.Malformed } {
+    let expanded = expand_terms(arg)?
+    if !command(s.db,"BEGIN") { return "" }
+    let rows = rank_pool(s,expanded) ?? ""
+    let output = ""
+    if !rows.is_empty() {
+        let items = try { std.json.decode<Vec<Candidate>>(rows)? } catch { std.json.Bad { .. } => return "" }
+        let pool = score_candidates(items,expanded,threshold,deep)?
+        // Explicit edge-free benchmark mode. A seed still votes for itself
+        // at depth one, even before any transitions have been recorded.
+        if seeds {
+            if scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")!=0 || !graph_boost(s,mut pool) { return "" }
+        }
+        apply_exclusions(mut pool,items,arg,threshold)
+        if seeds { output=preload_hits(mut pool,limit,budget) }
+        if output.is_empty() { output=select_hits(mut pool,limit,budget,monitor) }
+        if SQLite.tracing()!=0 && !output.is_empty() {
+            let hits=if monitor { select_rows(s.db,"SELECT json_object('id',value->>'id') FROM json_each(?1)",output,true) } else { output.clone() }
+            trace_rank(s.db,"rank",rows,hits,pool)
+        }
+        if monitor && !output.is_empty() { output = select_rows(s.db,assessment_query(),output,true) }
+    }
+    if !command(s.db,"ROLLBACK") { return "" }
+    output
+}
+
+fn rank_once(path: str, query: str, limit: u64, budget: u64, threshold: f64, deep: bool, monitor: bool) -> str needs { CueRegex, SQLite } fails { std.Malformed } {
+    let .Some(s) = prepare_rank(path,limit) else { return "" }
+    let out = score_query(s,query,limit,budget,threshold,deep,monitor,false) ?? ""
+    release_rank(s)
+    out
+}
+
+// One independent read transaction per line. Never retain a stale WAL snapshot.
+@derive(std.Json)
+struct NeighborhoodLabel { slug: str, label: str }
+
+priv fn named_pool(db: u64, query: str) -> str needs { SQLite } fails { std.Malformed } {
+    let raw = select_rows(db,"SELECT json_object('slug',slug,'label',label) FROM memory_neighborhoods WHERE category IN ('project','service')","",false)
+    let labels = try { std.json.decode<Vec<NeighborhoodLabel>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let tokens = query_words(query,false)?
+    let names: Vec<str> = []
+    for item in labels {
+        for token in query_words(item.label,false)? {
+            if token.len()>=4 && tokens.contains(token) { names.push("neighborhood:${item.slug}"); break }
+        }
+    }
+    let tools: Vec<str> = ["tool","tools","command","commands","integration","integrations","workflow","workflows"]
+    for word in tools { if tokens.contains(word) { names.push("neighborhood:tools"); break } }
+    if names.is_empty() { return "[]" }
+    let sql = "SELECT json_object('id',m.id,'neighborhood',max(nm.confidence)) FROM memory_neighborhood_memberships nm JOIN memory_neighborhoods n USING(neighborhood_id) JOIN memories m ON nm.memory_id=m.id JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' WHERE nm.neighborhood_id IN (SELECT value FROM json_each(?1)) AND m.state IN ('active','cold') AND rm.eligibility='primary' GROUP BY m.id ORDER BY max(nm.confidence) DESC,m.importance DESC,m.updated_at DESC,m.id LIMIT 80"
+    select_rows(db,sql,std.json.encode(names),true)
+}
+
+@derive(std.Json)
+struct HybridRequest { query: str, omit: str, clock: str, deadline_us: u64, limit: u64 }
+
+// Only ordinal slots and numeric components enter the trace. The result IDs
+// travel separately, and only after approval, applicability and revocation.
+priv fn hybrid_line(s: RankSession, line: str, cold: bool) -> str needs { CueRegex, SQLite } fails { std.Malformed } {
+    let start = SQLite.micros()
+    let req = try { std.json.decode<HybridRequest>(line)? } catch { std.json.Bad { .. } => return "" }
+    let paths: Vec<str> = ["","lexical","feature","named"]
+    if start==0 || !paths.contains(req.omit) || req.limit==0 || req.limit>10 { return "" }
+    let q = expand_terms(req.query)?
+    if !command(s.db,"BEGIN") { return "" }
+    if scalar(s.db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if select_rows(s.db,"SELECT date(?1,'+0 days') IS ?1 AND length(?1)=10",req.clock,true)!="[1]" { return "" }
+    let fts = match_expression(q)?
+    let lex = if req.omit=="lexical" || fts.is_empty() { "[]" } else { bound_rows(s.lex,fts) }
+    let t1 = SQLite.micros()
+    let timed = req.deadline_us>0 && t1-start>=req.deadline_us
+    let features = if timed || req.omit=="feature" { "[]" } else { bound_rows(s.features,feature_keys(q)?) }
+    let t2 = SQLite.micros()
+    timed = timed || (req.deadline_us>0 && t2-start>=req.deadline_us)
+    let named = if timed || req.omit=="named" { "[]" } else { named_pool(s.db,q)? }
+    let t3 = SQLite.micros()
+    if lex.is_empty() || features.is_empty() || named.is_empty() { return "" }
+    let clock = std.json.encode(req.clock)
+    let raw = edge_gate(s.db,bound_rows(s.prior,"[$lex,$features,{\"clock\":$clock},$named]"))
+    if raw.is_empty() { return "" }
+    let clean = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' WHERE m.approval_state IN ('operator_approved','automatic_approved') ORDER BY j.key",raw,true)
+    let candidates = try { std.json.decode<Vec<Candidate>>(clean)? } catch { std.json.Bad { .. } => return "" }
+    let pool = score_candidates(candidates,q,0.16,false)?
+    apply_exclusions(mut pool,candidates,req.query,0.16)
+    let rows = select_hits(mut pool,req.limit,1000000,false)
+    let t4 = SQLite.micros()
+    let audit=r#"WITH hits AS (SELECT value->>'id' AS uid,value->>'score' AS score FROM json_each(?1->1))
+        SELECT json_object('slot',j.key,'base',j.value->>'base','bm',j.value->>'bm','semantic',j.value->>'semantic',
+            'named',coalesce(n.value->>'neighborhood',0),'score',coalesce(hits.score,p.value->>'score'),
+            'reason',p.value->>'reason','decision',CASE WHEN hits.uid IS NOT NULL THEN 'selected'
+            WHEN (p.value->>'reason') IN ('insufficient direct relevance for focused recall','score below the active retrieval threshold') THEN 'relevance'
+            ELSE 'budget_or_diversity' END) FROM json_each(?1->0) j LEFT JOIN hits ON hits.uid=j.value->>'id'
+            LEFT JOIN json_each(?1->2) n ON n.value->>'id'=j.value->>'id' LEFT JOIN json_each(?1->3) p ON p.value->>'id'=j.value->>'id' ORDER BY j.key"#
+    let trace = select_rows(s.db,audit,"[$clean,$rows,$named,${std.json.encode(score_explanations(pool))}]",true)
+    let uid = select_rows(s.db,"SELECT json_quote(lower(hex(randomblob(16))))","",false)
+    let keys = try { std.json.decode<Vec<str>>(uid)? } catch { std.json.Bad { .. } => return "" }
+    if trace.is_empty() || keys.len()!=1 || !command(s.db,"ROLLBACK") { return "" }
+    let trace_id = std.json.encode(keys[0])
+    if trace_enabled() { trace_with_id(s.db,"hybrid",clean,rows,pool,"null","[]",trace_id) }
+    let stop = SQLite.micros()
+    let total = stop-start
+    timed = timed || (req.deadline_us>0 && total>=req.deadline_us)
+    let stages: Vec<u64> = [t1-start,t2-t1,t3-t2,t4-t3,stop-t4]
+    "{\"rows\":$rows,\"timed_out\":${std.json.encode(timed)},\"trace\":{\"id\":$trace_id,\"cold\":${std.json.encode(cold)},\"total_us\":$total,\"stage_us\":${std.json.encode(stages)},\"candidates\":$trace}}"
+}
+
+fn rank_lines(path: str, hybrid: bool) needs { CueRegex, SQLite, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !path.starts_with("/") || !safe_field(path) { std.os.exit(1) }
+    let ok = try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !ok { std.os.exit(1) }
+    let .Some(session) = prepare_rank(path,10) else { std.os.exit(1); return }
+    defer release_rank(session)
+    let cold = true
+    let frame = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for i in 0..chunk.len() {
+            let c = chunk.byte(i)
+            if c == 10 {
+                let query = frame.to_str()?
+                let rows = if hybrid { hybrid_line(session,query,cold) ?? "" } else { score_query(session,query,10,1000000,0.16,false,false,false) ?? "" }
+                cold = false
+                if rows.is_empty() { std.os.exit(1) }
+                std.sys.Stdio.write_out("$rows\n")?
+                frame.clear()
+            } else {
+                if frame.len() >= 8192 { std.os.exit(1) }
+                frame.push_byte(c)
+            }
+        }
+        chunk.clear()
+    }
+    if frame.len() > 0 { std.os.exit(1) }
+}

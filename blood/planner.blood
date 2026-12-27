@@ -1,0 +1,116 @@
+namespace cortex
+
+extern service CueRegex {
+    fn spans(@ptr pattern: [u8], @ptr subject: [u8], mut offsets: [u64]) -> i32 = "cortex_spans";
+    fn find(@ptr pattern: [u8], @ptr subject: [u8]) -> i32 = "cortex_match";
+}
+
+@derive(std.Json)
+struct RecallPlan {
+    mode: str, needs_memory: bool, limit: u64, token_budget: u64, threshold: f64,
+    reason: str, temporal_mode: str, as_of: Option<str>, graph_depth: u64, tool_limit: u64
+}
+
+fn compact_query(query: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..query.len() {
+        let c = query.byte(i)
+        if c == 32 || (c >= 9 && c <= 13) { gap = buf.len() > 0 }
+        else {
+            if gap { buf.push_byte(32); gap = false }
+            buf.push_byte(c)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn cue(text: str, pattern: str) -> i32 needs { CueRegex } {
+    let pat = terminated(pattern)
+    let raw = terminated(text)
+    CueRegex.find(pat.view_of(),raw.view_of())
+}
+
+fn recall_plan(query: str) -> Option<RecallPlan> needs { CueRegex } {
+    if query.len() > 8192 { return .None }
+    let text = compact_query(query)
+    let c_greeting_only = cue(text,r#"^[[:space:]]*(hi|hey|hello|thanks|thank you|good (morning|afternoon|evening|night)|ok(ay)?|sounds good|got it|understood|cool|nice)[.! ]*[[:space:]]*$"#)
+    if c_greeting_only < 0 { return .None }
+    let c_stateless = cue(text,r#"^[[:space:]]*(calculate|compute|convert|translate)($|[^[:alnum:]_])|^[[:space:]]*(summarize|rewrite|proofread)[[:space:]]+(this|the following)($|[^[:alnum:]_])"#)
+    if c_stateless < 0 { return .None }
+    let c_personal = cue(text,r#"(^|[^[:alnum:]_])(my|our|i[[:space:]]+(prefer|said|asked|decided)|remember|memory|previous|before|again|usual|favorite|preference|profile|vault|assistant|agent|hermes|cortex)($|[^[:alnum:]_])"#)
+    if c_personal < 0 { return .None }
+    let c_decision = cue(text,r#"(^|[^[:alnum:]_])(decide|decision|approved|chosen|chose|choice|should[[:space:]]+(we|i)|which[[:space:]]+.+[[:space:]]+(use|used)|backend|setting|configuration|procedure|workflow)($|[^[:alnum:]_])"#)
+    if c_decision < 0 { return .None }
+    let c_tool = cue(text,r#"(^|[^[:alnum:]_])(tool|call|command|shell|terminal|build|test|deploy|install|research|search|browser|filesystem|github|calendar|email|server|ssh|api|mcp)($|[^[:alnum:]_])"#)
+    if c_tool < 0 { return .None }
+    let c_multi_hop = cue(text,r#"(^|[^[:alnum:]_])(why|compare|relationship|related|connect|combine|both|across|root cause|what changed|how did|timeline)($|[^[:alnum:]_])"#)
+    if c_multi_hop < 0 { return .None }
+    let c_current = cue(text,r#"(^|[^[:alnum:]_])(current|currently|now|today|latest|present|still|active)($|[^[:alnum:]_])"#)
+    if c_current < 0 { return .None }
+    let c_historical = cue(text,r#"(^|[^[:alnum:]_])(previously|formerly|historical|history|back then|last (week|month|year)|used to|during)($|[^[:alnum:]_])"#)
+    if c_historical < 0 { return .None }
+    let c_year = cue(text,r#"(^|[^[:alnum:]_])((19|20|21)[0-9]{2})($|[^[:alnum:]_])"#)
+    if c_year < 0 { return .None }
+    let c_arithmetic_only = cue(text,r#"^[[:space:]]*((what('s| is)|solve|evaluate)[[:space:]]+)?(\(?[[:space:]]*-?[0-9]+(\.[0-9]+)?[[:space:]]*\)?[[:space:]]*)([-+*/%^]|\*\*)[[:space:]]*(\(?[[:space:]]*-?[0-9]+(\.[0-9]+)?[[:space:]]*\)?[[:space:]]*)(([-+*/%^]|\*\*)[[:space:]]*(\(?[[:space:]]*-?[0-9]+(\.[0-9]+)?[[:space:]]*\)?[[:space:]]*))*[?=.! ]*$"#)
+    if c_arithmetic_only < 0 { return .None }
+    let c_explicit_attention = cue(text,r#"(^|[^[:alnum:]_])(pay close attention to|focus closely on|use detailed memory (for|about))($|[^[:alnum:]_])"#)
+    if c_explicit_attention < 0 { return .None }
+    let c_lookup = cue(text,r#"^[[:space:]]*(what('s| is| are| was)|where('s| is| are)|who('s| is| are)|when (is|was|did)|which (port|path|file|ip|host|token|version|name|url|command)|how (many|much|long|far)|(give me|show me|find|look up|what value))($|[^[:alnum:]_])"#)
+    if c_lookup < 0 { return .None }
+    let c_planning = cue(text,r#"(^|[^[:alnum:]_])(should (we|i)|next step|what'?s next|plan|roadmap|priorit[[:alnum:]_]*|strategy|approach|how (do|should) (we|i)|what would you|options|trade-?offs?|design)($|[^[:alnum:]_])"#)
+    if c_planning < 0 { return .None }
+    let c_chitchat = cue(text,r#"(^|[^[:alnum:]_])(thanks|thank you|nice|cool|great|lol|haha|good (morning|night)|how are you|you around|just checking)($|[^[:alnum:]_])"#)
+    if c_chitchat < 0 { return .None }
+    let is_past = c_year > 0 || c_historical > 0
+    let is_personal = c_personal > 0 || c_decision > 0 || is_past
+    let plan = RecallPlan {mode:"lean",needs_memory:true,limit:6,token_budget:620,threshold:0.16,reason:"recall turn; class-specific recall plan",temporal_mode:"current",as_of:.None,graph_depth:1,tool_limit:0}
+    if is_past { plan.temporal_mode = "historical" }
+    if c_year > 0 {
+        let i = (c_year-1).to_u64()
+        let start = if text.byte(i) == 49 || text.byte(i) == 50 { i } else { i+1 }
+        let year = std.bytes.Bytes.new()
+        year.push_str_range(text,start,4)
+        let y = year.to_str() ?? ""
+        plan.as_of = .Some("${y}-12-31T23:59:59+00:00")
+    }
+    if text.is_empty() || c_greeting_only > 0 {
+        plan.mode = "none"
+        plan.reason = "social turn; durable recall not needed"
+    } else if (c_stateless > 0 || c_arithmetic_only > 0) && !is_personal {
+        plan.mode = "none"
+        plan.reason = "self-contained transformation"
+    } else if c_explicit_attention > 0 || c_multi_hop > 0 || (is_past && c_decision > 0) {
+        plan.mode = "deep"
+        plan.reason = if c_explicit_attention > 0 { "explicit user request for close attention" } else { "multi-memory or temporal reasoning" }
+        plan.graph_depth = 2
+        plan.token_budget = 680
+        plan.threshold = 0.14
+        if c_tool > 0 { plan.tool_limit = 3 }
+    } else if is_personal || c_current > 0 {
+        plan.mode = "focused"
+        plan.reason = "explicit durable-context cue"
+        if c_tool > 0 { plan.tool_limit = 2 }
+    } else if c_tool > 0 {
+        plan.mode = "procedural"
+        plan.reason = "tool task; prefer compact procedural evidence"
+        plan.tool_limit = 3
+        plan.threshold = 0.18
+    } else if c_planning > 0 {
+        plan.mode = "planning"
+        plan.reason = "planning turn; class-specific recall plan"
+        plan.limit = 4
+        plan.token_budget = 520
+        plan.threshold = 0.18
+    } else if c_lookup > 0 {
+        plan.mode = "lookup"
+        plan.reason = "lookup turn; class-specific recall plan"
+        plan.token_budget = 560
+        plan.threshold = 0.14
+    } else if c_chitchat > 0 && text.split(" ").len() <= 6 {
+        plan.mode = "none"
+        plan.reason = "chit-chat; durable recall not needed"
+    }
+    if plan.mode == "none" { plan.needs_memory = false; plan.limit = 0; plan.token_budget = 0 }
+    .Some(plan)
+}

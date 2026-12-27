@@ -1,0 +1,53 @@
+namespace cortex
+
+// Single-seed CortexStore.association_scores, with the original two-hop cap.
+// Bound each frontier before building transitions. Do not infer reverse support.
+fn graph_statement(two: bool) -> str { graph_sql(two,false) }
+
+// Direct callers provide only candidates that passed the visibility and content
+// checks. Restrict both endpoints to that set; never let hidden neighbors vote.
+fn graph_sql(two: bool, direct: bool) -> str {
+    let sql = ""
+    sql.push("WITH ")
+    if direct {
+        sql.push("allowed(id,score) AS MATERIALIZED (SELECT value->>'id',value->>'score' FROM json_each(?1)), seeds AS (SELECT * FROM allowed WHERE score>=0 ORDER BY score DESC,id LIMIT 10), ")
+    } else { sql.push("seeds(id,score) AS (SELECT ?1,1.0), ") }
+    sql.push("eligible AS NOT MATERIALIZED ( ")
+    sql.push(r#"SELECT e.src_id AS src,e.dst_id AS dst,lower(trim(e.relation)) AS rel, "#)
+    sql.push(r#"e.weight AS weight,e.evidence_count AS evidence FROM edges e "#)
+    sql.push(r#"JOIN memory_recall_memberships sm ON sm.memory_id=e.src_id AND sm.revoked_at IS NULL AND sm.eligibility='primary' "#)
+    sql.push(r#"JOIN memory_recall_memberships dm ON dm.memory_id=e.dst_id AND dm.recall_set_id=sm.recall_set_id "#)
+    sql.push(r#"AND dm.revoked_at IS NULL AND dm.eligibility='primary' "#)
+    sql.push(r#"JOIN memory_recall_sets rs ON rs.recall_set_id=sm.recall_set_id AND rs.status='active' "#)
+    if direct { sql.push("WHERE e.src_id IN (SELECT id FROM allowed) AND e.dst_id IN (SELECT id FROM allowed) ") }
+    sql.push("), ")
+    sql.push(r#"factors(rel,factor,both) AS (VALUES ('related',0.55,1),('co_used',0.90,1),('co_observed',0.30,1), "#)
+    sql.push(r#"('sleep_replay',0.60,1),('vault_link',0.80,1),('same_subject',0.90,1),('same_context',0.75,1), "#)
+    sql.push(r#"('useful_together',1.00,1),('operator_link',0.90,1),('contextual',0.70,1),('supports',1.0,0),('supersedes',1.0,0)), "#)
+    sql.push(r#"f0(id) AS (SELECT id FROM seeds), n0(id) AS (SELECT id FROM f0), "#)
+    sql.push(r#"edges1 AS (SELECT * FROM eligible WHERE src IN f0 OR dst IN f0 ORDER BY weight DESC,evidence DESC LIMIT 288), "#)
+    sql.push(r#"f1(id) AS (SELECT DISTINCT CASE WHEN src IN f0 AND both THEN dst ELSE src END AS id "#)
+    sql.push(r#"FROM edges1 JOIN factors USING(rel) WHERE weight>0 AND (dst IN f0 OR both) "#)
+    sql.push(r#"EXCEPT SELECT id FROM n0 ORDER BY 1 LIMIT (SELECT 96-count(*) FROM n0)), "#)
+    sql.push(r#"n1(id) AS (SELECT id FROM n0 UNION ALL SELECT id FROM f1), "#)
+    if two {
+        sql.push(r#"edges2 AS (SELECT * FROM eligible WHERE src IN f1 OR dst IN f1 ORDER BY weight DESC,evidence DESC LIMIT 288), "#)
+        sql.push(r#"f2(id) AS (SELECT DISTINCT CASE WHEN src IN f1 AND both THEN dst ELSE src END AS id "#)
+        sql.push(r#"FROM edges2 JOIN factors USING(rel) WHERE weight>0 AND (dst IN f1 OR both) "#)
+        sql.push(r#"EXCEPT SELECT id FROM n1 ORDER BY 1 LIMIT (SELECT 96-count(*) FROM n1)), "#)
+        sql.push(r#"n2(id) AS (SELECT id FROM n1 UNION ALL SELECT id FROM f2), "#)
+        sql.push("nodes AS (SELECT id FROM n2), ")
+    } else { sql.push("nodes AS (SELECT id FROM n1), ") }
+    sql.push(r#"induced AS (SELECT * FROM eligible WHERE src IN nodes AND dst IN nodes LIMIT 1152), "#)
+    sql.push(r#"weighted AS (SELECT src,dst,both,min(1.0,weight)*factor*min(2.0,ln(1.0+evidence)) AS w "#)
+    sql.push(r#"FROM induced JOIN factors USING(rel) WHERE weight>0), "#)
+    sql.push(r#"links(a,b,w) AS (SELECT dst,src,w FROM weighted UNION ALL SELECT src,dst,w FROM weighted WHERE both), "#)
+    sql.push(r#"transitions AS MATERIALIZED (SELECT a,b,w/sum(w) OVER (PARTITION BY a) AS prob FROM links), "#)
+    sql.push(r#"r0(id,score) AS (SELECT id,score FROM seeds) "#)
+    for i in 0..7 {
+        let j = i+1
+        sql.push(",r${j}(id,score) AS MATERIALIZED (SELECT id,sum(v) FROM (SELECT id,0.74*score AS v FROM seeds UNION ALL SELECT t.b,0.26*r.score*t.prob FROM r${i} r JOIN transitions t ON t.a=r.id) GROUP BY id)")
+    }
+    sql.push(" SELECT json_object('id',id,'score',score/max(score) OVER ()) FROM r7 WHERE score>0 ORDER BY id")
+    sql
+}

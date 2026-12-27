@@ -1,0 +1,37 @@
+namespace cortex
+
+fn headless_query(sleep: bool, procedures: bool) -> str {
+    let sql = ""
+    if sleep {
+        sql.push(r#"WITH latest AS (SELECT * FROM sleep_runs ORDER BY started_at DESC LIMIT 1) "#)
+        sql.push(r#"SELECT json_object('schema_version',1,'next_scheduled',NULL,'last_run',json((SELECT json_object('id',run_id,'mode',mode,'status',status, "#)
+        sql.push(r#"'at',CASE WHEN status='running' THEN started_at ELSE coalesce(completed_at,started_at) END, "#)
+        sql.push(r#"'applied_changes',CASE WHEN status!='running' THEN applied_changes END) FROM latest)), "#)
+        sql.push(r#"'note',CASE WHEN EXISTS(SELECT 1 FROM latest) THEN 'next run is not stored in cortex.db; the timer is cortex-sleep.timer when installed' "#)
+        sql.push(r#"ELSE 'no dream has run yet' END) "#)
+        return sql
+    }
+    sql.push(r#"WITH instruments AS (SELECT "#)
+    sql.push(r#"count(*) FILTER(WHERE state='active') AS active,count(*) FILTER(WHERE state='cold') AS cold, "#)
+    sql.push(r#"count(*) FILTER(WHERE state='archived') AS archived,count(*) FILTER(WHERE state NOT IN ('active','cold','archived')) AS other, "#)
+    sql.push(r#"nullif(count(*) FILTER(WHERE state='active' AND kind='procedure'),0) AS known, "#)
+    sql.push(r#"(SELECT nullif(count(DISTINCT memory_id),0) FROM access_log WHERE event IN ('retrieved','selected','injected') "#)
+    sql.push(r#"AND datetime(created_at)>=datetime('now','-7 days')) AS recalled, "#)
+    sql.push(r#"(SELECT nullif(count(DISTINCT task_id),0) FROM usage_records WHERE outcome IN ('helpful','harmful','validated','corrected')) AS graded, "#)
+    if procedures { sql.push("(SELECT nullif(count(DISTINCT procedure_id),0) FROM procedure_outcomes) ") }
+    else { sql.push("NULL ") }
+    sql.push(r#"AS measured FROM memories) "#)
+    sql.push(r#"SELECT json_object('schema_version',1,'memories',json_object('active',active,'cold',cold,'archived',archived,'other',other), "#)
+    sql.push(r#"'recalled_7d',recalled,'graded',graded,'procedures',json_object('total',measured,'graded',measured,'known',known), "#)
+    sql.push(r#"'health',json_object('readable',json('true'),'journal_mode',(SELECT journal_mode FROM pragma_journal_mode), "#)
+    sql.push(r#"'store_schema_version',(SELECT value FROM meta WHERE key='schema_version'), "#)
+    sql.push(r#"'note',CASE WHEN measured IS NULL AND known IS NOT NULL THEN 'procedures are stored but none has been graded yet' "#)
+    sql.push(r#"WHEN recalled IS NULL OR graded IS NULL OR measured IS NULL THEN 'not measurable yet' END), "#)
+    sql.push(r#"'note',CASE WHEN active+cold+archived+other=0 THEN 'the store is empty' END) FROM instruments "#)
+    sql
+}
+
+fn unreadable_status(sleep: bool) -> str {
+    if sleep { return r#"{"schema_version":1,"last_run":null,"next_scheduled":null,"note":"unreadable: unavailable private v34 store"}"# }
+    r#"{"schema_version":1,"memories":{"active":null,"cold":null,"archived":null,"other":null},"recalled_7d":null,"graded":null,"procedures":{"total":null,"graded":null,"known":null},"health":{"readable":false,"journal_mode":null,"store_schema_version":null,"note":"unreadable: unavailable private v34 store"},"note":"unreadable: unavailable private v34 store"}"#
+}

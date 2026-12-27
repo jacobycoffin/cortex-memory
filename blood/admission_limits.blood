@@ -1,0 +1,87 @@
+namespace cortex
+
+// Read-only gates. Distinct observations, not repetitions within one turn.
+fn support_tokens(text: str) -> Vec<str> needs { CueRegex } {
+    let stop = " the a an and or but if then than so just very now this that these those i you he she it we they is are was were be been being of to in on for with from by as at do does did not no yes "
+    let spans = spans_for(text,r#"()([a-z0-9]{3,})"#)
+    let words: Vec<str> = []
+    for i in 0..(spans.len()/2) {
+        let token = lower_ascii(cut_text(text,spans[2*i],spans[2*i+1]))
+        if !stop.contains(" $token ") && !words.contains(token) { words.push(token) }
+    }
+    words
+}
+
+@derive(std.Json)
+struct SupportRow { id: u64, session: str, day: str, body: str }
+@derive(std.Json)
+struct EpisodeSupport { episodes: Vec<u64>, sessions: Vec<str>, days: Vec<str>, independent: u64 }
+@derive(std.Json)
+struct Promotion { ready: bool, support: EpisodeSupport, reasons: Vec<str> }
+
+fn promotion_check(db: u64, text: str) -> str needs { SQLite, CueRegex } {
+    if credential(text) || protected_class(text) != "technical" { return "" }
+    let words = support_tokens(text)
+    let sql = "SELECT json_object('id',id,'session',coalesce(session_id,''),'day',substr(created_at,1,10),'body',user_content) FROM episodes ORDER BY created_at DESC LIMIT 5000"
+    let raw = select_rows(db,sql,"",false)
+    let all = try { std.json.decode<Vec<SupportRow>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let support = EpisodeSupport {episodes:[],sessions:[],days:[],independent:0}
+    for row in all {
+        if row.body.len() > 65536 { return "" }
+        let hits: u64 = 0
+        for token in support_tokens(row.body) {
+            if words.contains(token) { hits += 1 }
+            if hits >= 2 { break }
+        }
+        if hits < 2 { continue }
+        if credential(row.session) || credential(row.day) { return "" }
+        support.episodes.push(row.id)
+        if !row.session.is_empty() && !support.sessions.contains(row.session) { support.sessions.push(row.session.clone()) }
+        if !row.day.is_empty() && !support.days.contains(row.day) { support.days.push(row.day.clone()) }
+    }
+    support.episodes.sort_by { a,b => a.cmp(b) }
+    support.days.sort_by { a,b => a.cmp(b) }
+    support.sessions.sort_by { a,b => a.cmp(b) }
+    let sessions = support.sessions.len()
+    let days = support.days.len()
+    support.independent = if sessions > days { sessions } else { days }
+    let reasons: Vec<str> = []
+    if support.episodes.len() < 3 { reasons.push("${support.episodes.len()} episode(s), need 3") }
+    if sessions < 2 { reasons.push("$sessions session(s), need 2 - paraphrases in one conversation are one observation") }
+    if days < 2 { reasons.push("$days day(s), need 2") }
+    std.json.encode(Promotion {ready:reasons.is_empty(),support,reasons})
+}
+
+@derive(std.Json)
+struct WriteBudget { allowed: bool, scope: str, used: u64, cap: u64, reason: str }
+
+// Inputs [session, turn, UTC hour YYYYMMDDTHH]. No clock crossover or new retention.
+fn check_budget(db: u64, arg: str) -> str needs { SQLite, CueRegex } {
+    let values = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if values.len() != 3 || cue(values[2],r#"^[0-9]{8}T[0-9]{2}$"#) != 1 { return "" }
+    let sid = if values[0].is_empty() { "unknown" } else { values[0].clone() }
+    let turn = if values[1].trim().is_empty() { "unidentified" } else { values[1].trim().clone() }
+    let keys: Vec<str> = ["turn:$sid:$turn","hour:$sid:${values[2]}","session:$sid"]
+    let scopes: Vec<str> = ["turn","hour","session"]
+    let caps: Vec<u64> = [5,25,40]
+    let exists = scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='write_throttle'")
+    if exists < 0 { return "" }
+    let budget = WriteBudget {allowed:true,scope:"turn",used:0,cap:5,reason:""}
+    if exists == 1 {
+        for i in 0..3 {
+            let raw = select_rows(db,"SELECT coalesce((SELECT writes FROM write_throttle WHERE bucket=?1),0)",keys[i],true)
+            let counts = try { std.json.decode<Vec<u64>>(raw)? } catch { std.json.Bad { .. } => return "" }
+            if counts.len() != 1 { return "" }
+            let used = counts[0]
+            let cap = caps[i]
+            if i == 0 { budget.used = used }
+            if used >= cap {
+                let scope = scopes[i].clone()
+                let reason = "automatic write cap reached for this $scope ($used/$cap)"
+                if i != 2 { reason.push("; the proposal stays staged for a later turn") }
+                return std.json.encode(WriteBudget {allowed:false,scope,used,cap,reason})
+            }
+        }
+    }
+    std.json.encode(budget)
+}

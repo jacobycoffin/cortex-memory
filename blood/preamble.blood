@@ -1,0 +1,91 @@
+namespace cortex
+
+// Operator view only. Neither project counts nor global pins authorize injection.
+@derive(std.Json)
+struct Preamble { lines: Vec<str>, ids: Vec<str>, chars: u64, truncated: u64, text: str }
+
+fn preamble_query(constraints: bool) -> str {
+    let sql = "WITH source AS (SELECT CASE WHEN json_valid(scope_json) THEN scope_json ELSE '{}' END AS scope FROM memories WHERE state='active' AND scope_json LIKE '%project%'), "
+    sql.push(r#"items AS (SELECT 0 AS section,substr(id,1,8) AS tag,content AS body,row_number() OVER(ORDER BY confidence DESC,id) AS pos FROM memories WHERE state='active' AND pinned=1 "#)
+    sql.push(r#"UNION ALL SELECT 1,'',cast(p.value AS TEXT),1 FROM source,json_each(scope,'$.project') p WHERE p.type='text' "#)
+    if constraints { sql.push("UNION ALL SELECT 2,substr(m.id,1,8),m.content,row_number() OVER(ORDER BY m.importance DESC,m.created_at DESC) FROM constraints c JOIN memories m ON m.id=c.memory_id WHERE m.state IN ('active','cold') ") }
+    sql.push(" ) SELECT json_object('section',section,'tag',tag,'body',body) FROM items WHERE (section=0 AND pos<=15) OR section=1 OR (section=2 AND pos<=6) ORDER BY section,pos")
+    sql
+}
+
+fn clause(body: str, cap: u64) -> str fails { std.Malformed } {
+    let s = compact_body(body,cap+2)?
+    let marks: Vec<str> = [". ","; "]
+    for mark in marks {
+        let parts = s.split(mark)
+        if parts.len() > 1 && !parts[0].is_empty() && scalar_count(parts[0]) <= cap { return parts[0].clone() }
+    }
+    if scalar_count(s) <= cap { return s }
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let space: u64 = 0
+    for c in s.chars() {
+        if n == cap { break }
+        if c == 32 { space = buf.len() }
+        buf.push_scalar(c)
+        n += 1
+    }
+    let cut = buf.to_str()?
+    if space == 0 { return "$cut…" }
+    "${cut_text(cut,0,space)}…"
+}
+
+struct ProjectTally { name: str, count: u64 }
+fn preamble(raw: str, cap: u64) -> str needs { CueRegex } fails { std.Malformed } {
+    let rows = try { std.json.decode<Vec<PromptRow>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let counts = Map.new<str,u64>()
+    let pins: Vec<str> = []
+    let rules: Vec<str> = []
+    for row in rows {
+        if refused_write("",row.tag,row.body) { return "" }
+        if row.section == 0 && pins.len() < 5 {
+            let body = clause(row.body,100)?
+            if !body.is_empty() { pins.push("- $body [${row.tag}]") }
+        } else if row.section == 1 {
+            let name = clause(row.body,40)?
+            if !name.is_empty() { counts.insert(name.clone(),(counts.lookup(name) ?? 0)+1) }
+        } else if row.section == 2 {
+            let body = clip_chars(row.body.trim(),80)?
+            while body.starts_with("- ") { body = cut_text(body,2,body.len()).trim().clone() }
+            if !body.is_empty() { rules.push("- $body [${row.tag}]") }
+        }
+    }
+    let projects: Vec<ProjectTally> = []
+    for name in counts.keys_view() { projects.push(ProjectTally {name:name.clone(),count:counts.lookup(name) ?? 0}) }
+    projects.sort_by { a,b => match b.count.cmp(a.count) { .Equal => a.name.cmp(b.name), o => o } }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(projects.len(),6) { names.push("- ${projects[i].name} (${projects[i].count} memories)") }
+    let groups: Vec<Vec<str>> = [pins,names,rules]
+    let headings: Vec<str> = ["Pinned:","Working on:","Constraints:"]
+    let block = Preamble {lines:[],ids:[],chars:0,truncated:0,text:""}
+    for i in 0..3 {
+        let cost = headings[i].len()+1
+        if block.chars+cost > cap { block.truncated += groups[i].len(); continue }
+        block.lines.push(headings[i].clone())
+        block.chars += cost
+        if groups[i].is_empty() {
+            let empty = "- (nothing recorded)"
+            block.chars += empty.len()+1
+            block.lines.push(empty)
+        }
+        for line in groups[i].view_of() {
+            let size = scalar_count(line)+1
+            if block.chars+size > cap { block.truncated += 1; continue }
+            block.lines.push(line.clone())
+            block.chars += size
+            for token in move line.split("[") {
+                if token.ends_with("]") { block.ids.push(cut_text(token,0,token.len()-1).trim().clone()) }
+            }
+        }
+    }
+    for line in block.lines.view_of() {
+        if !block.text.is_empty() { block.text.push("\n") }
+        block.text.push(line)
+    }
+    std.json.encode(block)
+}

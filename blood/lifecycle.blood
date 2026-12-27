@@ -1,0 +1,168 @@
+namespace cortex
+
+// Operator-only. Build the entire decision set under the same lock as the
+// state/history writes. Inputs are bound; SQL fragments are internal constants.
+fn life_setup(db: u64) -> bool needs { SQLite } {
+    let sql = ""
+    sql.push(r#"CREATE TEMP TABLE moves(id TEXT PRIMARY KEY, prior TEXT, target TEXT, why TEXT); "#)
+    sql.push(r#"CREATE TEMP TABLE guarded(id TEXT PRIMARY KEY); "#)
+    sql.push(r#"CREATE TEMP TABLE volatility(id TEXT PRIMARY KEY, scale REAL); "#)
+    sql.push(r#"CREATE TEMP TABLE clock AS SELECT strftime('%Y-%m-%dT%H:%M:%f+00:00','now') AS stamp; "#)
+    if !exec_sql(db,sql) { return false }
+    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'") != 0 {
+        if !exec_sql(db,"INSERT OR IGNORE INTO guarded SELECT memory_id FROM legal_holds WHERE released_at IS NULL") { return false }
+    }
+    true
+}
+
+// Never create a batch or expose its bodies on the read-only preview path.
+fn triage_preview(db:u64,arg:str) -> str needs { SQLite } {
+    let cap=if arg.is_empty() { 25 } else { std.num.parse_u64(arg) ?? 0 }
+    if cap==0 || cap>100000 { return "" }
+    let sql="SELECT json_quote(m.id) FROM memories m WHERE m.state='active' AND m.pinned=0 AND m.protected=0 AND m.retrieved_count=0 AND m.importance<0.75 AND julianday(m.created_at)<=julianday('now','-14 days') "
+    sql.push("AND m.kind NOT IN ('preference','procedural','procedure','identity','prospective','commitment','tool','correction') AND m.scope_json='{}' AND m.context_mode='standalone' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND m.approval_state IN ('operator_approved','automatic_approved') ")
+    sql.push("AND NOT EXISTS(SELECT 1 FROM access_log WHERE memory_id=m.id) AND NOT EXISTS(SELECT 1 FROM prospective_items WHERE memory_id=m.id AND status IN ('open','due')) AND NOT EXISTS(SELECT 1 FROM usage_records WHERE memory_id=m.id AND outcome IN ('helpful','validated')) ")
+    sql.push("AND NOT EXISTS(SELECT 1 FROM edges WHERE evidence_count>=2 AND (src_id=m.id OR dst_id=m.id)) AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') ")
+    let optional:Vec<str>=["triage_kept","core_members","legal_holds"]
+    for name in optional {
+        if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='$name'")!=0 {
+            let active=if name=="legal_holds" { " AND released_at IS NULL" } else { "" }
+            sql.push("AND NOT EXISTS(SELECT 1 FROM $name WHERE memory_id=m.id$active) ")
+        }
+    }
+    sql.push("ORDER BY m.importance,m.id LIMIT $cap")
+    select_rows(db,sql,"",false)
+}
+
+priv fn life_plan(db: u64) -> bool needs { SQLite } {
+    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='memory_volatility'") != 0 {
+        if !exec_sql(db,"INSERT INTO volatility SELECT memory_id,CASE volatility WHEN 'ephemeral' THEN 0.5 WHEN 'seasonal' THEN 0.75 WHEN 'durable' THEN 1.5 ELSE 1 END FROM memory_volatility") { return false }
+    }
+    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='core_members'") != 0 {
+        if !exec_sql(db,"INSERT OR IGNORE INTO guarded SELECT memory_id FROM core_members") { return false }
+    }
+    let sql = ""
+    sql.push(r#"INSERT OR IGNORE INTO guarded SELECT memory_id FROM prospective_items WHERE status IN ('open','due'); "#)
+    sql.push(r#"INSERT OR IGNORE INTO guarded SELECT memory_id FROM usage_records WHERE outcome IN ('helpful','validated'); "#)
+    sql.push(r#"INSERT OR IGNORE INTO guarded SELECT memory_id FROM access_log WHERE event IN ('used','helpful','confirmed','validated') AND julianday(created_at)>=julianday('now','-90 days'); "#)
+    sql.push(r#"INSERT OR IGNORE INTO guarded SELECT src_id FROM edges WHERE evidence_count>=2 UNION SELECT dst_id FROM edges WHERE evidence_count>=2; "#)
+    sql.push(r#"WITH regrets AS (SELECT kind,min(3.0,1+0.25*count(*)) AS factor FROM lifecycle_events e JOIN memories m ON e.memory_id=m.id "#)
+    sql.push(r#"WHERE to_state='active' AND from_state IN ('cold','archived','tombstoned') AND julianday(e.created_at)>=julianday('now','-180 days') GROUP BY kind), "#)
+    sql.push(r#"pool AS (SELECT id,state,lower(trim(kind)) k,pinned,protected,retrieved_count+injected_count offers,used_count uses, "#)
+    sql.push(r#"coalesce(last_used_at,last_helpful_at,created_at) last_seen FROM memories WHERE state IN ('active','cold','archived') ORDER BY last_seen LIMIT 2000), "#)
+    sql.push(r#"policy AS (SELECT pool.*,coalesce(scale,1) multiplier,julianday('now')-julianday(last_seen) quiet, "#)
+    sql.push(r#"CASE state WHEN 'active' THEN 'cold' WHEN 'cold' THEN 'archived' ELSE 'tombstoned' END dest, "#)
+    sql.push(r#"CASE WHEN k IN ('episode','episodic') THEN CASE state WHEN 'active' THEN 30 WHEN 'cold' THEN 90 ELSE 180 END "#)
+    sql.push(r#"WHEN k='semantic' THEN CASE state WHEN 'active' THEN 90 WHEN 'cold' THEN 180 ELSE 365 END "#)
+    sql.push(r#"ELSE CASE state WHEN 'active' THEN 180 WHEN 'cold' THEN 365 ELSE 730 END END * coalesce(factor,1) AS widened "#)
+    sql.push(r#"FROM pool LEFT JOIN regrets ON kind=k LEFT JOIN volatility USING(id) "#)
+    sql.push(r#"WHERE pinned=0 AND protected=0 AND NOT EXISTS(SELECT 1 FROM guarded g WHERE g.id=pool.id) "#)
+    sql.push(r#"AND k NOT IN ('preference','procedural','procedure','identity','prospective','commitment','tool','correction')), "#)
+    sql.push(r#"scaled AS (SELECT *,max(1,cast((round(widened)-(widened%2=0 AND widened-cast(widened AS INT)=0.5))*multiplier AS INT)) days, "#)
+    sql.push(r#"offers>=12 AND 20*uses<=offers AS dormant FROM policy), "#)
+    sql.push(r#"limits AS (SELECT *,CASE WHEN dormant THEN max(7,days/2+(days%4=3)) ELSE days END threshold FROM scaled), "#)
+    sql.push(r#"ranked AS (SELECT *,row_number() OVER(PARTITION BY state ORDER BY last_seen,id) seq FROM limits WHERE quiet>=threshold) "#)
+    sql.push(r#"INSERT INTO moves SELECT id,state,dest,printf('forget ladder: %s quiet %dd at or past the %dd %s->%s threshold',k,cast(quiet AS INT)+(quiet-cast(quiet AS INT)>0.5 OR (quiet-cast(quiet AS INT)=0.5 AND quiet%2=1)),threshold,state,dest)|| "#)
+    sql.push(r#"CASE WHEN dormant THEN printf(' (window halved by dormancy: %d offers, %d uses)',offers,uses) ELSE '' END "#)
+    sql.push(r#"FROM ranked WHERE seq<=100 ORDER BY last_seen,id; "#)
+    exec_sql(db,sql)
+}
+
+fn life_apply(db: u64) -> bool needs { SQLite } {
+    let expected = scalar(db,"SELECT count(*) FROM moves WHERE prior<>target")
+    if expected < 0 || scalar(db,"SELECT count(*) FROM moves JOIN guarded USING(id)") != 0 { return false }
+    let sql = ""
+    sql.push(r#"UPDATE memory_versions SET system_to=(SELECT stamp FROM clock) WHERE system_to IS NULL AND memory_id IN (SELECT id FROM moves WHERE prior<>target); "#)
+    if !exec_sql(db,sql) || scalar(db,"SELECT changes()") != expected { return false }
+    let statements: Vec<str> = [
+        "UPDATE memories SET state=x.target,updated_at=(SELECT stamp FROM clock) FROM moves x WHERE memories.id=x.id AND memories.state=x.prior AND x.prior<>x.target",
+        "INSERT INTO memory_versions(memory_id,content,confidence,state,valid_from,valid_to,system_from,reason,source_ref) SELECT id,content,confidence,state,valid_from,valid_to,updated_at,why,source_ref FROM memories JOIN moves USING(id) WHERE prior<>target",
+        "INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) SELECT id,prior,target,why,stamp FROM moves,clock WHERE prior<>target"
+    ]
+    for stmt in statements {
+        if !exec_sql(db,stmt) || scalar(db,"SELECT changes()") != expected { return false }
+    }
+    exec_sql(db,"UPDATE memories SET dirty=1,dirty_reason='evidence state changed to '||x.target FROM moves x JOIN memory_dependencies d ON x.id=d.evidence_id WHERE d.active=1 AND memories.id=d.memory_id AND x.target IN ('archived','tombstoned')")
+}
+
+priv fn walk_receipt(db: u64) -> bool needs { SQLite } {
+    if scalar(db,"SELECT count(*) FROM moves") == 0 { return true }
+    let sql = ""
+    sql.push(r#"CREATE TABLE IF NOT EXISTS prune_receipts(receipt_id TEXT PRIMARY KEY,kind TEXT NOT NULL,action TEXT NOT NULL,item_count INTEGER NOT NULL,ids_json TEXT NOT NULL,summary TEXT,created_at TEXT NOT NULL); "#)
+    sql.push(r#"INSERT INTO prune_receipts SELECT lower(hex(randomblob(16))),'forget_ladder','walk',count(*),json_group_array(id), "#)
+    sql.push(r#"(SELECT group_concat(label,', ') FROM (SELECT prior||'->'||target||' '||count(*) label FROM moves GROUP BY prior,target ORDER BY prior,target)),(SELECT stamp FROM clock) FROM (SELECT id FROM moves ORDER BY rowid); "#)
+    exec_sql(db,sql) && scalar(db,"SELECT changes()") == 1
+}
+
+priv fn life_one(db: u64, op: str, uid: str) -> bool needs { SQLite } {
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS suppressions(memory_id TEXT PRIMARY KEY,reason TEXT,until TEXT,created_at TEXT NOT NULL)") { return false }
+    let sql = "INSERT INTO moves SELECT id,state,'active','restore ladder: restored' FROM memories WHERE id=?1 AND state IN ('active','cold','archived','tombstoned','suppressed')"
+    if op == "suppress" {
+        sql = "INSERT INTO moves SELECT id,state,'suppressed','suppressed: user request' FROM memories WHERE id=?1 AND state IN ('active','cold','suppressed')"
+    } else if op == "unsuppress" {
+        sql = "INSERT INTO moves SELECT id,state,'active','suppression lifted' FROM memories WHERE id=?1 AND state='suppressed' AND id IN (SELECT memory_id FROM suppressions)"
+    } else if op != "restore" { return false }
+    if !write_step(db,sql,uid) || scalar(db,"SELECT changes()") != 1 || !life_apply(db) { return false }
+    if op == "suppress" {
+        return write_step(db,"INSERT OR REPLACE INTO suppressions SELECT ?1,'user request',NULL,stamp FROM clock",uid)
+    }
+    if !write_step(db,"DELETE FROM suppressions WHERE memory_id=?1",uid) { return false }
+    op != "restore" || write_step(db,"UPDATE memories SET pinned=1,updated_at=(SELECT stamp FROM clock) WHERE id=?1 AND pinned=0 AND (SELECT count(*) FROM lifecycle_events WHERE memory_id=?1 AND from_state IN ('cold','archived','tombstoned','suppressed') AND to_state='active')>=2",uid)
+}
+
+fn hold_tx(db: u64, op: str, uid: str) -> str needs { SQLite } {
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS legal_holds(memory_id TEXT PRIMARY KEY,reason TEXT NOT NULL,authority TEXT,placed_at TEXT NOT NULL,review_at TEXT,released_at TEXT,released_reason TEXT)") { return "" }
+    if op == "hold" {
+        if !write_step(db,"INSERT INTO legal_holds(memory_id,reason,authority,placed_at) SELECT id,'user request','user',stamp FROM memories,clock WHERE id=?1 ON CONFLICT(memory_id) DO UPDATE SET reason=excluded.reason,authority=excluded.authority,review_at=NULL,released_at=NULL,released_reason=NULL",uid) || scalar(db,"SELECT changes()") != 1 { return "" }
+        if !write_step(db,"UPDATE memories SET pinned=1,updated_at=(SELECT stamp FROM clock) WHERE id=?1",uid) || scalar(db,"SELECT changes()") != 1 { return "" }
+    } else if !write_step(db,"UPDATE legal_holds SET released_at=(SELECT stamp FROM clock),released_reason='released' WHERE memory_id=?1 AND released_at IS NULL",uid) || scalar(db,"SELECT changes()") != 1 { return "" }
+    select_rows(db,"SELECT json_object('held',released_at IS NULL,'pinned',pinned) FROM legal_holds JOIN memories ON memory_id=id WHERE memory_id=?1",uid,true)
+}
+
+priv fn life_tx(db: u64, op: str, uid: str, threshold:f64) -> str needs { SQLite } {
+    if !life_setup(db) { return "" }
+    if (op == "hold" || op == "release") && !uid.is_empty() { return hold_tx(db,op,uid) }
+    if op == "shadow" || op == "consolidate" {
+        if !uid.is_empty() { return "" }
+        return cluster_at(db,op == "shadow",threshold)
+    }
+    if op=="cli-undo" {
+        if select_rows(db,"SELECT 1 FROM consolidation_runs WHERE run_id=?1 AND dry_run=0",uid,true)=="[]" {
+            return select_rows(db,"SELECT json_object('run_id',?1,'restored',0,'error','applied consolidation run not found')",uid,true)
+        }
+        return undo_cluster(db,uid)
+    }
+    if op=="cli-prune" || op=="cli-unprune" { return pruning_cli_tx(db,uid,op=="cli-unprune") }
+    if op == "undo" { return undo_cluster(db,uid) }
+    if op.starts_with("propose-") || op == "prune" || op == "unprune" { return pruning_tx(db,op,uid) }
+    if op == "plan" || op == "walk" {
+        if !uid.is_empty() || !life_plan(db) { return "" }
+        if op == "walk" && (!life_apply(db) || !walk_receipt(db)) { return "" }
+    } else if uid.is_empty() || !life_one(db,op,uid) { return "" }
+    select_rows(db,"SELECT json_object('memory_id',id,'from_state',prior,'to_state',target,'reason',why) FROM moves ORDER BY rowid","",false)
+}
+
+fn lifecycle(path: str, op: str, uid: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    lifecycle_cutoff(path,op,uid,0.78)?
+}
+
+fn lifecycle_cutoff(path:str,op:str,uid:str,threshold:f64) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    if !threshold.is_finite() || threshold<0.0 { return "" }
+    if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() || refused_write("",uid,"") { return "" }
+    let handle: Vec<u64> = [0]
+    let buf = terminated(path)
+    let rc = SQLite.open(buf.view_of(),mut handle.view_of_mut(),DB_WRITE,0)
+    let db = handle[0]
+    if db == 0 { return "" }
+    let result = ""
+    if rc == 0 && exec_sql(db,"PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if op=="merge-entity" || op=="undo-entity" {
+            if life_setup(db) {
+                result = if op=="merge-entity" { apply_entity(db,uid) } else { undo_entity(db,uid) }
+            }
+        } else { result = life_tx(db,op,uid,threshold) }
+        if !result.is_empty() && !exec_sql(db,"COMMIT") { result = "" }
+    }
+    if SQLite.close(db) != 0 { return "" }
+    result
+}

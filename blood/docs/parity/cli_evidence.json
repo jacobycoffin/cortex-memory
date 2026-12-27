@@ -1,0 +1,1277 @@
+{
+  "binary_sha256": "4d139131b2cdc353906321240fb87c53525b6e51e624bd5f180c9d662e16936d",
+  "scope": "Same fixture, command, flag names and return code. Dashboard exits on SIGINT. See individual tests for values and effects. Not release acceptance.",
+  "commands": {
+    "apply-pruning": {
+      "paired": [
+        {
+          "fixture": "pruning_cli",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "apply-reconsolidation": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--confirm-protected"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "apply-schema": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "apply-semantic-consolidation": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "apply-weight-proposal": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--confirm-large-change"
+          ]
+        },
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--confirm-large-change",
+            "--note"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "attention-learning": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "audit": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "auto-judge": {
+      "paired": [
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--apply-consolidation",
+            "--consolidate"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--apply-pruning",
+            "--prune"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--consolidate"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--consolidate",
+            "--quiet"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--link-orphans"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--link-orphans",
+            "--quiet"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--prune"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--prune",
+            "--quiet"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--quiet"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--quiet",
+            "--reconsolidate"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--quiet",
+            "--schemas"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--quiet",
+            "--tune-weights"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--reconsolidate"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--reconsolidate",
+            "--reconsolidation-task-id"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--schemas"
+          ]
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--tune-weights"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "brain-mechanics": {
+      "paired": [
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "mechanics",
+          "exit": 0,
+          "flags": [
+            "--quiet"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "consolidate": {
+      "paired": [
+        {
+          "fixture": "lifecycle",
+          "exit": 0,
+          "flags": [
+            "--apply",
+            "--threshold"
+          ]
+        },
+        {
+          "fixture": "lifecycle",
+          "exit": 0,
+          "flags": [
+            "--threshold"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "context-feedback": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "dashboard": {
+      "paired": [
+        {
+          "fixture": "dashboard_cli",
+          "exit": 0,
+          "flags": [
+            "--no-open",
+            "--port"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "dashboard-password": {
+      "paired": [
+        {
+          "fixture": "password_reset",
+          "exit": 0,
+          "flags": [
+            "--auth-file"
+          ]
+        },
+        {
+          "fixture": "password_reset",
+          "exit": 0,
+          "flags": [
+            "--auth-file",
+            "--username"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "decision-log": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "explain": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "harness-contract": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--tool-name"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "learning-dataset": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--include-text"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--include-text",
+            "--jsonl",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--jsonl",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "maintenance": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--apply"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "neighborhood-report": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "panel": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--color",
+            "--limit",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--color",
+            "--limit",
+            "--task-id",
+            "--width"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--color",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--color",
+            "--task-id",
+            "--width"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--task-id",
+            "--width"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--task-id",
+            "--width"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--width"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "procedures-sync": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--apply"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "proposals": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--json"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--kind"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--action",
+            "--json"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--action",
+            "--json",
+            "--reason"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--apply",
+            "--kind"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--json"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--json",
+            "--kind",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--json",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--json",
+            "--reason"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--kind"
+          ]
+        },
+        {
+          "fixture": "proposal_cli",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "pruning-report": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "quality-report": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "recall-set-health": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "recall-stats": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "reconsolidation-feedback": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--reason"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "reconsolidation-proposals": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "refinery-report": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "refinery-shadow": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "refinery-summary": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "reject-weight-proposal": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--note"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "remember": {
+      "paired": [
+        {
+          "fixture": "cli_remember",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "cli_remember",
+          "exit": 0,
+          "flags": [
+            "--kind"
+          ]
+        },
+        {
+          "fixture": "cli_remember",
+          "exit": 0,
+          "flags": [
+            "--pin"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "reset-weights": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--note"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "review": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "review_cli",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "review_cli",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "review_cli",
+          "exit": 0,
+          "flags": [
+            "--reason"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "rollback-weights": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--reason"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "schema-feedback": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--reason"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "schema-proposals": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "scoring-trend": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--weeks"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "search": {
+      "paired": [
+        {
+          "fixture": "cli_remember",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "history_rank",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "history_rank",
+          "exit": 0,
+          "flags": [
+            "--as-of"
+          ]
+        },
+        {
+          "fixture": "history_rank",
+          "exit": 0,
+          "flags": [
+            "--as-of",
+            "--historical"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--as-of",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--evidence-lookup"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--evidence-lookup",
+            "--include-archived"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--evidence-lookup",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--include-archived"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--include-archived",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "lookup_cli",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "semantic-consolidation-feedback": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": [
+            "--reason"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "semantic-consolidation-report": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "sleep": {
+      "paired": [
+        {
+          "fixture": "sleep_cycle",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "sleep_cycle",
+          "exit": 0,
+          "flags": [
+            "--apply",
+            "--archive-after-days",
+            "--cold-after-days",
+            "--decay-after-days",
+            "--max-episodes",
+            "--min-association-witnesses",
+            "--min-episode-age-hours",
+            "--mode",
+            "--reflection-api-key-env",
+            "--reflection-endpoint",
+            "--reflection-model",
+            "--reflection-token-budget",
+            "--replay-threshold"
+          ]
+        },
+        {
+          "fixture": "sleep_cycle",
+          "exit": 0,
+          "flags": [
+            "--apply",
+            "--min-association-witnesses",
+            "--mode"
+          ]
+        },
+        {
+          "fixture": "sleep_cycle",
+          "exit": 0,
+          "flags": [
+            "--reflection-token-budget"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "sleep-undo": {
+      "paired": [
+        {
+          "fixture": "sleep_cycle",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "stats": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "status": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "traces": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--jsonl",
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--jsonl",
+            "--limit",
+            "--summary",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--jsonl",
+            "--limit",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--summary"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--summary",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--task-id"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--summary"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "undo-consolidation": {
+      "paired": [
+        {
+          "fixture": "lifecycle",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "pruning_cli",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "undo-pruning": {
+      "paired": [
+        {
+          "fixture": "pruning_cli",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "undo-reconsolidation": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "undo-schema": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "undo-semantic-consolidation": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "vault-index": {
+      "paired": [
+        {
+          "fixture": "vault_flags",
+          "exit": 0,
+          "flags": [
+            "--apply",
+            "--max-chars",
+            "--max-file-bytes"
+          ]
+        },
+        {
+          "fixture": "vault_flags",
+          "exit": 0,
+          "flags": [
+            "--max-chars",
+            "--max-file-bytes"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "vault-status": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "views": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 1,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "weight-proposals": {
+      "paired": [
+        {
+          "fixture": "decisions",
+          "exit": 0,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "why": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": []
+        },
+        {
+          "fixture": "console",
+          "exit": 1,
+          "flags": []
+        }
+      ],
+      "unobserved_flags": []
+    },
+    "write-decisions": {
+      "paired": [
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--limit",
+            "--summary"
+          ]
+        },
+        {
+          "fixture": "console",
+          "exit": 0,
+          "flags": [
+            "--summary"
+          ]
+        }
+      ],
+      "unobserved_flags": []
+    }
+  }
+}

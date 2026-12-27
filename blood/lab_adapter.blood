@@ -1,0 +1,80 @@
+namespace cortex
+
+// Offline challenger. Scope is fixed to global approved standalone technical
+// rows. A fact is a typed subject/predicate pair or an independent memory.
+@derive(std.Json)
+struct LabRecord { id:str, body:str, fact:str, since:u64, until:u64, prior:str, visible:u64 }
+
+fn lab_search(db:u64, folder:str, query:str, graph:bool) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs } fails { std.Malformed } {
+    if folder.is_empty() || query.len()>2000 || credential(query) { return "" }
+    let words=query_words(query,true)?
+    if words.is_empty() { return "" }
+    let now=scalar(db,"SELECT unixepoch('now')")
+    if now<=0 { return "" }
+    // Include inactive successors as tombstones. Never embed or return them.
+    let sql="SELECT json_object('id',m.id,'body',m.content,'fact',CASE WHEN trim(coalesce(m.subject,''))<>'' AND trim(coalesce(m.predicate,''))<>'' THEN printf('%s',json_array(m.subject,m.predicate)) ELSE printf('%s',json_array(m.id)) END,"
+    sql.push("'since',unixepoch(coalesce(m.valid_from,m.created_at)),'until',CASE WHEN m.valid_to IS NULL THEN 0 ELSE unixepoch(m.valid_to) END,'prior',coalesce(m.supersedes_id,''),'visible',CASE WHEN ${provider_fence()} THEN 1 ELSE 0 END) FROM memories m WHERE json(m.scope_json)='{}' ORDER BY m.id LIMIT 129")
+    let raw=select_rows(db,sql,"",false)
+    let rows=try { std.json.decode<Vec<LabRecord>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if rows.len()>128 { return "" }
+    let history:Vec<Revision> = []
+    let facts:Vec<u64> = []
+    for i in 0..rows.len() {
+        let row=rows[i]
+        let fact=i+1
+        let prior:u64=0
+        for j in 0..rows.len() {
+            if rows[j].fact==row.fact && j+1<fact { fact=j+1 }
+            if !row.prior.is_empty() && rows[j].id==row.prior { prior=j+1 }
+        }
+        if !row.prior.is_empty() && prior==0 { return "" }
+        if !facts.contains(fact) { facts.push(fact) }
+        history.push(Revision {id:i+1,scope:1,fact,since:row.since,until:row.until,revoked:row.visible==0,replaces:prior})
+    }
+    let allowed:Vec<u64> = []
+    for fact in facts {
+        let decision=resolve_revision(history,1,fact,now.to_u64())
+        if decision.reason=="invalid" { return "" }
+        if decision.id==0 { continue }
+        let row=rows[decision.id-1]
+        if row.body.len()>8192 || refused_write("",row.id,row.body) || protected_class(row.body)!="technical" { continue }
+        allowed.push(decision.id)
+    }
+    let .Some(tok)=Tokenizer.load("$folder/tokenizer.json") else { return "" }
+    if Ort.load(std.bytes.of_str("$folder/model_optimized.onnx"))!=1 { return "" }
+    let .Some(q)=embedding(tok,"Represent this sentence for searching relevant passages: $query") else { return "" }
+    let signals:Vec<Signal> = []
+    let seeds:Vec<Pick> = []
+    for id in allowed {
+        let row=rows[id-1]
+        let .Some(v)=embedding(tok,row.body) else { return "" }
+        let sim:f32=0.0
+        for k in 0..q.len() { sim+=q[k]*v[k] }
+        let semantic:u64=if sim<0.60 { 0 } else { std.num.min(1000,(sim*1000.0).round_ties_even().to_u64()) }
+        let lexical=1000*common(words,query_words(row.body,false)?)/words.len()
+        signals.push(Signal {id,lexical,semantic,graph:0})
+        seeds.push(Pick {id:row.id.clone(),score:(4*lexical+5*semantic).to_f64()/9000.0,cost:0})
+    }
+    if graph && !seeds.is_empty() {
+        let scores=select_rows(db,graph_sql(false,true),std.json.encode(seeds),true)
+        let weights=try { std.json.decode<Vec<GraphWeight>>(scores)? } catch { std.json.Bad { .. } => return "" }
+        for i in 0..signals.len() {
+            for w in weights {
+                if w.id==seeds[i].id { signals[i].graph=(w.score*1000.0).round_ties_even().to_u64() }
+            }
+        }
+    }
+    let choice=fuse_evidence(signals,allowed)
+    if trace_enabled() {
+        let slots:Vec<str> = []
+        for s in signals {
+            let score=(4*s.lexical+5*s.semantic+s.graph)/10
+            let reason=if choice.id==s.id { "selected" } else if choice.id==0 { choice.reason.clone() } else { "lower_rank" }
+            slots.push("{\"slot\":${slots.len()},\"components\":{\"lexical\":${s.lexical},\"semantic\":${s.semantic},\"graph\":${s.graph}},\"score\":$score,\"decision\":\"$reason\",\"reason\":\"$reason\"}")
+        }
+        emit_slots("lab",slots)
+    }
+    let trace=trace_json(choice,false,"unknown")
+    let id=if choice.id==0 { "null" } else { std.json.encode(rows[choice.id-1].id) }
+    "{\"id\":$id,\"trace\":$trace}"
+}

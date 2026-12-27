@@ -1,0 +1,77 @@
+namespace cortex
+
+// Numeric diagnostics only. A streak is not permission to inject guidance.
+fn procedure_report(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let pair=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if pair.len()!=2 || !safe_field(pair[0]) || credential(pair[0]) { return "" }
+    if select_rows(db,"SELECT julianday(?1) IS NOT NULL",pair[1],true)!="[1]" { return "" }
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='procedure_outcomes'")
+    if exists<0 { return "" }
+    let source="SELECT NULL outcome,NULL at WHERE 0"
+    if exists==1 {
+        source="SELECT outcome,at FROM procedure_outcomes WHERE procedure_id=(?1->>0)"
+        if scalar(db,"SELECT count(*) FROM pragma_table_info('procedure_outcomes') WHERE name IN ('procedure_id','at','outcome')")!=3 {
+            return r#"[{"validation":"unreadable","confidence":"unreadable"}]"#
+        }
+    }
+    let sql="WITH runs AS ($source), "
+    sql.push(r#"counts AS (SELECT count(*) n,count(*) FILTER(WHERE outcome='success') wins,count(*) FILTER(WHERE outcome='failure') losses,
+        max(CASE WHEN outcome!='success' THEN at END) last_fail,
+        coalesce(max(0.0,julianday(?1->>1)-max(julianday(at))),0.0) idle FROM runs),
+        aged AS (SELECT *,pow(0.5,idle/45.0) fraction FROM counts),
+        parts AS (SELECT *, (SELECT count(*) FROM runs WHERE outcome='success' AND (last_fail IS NULL OR at>last_fail)) streak,
+        round((wins+1.0)/(wins+losses*1.5+2.0),3) smoothed,round(min(1.0,(wins+losses)/4.0),3) evidence,CASE WHEN fraction*1000-CAST(fraction*1000 AS INT)=0.5 AND CAST(fraction*1000 AS INT)%2=0
+        THEN CAST(fraction*1000 AS INT)/1000.0 ELSE round(fraction,3) END decay FROM aged),
+        scored AS (SELECT *,round(smoothed*evidence*decay,4) score FROM parts)
+        SELECT json_object('successes',wins,'failures',losses,'idle_days',idle,'score',score,
+        'parts',json_object('smoothed_success',smoothed,'evidence',evidence,'decay',decay),
+        'confidence',CASE WHEN wins+losses=0 THEN 'untested' WHEN losses>wins THEN 'suspect' WHEN score>=0.6 THEN 'trusted' WHEN idle>180 THEN 'stale' ELSE 'learning' END,
+        'validation',CASE WHEN n=0 THEN 'unvalidated' WHEN streak>=3 THEN 'offered' ELSE 'withheld' END,'required',3,'streak',streak) FROM scored"#)
+    select_rows(db,sql,arg,true)
+}
+
+// Reconcile existing grades, never infer an outcome from an ungraded use.
+fn procedure_sync(path:str,apply:bool) -> str needs { SQLite, std.os.Libc } {
+    let db=surface_open(path,apply)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,if apply { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if !exec_sql(db,r#"CREATE TEMP TABLE grades AS WITH uses AS (
+        SELECT u.memory_id pid,u.task_id task,u.outcome grade,coalesce(u.resolved_at,u.created_at) moment,
+            row_number() OVER(PARTITION BY u.memory_id,u.task_id ORDER BY (u.outcome IN ('helpful','validated','harmful','corrected')) DESC,u.rowid DESC) pos
+        FROM usage_records u JOIN memories m ON m.id=u.memory_id WHERE u.used=1 AND m.kind='procedure'),
+    joined AS (SELECT pid,task,grade,l.outcome label,moment,l.created_at stamp,
+        CASE WHEN grade IN ('helpful','validated') THEN 'success' WHEN grade IN ('harmful','corrected') THEN 'failure' END recorded,
+        CASE WHEN l.outcome IN ('helpful','validated') THEN 'success' WHEN l.outcome IN ('harmful','corrected') THEN 'failure' END fallback
+        FROM uses LEFT JOIN task_outcome_labels l ON l.task_id=task AND l.active=1 AND l.outcome IN ('helpful','validated','harmful','corrected') WHERE pos=1),
+    anchored AS (SELECT *,trim(iif(recorded IS NULL,stamp,moment)) raw FROM joined WHERE coalesce(recorded,fallback) IS NOT NULL)
+    SELECT pid,task,coalesce(recorded,fallback) outcome,recorded IS NULL from_label,
+        'task '||task||': '||iif(recorded IS NULL,label,grade) note,
+        CASE WHEN length(raw)=10 THEN raw||'T00:00:00' ELSE replace(substr(raw,1,19),' ','T')||
+            CASE WHEN substr(raw,-1)='Z' THEN '+00:00' WHEN substr(raw,-6,1) IN ('+','-') THEN substr(raw,-6) ELSE '' END END at,
+        CASE WHEN recorded<>fallback THEN pid||': conflicting grades for task '||task||' (usage says '||recorded||', dashboard label says '||fallback||')'
+            WHEN raw='' THEN pid||': no timestamp to anchor the run' WHEN julianday(raw) IS NULL THEN pid||': unreadable timestamp '||substr(raw,1,24) END problem,
+        coalesce(recorded<>fallback,0) conflict,0 present FROM anchored;
+        CREATE UNIQUE INDEX unique_grade ON grades(pid,task)"#) { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='procedure_outcomes'")==1 {
+        if !exec_sql(db,"UPDATE grades SET present=EXISTS(SELECT 1 FROM procedure_outcomes p WHERE p.procedure_id=grades.pid AND p.outcome=grades.outcome AND p.at=grades.at)") { return "" }
+    }
+    if apply {
+        if !exec_sql(db,"UPDATE grades SET present=1 WHERE rowid IN (SELECT rid FROM (SELECT rowid rid,row_number() OVER(PARTITION BY pid,outcome,at ORDER BY task) rn FROM grades WHERE problem IS NULL) WHERE rn>1)") { return "" }
+        let expected=scalar(db,"SELECT count(*) FROM grades WHERE problem IS NULL AND NOT present")
+        if expected<0 { return "" }
+        if expected>0 {
+            if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS procedure_outcomes(procedure_id TEXT NOT NULL,outcome TEXT NOT NULL,at TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',PRIMARY KEY(procedure_id,outcome,at));
+                INSERT INTO procedure_outcomes SELECT pid,outcome,at,note FROM grades WHERE problem IS NULL AND NOT present ORDER BY pid,task"#) || scalar(db,"SELECT changes()")!=expected { return "" }
+        }
+    }
+    let sql=r#"SELECT json_object('ok',json('true'),'applied',json(?1),'candidates',count(*) FILTER(WHERE NOT conflict),
+        'already_recorded',count(*) FILTER(WHERE present AND problem IS NULL),'newly_recorded',count(*) FILTER(WHERE NOT present AND problem IS NULL),
+        'from_labels',count(*) FILTER(WHERE NOT present AND problem IS NULL AND from_label),
+        'labels_without_procedure_use',(SELECT count(*) FROM task_outcome_labels l WHERE active=1 AND outcome IN ('helpful','validated','harmful','corrected') AND NOT EXISTS(SELECT 1 FROM usage_records u WHERE u.task_id=l.task_id AND u.used=1)),
+        'skipped',(SELECT json_group_array(problem) FROM (SELECT problem FROM grades WHERE problem IS NOT NULL ORDER BY conflict DESC,pid,task LIMIT 20)),
+        'skipped_total',count(problem)) FROM grades"#
+    let out=one_row(select_rows(db,sql,std.json.encode(apply),true))
+    if out.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    out
+}

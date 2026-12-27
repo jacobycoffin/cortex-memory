@@ -1,0 +1,25 @@
+namespace cortex
+
+// Compare the whole bounded cohort or refuse. Do not silently sample or
+// return a smaller denominator when a restricted root is present.
+fn confirmation_report(db:u64) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let n=scalar(db,"SELECT count(*) FROM memories WHERE state='active'")
+    if n<0 || n>400 { return "" }
+    let raw=select_rows(db,"SELECT json_array(m.id,m.content) FROM memories m WHERE m.state='active' AND ${provider_fence()} ORDER BY m.id","",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if rows.len()!=n.to_u64() { return "" }
+    let corrections:u64=0
+    let verbatim:u64=0
+    let restated:u64=0
+    for row in rows {
+        if row.len()!=2 || credential(row[0]) || credential(row[1]) || protected_class(row[1])!="technical" { return "" }
+        if correction_marker(row[1]) { corrections+=1; continue }
+        let other=other_confirmation(db,row[1],row[0])?
+        if other=="[]" { continue }
+        if other.ends_with("\"reason\":\"near-verbatim restatement\"}]") { verbatim+=1 }
+        else if other.ends_with("\"reason\":\"restated with high containment\"}]") { restated+=1 }
+        else { return "" }
+    }
+    let sql="SELECT json_object('total',count(*),'corroborated',count(*) FILTER(WHERE confirmed_count+validated_count+helpful_count>0),'confirmations',coalesce(sum(confirmed_count),0),'validations',coalesce(sum(validated_count),0),'helpful',coalesce(sum(helpful_count),0),'corrections',$corrections,'verbatim',$verbatim,'restated',$restated) FROM memories WHERE state='active'"
+    select_rows(db,sql,"",false)
+}

@@ -1,0 +1,99 @@
+namespace cortex
+
+// Read the observed selection ledger. Do not infer use from retrieval.
+priv fn panel_clip(db: u64, text: str, limit: u64, clause: bool) -> str needs { SQLite } {
+    let body = text.clone()
+    if clause {
+        body = compact_query(text)
+        let stops: Vec<str> = [". ","; "," — ",", "]
+        for stop in stops {
+            let parts = body.split(stop)
+            if parts.len()>1 && !parts[0].is_empty() && parts[0].len()<=limit { return parts[0].clone() }
+        }
+    }
+    if body.len()<=limit { return body }
+    let end = if clause { limit } else if limit>1 { limit-1 } else { 1 }
+    let raw = select_rows(db,"SELECT json_quote(CASE WHEN length(?1)>$limit THEN substr(?1,1,$end) ELSE ?1 END)",body,true)
+    let lines = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if lines.len()!=1 { return "" }
+    let cut = lines[0]
+    if cut==body { return body }
+    let idx = cut.len()
+    for i in 0..cut.len() { if cut.byte(i)==32 { idx=i } }
+    "${cut_text(cut,0,idx)}…"
+}
+
+// The oracle dims after fitting notes but fits painted memory lines,
+// reserving four characters for the reset. Count Unicode characters in SQLite.
+priv fn panel_line(db:u64, text:str, width:u64, color:bool, mark:str) -> str needs { SQLite } {
+    if !color { return panel_clip(db,text,width,false) }
+    let code=if mark=="✓" { "32" } else if mark=="✗" { "33" } else { "2" }
+    let body=if mark.is_empty() { panel_clip(db,text,width,false) } else { text.clone() }
+    let end=if width>4 { width-4 } else { 1 }
+    let fit=if mark.is_empty() { "line" } else { "CASE WHEN length(line)+4>$width THEN substr(rtrim(line),1,$end) ELSE line END" }
+    let raw=select_rows(db,"SELECT json_quote(($fit)||char(27)||'[0m') FROM (SELECT char(27)||'[${code}m'||?1 AS line)",body,true)
+    let lines=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if lines.len()!=1 { return "" }
+    lines[0].clone()
+}
+
+fn turn_panel(args: Vec<str>) -> str needs { SQLite, std.os.Libc, std.sys.Env } {
+    let limit: u64 = 8
+    let width: u64 = 0
+    let color = false
+    let task = ""
+    let i: u64 = 3
+    while i<args.len() {
+        if args[i]=="--color" { color=true; i+=1; continue }
+        if i+1>=args.len() { return "" }
+        if args[i]=="--limit" { limit=std.num.parse_u64(args[i+1]) ?? return "" }
+        else if args[i]=="--width" { width=std.num.parse_u64(args[i+1]) ?? return "" }
+        else if args[i]=="--task-id" { task=args[i+1].clone() }
+        else { return "" }
+        i+=2
+    }
+    if limit==0 { limit=1 }
+    if width==0 {
+        width=std.num.parse_u64(std.sys.Env.var("COLUMNS") ?? "") ?? 0
+        if width==0 { width=100 }
+        if width<40 { width=40 }
+        if width>200 { width=200 }
+    }
+    if width>1000 || limit>500 { return "" }
+
+    let db = surface_open(args[1],false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") { return "" }
+    let q = "SELECT json_array(task_id,substr(task_id,1,8),coalesce(queries_json->>0,''),coalesce(retrieval_reason,'')) FROM memory_traces WHERE ?1='' OR task_id=?1 ORDER BY created_at DESC LIMIT 1"
+    let raw = select_rows(db,q,task,true)
+    let traces = try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if traces.is_empty() {
+        if task.is_empty() { return "no turn recorded yet" }
+        return "that turn is not recorded"
+    }
+    let tr = traces[0]
+    let cited = "''"
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_receipts'")==1 { cited="coalesce((SELECT cited_ids FROM recall_receipts WHERE turn_id=?1 LIMIT 1),'')" }
+    let ids = "WITH trace AS (SELECT * FROM memory_traces WHERE task_id=?1), choices AS (SELECT 0 src,j.key seq,j.value->>'memory_id' id FROM trace,json_each(candidate_memories_json) j WHERE j.value->>'selected' UNION ALL SELECT 1,j.key,j.value FROM trace,json_each(selected_memory_ids_json) j), picked AS (SELECT id,min(src*1000000+seq) pos FROM choices WHERE id<>'' GROUP BY id ORDER BY pos LIMIT $limit) "
+    let sql = "$ids SELECT json_array(printf('%-10s %.2f  ',substr(m.kind,1,10),m.confidence),m.content,CASE WHEN $cited='' THEN '·' WHEN instr(','||$cited||',',','||m.id||',') THEN '✓' ELSE '✗' END) FROM picked JOIN memories m USING(id) ORDER BY pos"
+    let items = select_rows(db,sql,tr[0],true)
+    let rows = try { std.json.decode<Vec<Vec<str>>>(items)? } catch { std.json.Bad { .. } => return "" }
+    let header = "turn ${tr[1]} — ${rows.len()} injected"
+    if !tr[2].is_empty() { header.push(" · “${panel_clip(db,tr[2],40,true)}”") }
+    let out = panel_clip(db,header,width,false)
+    if !tr[3].is_empty() { out.push("\n${panel_line(db,"  retrieval: ${tr[3]}",width,color,"")}") }
+    let shown:u64=0
+    for row in rows {
+        if shown==8 { break }
+        shown+=1
+        let line = "  ${row[2]} ${row[0]}${panel_clip(db,row[1],70,true)}"
+        out.push("\n${panel_line(db,line,width,color,row[2])}")
+    }
+    if rows.len()>shown {
+        let more=rows.len()-shown
+        out.push("\n${panel_line(db,"  … $more more injected",width,color,"")}")
+    }
+    if rows.is_empty() && select_rows(db,"$ids SELECT count(*) FROM picked",tr[0],true)=="[0]" { out.push("\n${panel_line(db,"  note: this turn injected no memories",width,color,"")}") }
+    out
+}

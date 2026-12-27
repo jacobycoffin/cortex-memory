@@ -1,0 +1,64 @@
+namespace cortex
+
+// Consume supplied event metadata only. No decision-log discovery or transport.
+fn event_counts(db:u64,arg:str) -> str needs { SQLite } {
+    let sql=r#"WITH events AS (SELECT value->>'event' kind,coalesce(nullif(value->>'action',''),'unknown') action,
+        coalesce(nullif(value->>'path',''),'unknown') path,json_array_length(value,'$.links') links,
+        CASE WHEN json_type(value,'$.latency_ms')='integer' THEN value->>'latency_ms' END ms
+        FROM json_each(?1) WHERE type='object'),
+        admissions AS (SELECT * FROM events WHERE kind='admission'),
+        times AS (SELECT ms,row_number() OVER(ORDER BY ms) pos,count(*) OVER() n FROM events WHERE ms IS NOT NULL)
+        SELECT json_object('admissions',(SELECT count(*) FROM admissions),
+            'actions',(SELECT json_group_object(action,n) FROM (SELECT action,count(*) n FROM admissions GROUP BY action)),
+            'paths',(SELECT json_group_object(path,n) FROM (SELECT path,count(*) n FROM admissions GROUP BY path)),
+            'defer_rate',json(printf('%!.17g',coalesce((SELECT avg(action='defer') FROM admissions),0.0))),
+            'guard_overrides',count(*) FILTER(WHERE kind='guard'),'link_judgments',count(*) FILTER(WHERE kind='links'),
+            'links_suggested',coalesce(sum(links) FILTER(WHERE kind='links'),0),'prune_judgments',count(*) FILTER(WHERE kind='prune'),
+            'latency_p50_ms',(SELECT ms FROM times WHERE pos=(n+1)/2)) FROM events
+        HAVING json_type(?1)='array' AND count(*)=json_array_length(?1) AND NOT EXISTS(SELECT 1 FROM admissions
+            WHERE action NOT IN ('unknown','approve','reject','defer') OR path NOT IN ('unknown','builtin_memory_review','auto_memory_review'))"#
+    let result=select_rows(db,sql,arg,true)
+    if result=="[]" { return "" }
+    result
+}
+
+fn quote_counts(db:u64) -> str needs { SQLite } {
+    let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_quotes'")==0 { "SELECT NULL subject_id,NULL subject_kind WHERE 0" } else { "SELECT subject_id,subject_kind FROM memory_quotes" }
+    let sql=r#"WITH totals AS (SELECT count(*) memories FROM memories WHERE state NOT IN ('tombstoned','deleted')),
+        stats AS (SELECT count(*) quotes,count(DISTINCT subject_id) FILTER(WHERE subject_kind='memory') quoted FROM entries)
+        SELECT json_object('quotes',quotes,'memories',memories,'memories_with_quotes',quoted,'coverage',coalesce(round(quoted*1.0/memories,3),0.0)) FROM totals,stats"#
+    select_rows(db,sql.replace("FROM entries","FROM ($source)"),"",false)
+}
+
+priv fn quote_terms(text:str) -> Vec<str> needs { CueRegex } {
+    let stop=" about after also and are because been before being both but can could did does doing for from had has have having here how into its itself just more most not now only other our out over same should some such than that the their them then there these they this those through too under until very was were what when where which while with would you your "
+    let parts=spans_for(text,r#"()([a-zA-Z0-9][a-zA-Z0-9_-]+)"#)
+    let terms:Vec<str>=[]
+    for i in 0..parts.len()/2 {
+        let word=lower_ascii(cut_text(text,parts[i*2],parts[i*2+1]))
+        if word.len()>=3 && !stop.contains(" $word ") && !terms.contains(word) { terms.push(word) }
+    }
+    terms
+}
+
+fn quote_overlap(arg:str) -> str needs { CueRegex } {
+    let fields=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if fields.is_empty() { return "" }
+    for field in fields { if credential(field) { return "" } }
+    let body=quote_terms(fields[0])
+    let quoted=fields.len()>1
+    let evidence:Vec<str>=[]
+    let common=0u64
+    for i in 1..fields.len() {
+        let terms=quote_terms(fields[i])
+        for word in terms {
+            if evidence.contains(word) { continue }
+            evidence.push(word.clone())
+            if body.contains(word) { common+=1 }
+        }
+    }
+    let total=evidence.len()+body.len()-common
+    let overlap=if total==0 { 0.0 } else { std.f64.round(common.to_f64()/total.to_f64()*1000.0)/1000.0 }
+    let drifted=quoted && overlap<0.20
+    "[{\"quoted\":$quoted,\"overlap\":$overlap,\"drifted\":$drifted}]"
+}

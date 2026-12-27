@@ -1,0 +1,10 @@
+remember	garden	plan	Plant basil in April.
+remember	other	plan	Plant basil in a greenhouse.
+recall	garden	-	BASIL?
+correct	garden	plan	Plant basil in May.
+recall	garden	-	April
+recall	garden	-	plant May
+archive	garden	plan	-
+recall	garden	-	basil
+restore	garden	plan	-
+history	garden	plan	-

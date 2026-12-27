@@ -1,0 +1,28 @@
+namespace prefprobe
+
+// Frozen paired replay: 256 users, seven observations/context, 15% flip threshold.
+test "noisy three-cell learning agrees with independent reference counts" {
+    let seed:u64=349
+    let correct:u64=0
+    let wrong:u64=0
+    for a in 0..256 {
+        let rows:Vec<Event> = []
+        for k in 0..3 {
+            let axis=k%2
+            if a%2==1 { axis=k/2 }
+            for j in 1..8 {
+                seed=(seed*48271)%2147483647
+                let v=1+(axis+a/2)%2
+                if seed%100<15 { v=3-v }
+                rows.push(Event {scope:1,task:k+1,episode:k*10+j,rev:1,value:v,explicit:false})
+            }
+        }
+        let result=predict(rows,1,1,4,true)
+        if result!=0 {
+            if result==1+(1+a/2)%2 { correct=correct+1 }
+            else { wrong=wrong+1 }
+        }
+    }
+    assert correct==92
+    assert wrong==0
+}

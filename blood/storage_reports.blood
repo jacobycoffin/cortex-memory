@@ -1,0 +1,75 @@
+namespace cortex
+
+// Return Markdown as one JSON string to the private operator, never write a path.
+// An ineligible row invalidates the export rather than producing a partial backup.
+fn core_export(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let cap=if arg.is_empty() { "20000" } else { arg }
+    if cue(cap,"^-?[0-9]{1,9}$")!=1 { return "" }
+    let members=storage_report(db,"core-members")
+    // The reader holds one SQLite snapshot through validation and rendering.
+    let fields=select_rows(db,"WITH exported(record) AS ($members) SELECT json_array(json_extract(record,'$$.content'),json_extract(record,'$$.kind')) FROM exported","",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(fields)? } catch { std.json.Bad { .. } => return "" }
+    for row in rows {
+        if row.len()!=2 || row[0].is_empty() || row[0]!=compact_query(row[0]) || credential(row[0]) || protected_class(row[0])!="technical" || cue(row[1],"^[a-zA-Z0-9_-]{1,80}$")!=1 { return "" }
+    }
+    let fence=provider_fence()
+    let sql="WITH exported(record) AS ($members), eligible AS (SELECT m.id,m.content,m.kind,m.pinned,m.importance,coalesce(nullif(json_extract(record,'$$.source'),''),'core') source,coalesce(json_extract(record,'$$.verified_at'),'') verified FROM exported JOIN memories m ON m.id=json_extract(record,'$$.id') WHERE $fence "
+    sql.push(r#"AND instr(m.content,'```')=0 AND instr(m.content,char(10))=0 AND instr(m.content,char(13))=0
+        AND instr(m.content,char(0))=0 AND source NOT GLOB '*[^a-zA-Z0-9_. -]*'
+        AND m.id NOT GLOB '*[^a-zA-Z0-9_-]*' AND verified NOT GLOB '*[^0-9TZ:+. -]*'),
+        lines AS (SELECT *, '- ['||substr(id,1,8)||'] '||content||' ['||source||
+            CASE WHEN verified='' THEN '' ELSE ', verified '||substr(verified,1,10) END||']' line FROM eligible),
+        measured AS (SELECT *,sum(length(line)+1) OVER (ORDER BY importance DESC,id)-1 used FROM lines),
+        written AS (SELECT * FROM measured WHERE CAST(?1 AS INTEGER)<=0 OR used<=CAST(?1 AS INTEGER) ORDER BY importance DESC,id LIMIT -1),
+        totals AS (SELECT (SELECT count(*) FROM exported) n,(SELECT count(*) FROM written) k,char(10) nl)
+        SELECT json_object('text','# Core memory backup'||nl||nl||
+          'Human-readable, and restorable: the JSON block at the end is what `load` reads.'||nl||
+          'entries: '||k||' of '||n||nl||'format_version: 1'||nl||nl||
+          coalesce((SELECT group_concat(line||nl,'') FROM written),'')||
+          CASE WHEN k=n THEN '' ELSE '_truncated: '||(n-k)||' entries omitted at max_chars='||CAST(?1 AS INTEGER)||'; re-run with a larger cap_'||nl||nl END||
+          nl||'```json'||nl||json_object('entries', (SELECT json_group_array(json_object('content',content,'id',id,
+             'kind',coalesce(nullif(kind,''),'semantic'),'pinned',json(CASE WHEN pinned THEN 'true' ELSE 'false' END),
+             'source',source,'verified_at',verified)) FROM written),'format_version',1)||nl||'```'||nl)
+          FROM totals WHERE n=(SELECT count(*) FROM eligible)"#)
+    let answer=select_rows(db,sql,cap,true)
+    if answer=="[]" || credential(answer) { return "" }
+    answer
+}
+
+// Operator-only storage projections. Optional side tables never get created by reads.
+fn storage_report(db: u64, op: str) -> str needs { SQLite } {
+    if op == "core-members" {
+        let sql = "WITH candidates AS (SELECT id,content,kind,pinned,importance,coalesce(last_used_at,last_helpful_at) AS verified_at,'pin' AS source FROM memories WHERE state='active' AND pinned=1 "
+        if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='core_members'") == 1 {
+            sql.push("UNION ALL SELECT m.id,m.content,m.kind,m.pinned,m.importance,coalesce(c.last_confirmed_at,m.last_used_at,m.last_helpful_at),coalesce(c.promoted_by,'use') FROM memories m JOIN core_members c ON c.memory_id=m.id WHERE m.state='active' AND m.pinned<>1")
+        }
+        sql.push(") SELECT json_object('id',id,'content',content,'kind',kind,'pinned',pinned,'importance',importance,'verified_at',verified_at,'source',source) FROM candidates ORDER BY importance DESC,id")
+        return sql
+    }
+    if op == "vault-headers" {
+        let sql = "WITH live AS (SELECT * FROM memories WHERE state='active'), candidates AS (SELECT content FROM live WHERE content LIKE 'Vault note:%' ORDER BY created_at DESC LIMIT 5000), "
+        sql.push("parts AS (SELECT CASE WHEN content GLOB 'Vault note:* Path:* Section:*' THEN trim(substr(content,instr(content,' Section:')+9)) END AS rest FROM candidates), ")
+        sql.push("counts AS (SELECT (SELECT count(*) FROM live) AS a,count(*) AS n,count(rest) AS m,count(*) FILTER(WHERE instr(rest,' - ') OR substr(rest,-1)='-') AS d FROM parts) ")
+        sql.push("SELECT json_object('active',a,'with_header',n,'share',coalesce(round(1.0*n/a,4),0.0),'delimited',d,'ambiguous',m-d,'note','an ambiguous header is left alone: guessing where a heading ends mangles a note') FROM counts")
+        return sql
+    }
+    let marks = if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='backfill_marks'") == 1 { "SELECT memory_id,derivation FROM backfill_marks" } else { "SELECT NULL,NULL WHERE 0" }
+    let version = if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='backfill_state'") == 1 { "coalesce((SELECT cast(value AS INTEGER) FROM backfill_state WHERE key='schema_version'),0)" } else { "0" }
+    let missing = if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='memory_volatility'") == 1 { "NOT EXISTS(SELECT 1 FROM memory_volatility v WHERE v.memory_id=memories.id)" } else { "0" }
+    let sql = "WITH marks(memory_id,derivation) AS ($marks), candidates(id,name) AS ("
+    sql.push("SELECT id,'scope' FROM (SELECT id FROM memories WHERE state='active' AND coalesce(scope_json,'') IN ('','{}') LIMIT 500) UNION ALL ")
+    sql.push("SELECT id,'entities' FROM (SELECT id FROM memories WHERE state='active' AND coalesce(entities_json,'') IN ('','[]') LIMIT 500) UNION ALL ")
+    sql.push("SELECT id,'importance' FROM (SELECT id FROM memories WHERE state='active' AND coalesce(importance,0)=0 LIMIT 500) UNION ALL ")
+    sql.push("SELECT id,'volatility' FROM (SELECT id FROM memories WHERE state='active' AND $missing LIMIT 500)), ")
+    sql.push("spec(name,fills,note) AS (VALUES ('scope','scope_json','who/where/when, from the sentence itself'),('entities','entities_json','canonical entity ids, ambiguous names left alone'),('importance','importance','kind-anchored rubric'),('volatility','memory_volatility','durable / seasonal / ephemeral'),('extraction_confidence','confidence','the extractor''s confidence is not recoverable from the stored row')), ")
+    sql.push("plan AS (SELECT *,CASE WHEN name<>'extraction_confidence' THEN (SELECT count(*) FROM candidates c WHERE c.name=spec.name AND NOT EXISTS(SELECT 1 FROM marks WHERE memory_id=c.id AND derivation=c.name)) END AS needs FROM spec) ")
+    sql.push("SELECT json_object('schema_version',$version,'total',sum(needs),'derivations',json_group_array(json_object('name',name,'fills',fills,'note',note,'since',1,'not_derivable',json(CASE WHEN needs IS NULL THEN 'true' ELSE 'false' END),'needs',needs))) FROM plan")
+    sql
+}
+
+fn storage_texts(short: bool) -> str {
+    let text = if short { "coalesce(nullif(a,'' )||CASE WHEN b<>'' AND b<>a THEN char(10)||b ELSE '' END,nullif(b,''),content)" } else { "content" }
+    let sql = "WITH items AS (SELECT m.id,m.content,trim(p.display_title) AS a,trim(p.display_summary) AS b FROM memories m LEFT JOIN memory_presentations p ON p.memory_id=m.id WHERE m.id IN (SELECT value FROM json_each(?1))) "
+    sql.push("SELECT json_group_object(id,$text) FROM items")
+    sql
+}

@@ -1,0 +1,41 @@
+namespace cortex
+
+// Apply a single contradiction penalty per visible endpoint. Re-read the
+// optional epoch in the current transaction: a persistent reader can outlive
+// adoption, new evidence and explicit releases. Do not relax supersession.
+fn edge_gate(db:u64,raw:str) -> str needs { SQLite,CueRegex } {
+    if raw=="[]" || raw.is_empty() { return raw.clone() }
+    let present=scalar(db,"SELECT EXISTS(SELECT 1 FROM edges WHERE relation='contradicts')")
+    if present==0 { return raw.clone() }
+    if present<0 { return "" }
+    let adoption=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='edge_quarantine'")
+    if adoption<0 { return "" }
+    let sql="WITH pool AS (SELECT value->>'id' id FROM json_each(?1)), eligible AS NOT MATERIALIZED (SELECT m.id,m.content FROM memories m WHERE ${provider_fence()}) "
+    sql.push("SELECT json_array(e.src_id,e.dst_id,a.content,b.content) FROM edges e JOIN eligible a ON e.src_id=a.id JOIN eligible b ON e.dst_id=b.id WHERE e.relation='contradicts' AND (e.src_id IN pool OR e.dst_id IN pool)")
+    if adoption==1 {
+        sql.push(r#" AND (NOT EXISTS(SELECT 1 FROM edge_quarantine WHERE key='__epoch__') OR
+            julianday(e.created_at)<(SELECT julianday(adopted_at) FROM edge_quarantine WHERE key='__epoch__') OR
+            EXISTS(SELECT 1 FROM edge_quarantine WHERE key=e.src_id||'|'||e.dst_id||'|'||e.relation AND coalesce(released_at,'')!='') OR
+            (SELECT count(DISTINCT w.evidence_type) FROM edge_evidence w WHERE w.relation=e.relation AND w.evidence_type!='legacy_unattributed'
+                AND ((w.src_id=e.src_id AND w.dst_id=e.dst_id) OR (w.src_id=e.dst_id AND w.dst_id=e.src_id)))>=2)"#)
+    }
+    let evidence=select_rows(db,sql,raw,true)
+    if evidence=="[]" { return raw.clone() }
+    let pairs=try { std.json.decode<Vec<Vec<str>>>(evidence)? } catch { std.json.Bad { .. } => return "" }
+    let ids:Map<str,bool>=Map.new()
+    for row in pairs {
+        if row.len()!=4 || row[2].len()>8192 || row[3].len()>8192 { return "" }
+        if refused_write("",row[0],row[2]) || refused_write("",row[1],row[3]) || protected_class(row[2])!="technical" || protected_class(row[3])!="technical" { continue }
+        ids.insert(row[0].clone(),true); ids.insert(row[1].clone(),true)
+    }
+    let pool=try { std.json.decode<Vec<Candidate>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    for i in 0..pool.len() {
+        if (ids.get(pool[i].id) ?? false) { pool[i].risk=1; pool[i].base-=0.15 }
+    }
+    std.json.encode(pool)
+}
+
+fn quarantine_summary(db:u64) -> str needs { SQLite } {
+    let stamp=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='edge_quarantine'")==0 { "NULL" } else { "(SELECT adopted_at FROM edge_quarantine WHERE key='__epoch__')" }
+    select_rows(db,"WITH epoch AS (SELECT $stamp at),stats AS (SELECT count(*) total,count(*) FILTER(WHERE created_at>=(SELECT at FROM epoch)) n FROM edges) SELECT json_object('adopted_at',coalesce(at,''),'edges',total,'grandfathered',total-n,'quarantined_candidates',n,'witness_bar',2) FROM epoch,stats WHERE at IS NULL OR (julianday(at) IS NOT NULL AND at NOT GLOB '*[^0-9T:.+-]*')","",false)
+}

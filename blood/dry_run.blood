@@ -1,0 +1,50 @@
+namespace cortex
+
+// No session identifier: mirrors the script, never consuming throttle capacity.
+// Reuse the scoped confirmation reader within the caller's read transaction.
+@derive(std.Json)
+struct DryRunInput { text:str, role:str, source:str }
+
+fn dry_projection(db:u64,arg:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let data=try { std.json.decode<DryRunInput>(arg)? } catch { std.json.Bad { .. } => return "" }
+    let text=data.text
+    if text.len()>8192 || text.trim().is_empty() || credential(text) || protected_class(text)!="technical" { return "" }
+    if data.role!="user" && data.role!="assistant" { return "" }
+    let ceiling:f64=match data.source {
+        "USER_EXPLICIT" => 0.92, "USER_STATED" => 0.88,
+        "USER_CORRECTION" => 0.97, "USER_IMPLICIT" => 0.74,
+        "AGENT_PROPOSED" => 0.50, "AGENT_INFERENCE" => 0.55, _ => return ""
+    }
+    let facts=split_turn(text,false)
+    let items="["
+    for fact in extract_turn(text,data.role) {
+        if credential(fact.content) || protected_class(fact.content)!="technical" { return "" }
+        let score=write_rubric(db,std.json.encode(RubricInput { content:fact.content.clone(),kind:fact.kind.clone(),source:data.source.clone(),corroboration:0 }))
+        let rule=if data.source.starts_with("USER_") { "[]" } else { rejection_check(db,fact.content) }
+        if rule.is_empty() { return "" }
+        let existing=if rule=="[]" { confirmation(db,fact.content)? } else { "[]" }
+        if score.is_empty() || existing.is_empty() { return "" }
+        if items.len()>1 { items.push(",") }
+        items.push("[${std.json.encode(fact)},$score,$existing,$rule]")
+    }
+    items.push("]")
+    let anchored=calendar_text(text,"now",false)
+    if anchored.is_empty() { return "" }
+    let params="[${std.json.encode(facts)},$items,${std.json.encode(anchored!=text)},${std.json.encode(data.source)},$ceiling]"
+    let sql=r#"WITH facts AS (SELECT key,value FROM json_each(?1,'$[0]')),
+    candidates AS (SELECT key,value->>'$[0].content' content,value->>'$[0].kind' kind,
+      value->>'$[1][0].importance.importance' importance,min(value->>'$[0].confidence',?1->>4) confidence,
+      value->>'$[2][0].memory_id' mid,value->>'$[3][0].description' refusal FROM json_each(?1,'$[1]')),
+    projections AS (SELECT *,CASE WHEN refusal IS NOT NULL THEN 'rejected_by_rule' WHEN mid IS NULL THEN 'remember' ELSE 'duplicate' END projected,
+      coalesce(refusal,'restates memory '||substr(mid,1,8)) note FROM candidates ORDER BY key),
+    skipped AS (SELECT value FROM facts WHERE NOT EXISTS (SELECT 1 FROM projections WHERE instr(content,facts.value)>0) ORDER BY key),
+    totals AS (SELECT count(*) n,count(mid) d,count(refusal) r,(SELECT count(*) FROM facts) f,(SELECT count(*) FROM skipped) s FROM projections)
+    SELECT json_object('facts',f,'candidates',n,'dropped',s,'anchored',json(?1->2),'source_category',?1->>3,
+      'counts',json((SELECT json_group_object(projected,num) FROM (SELECT projected,count(*) num FROM projections GROUP BY projected))),
+      'items',json((SELECT json_group_array(json_object('content',content,'projected',projected,'kind',kind,'importance',importance,'confidence',confidence,'notes',json(CASE WHEN note IS NULL THEN '[]' ELSE json_array(note) END))) FROM projections)),
+      'skipped',json((SELECT json_group_array(value) FROM skipped)),
+      'render',printf('would remember %d of %d fact(s)',n-d-r,f)||CASE WHEN d>0 THEN printf('; %d duplicate',d) ELSE '' END||CASE WHEN r>0 THEN printf('; %d rejected by rule',r) ELSE '' END||CASE WHEN s>0 THEN printf('; %d below the extraction bar',s) ELSE '' END||
+      coalesce((SELECT group_concat(char(10)||printf('  %-16s %s',projected,substr(content,1,70))||coalesce(' ['||note||']',''),'') FROM projections),'')||
+      coalesce((SELECT group_concat(char(10)||printf('  %-16s %s','skipped',substr(value,1,70)),'') FROM (SELECT value FROM skipped LIMIT 5)),'')) FROM totals"#
+    select_rows(db,sql,params,true)
+}

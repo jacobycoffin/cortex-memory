@@ -1,0 +1,73 @@
+namespace cortex
+
+@derive(std.Json)
+struct CheckTurn { role:str, text:str }
+@derive(std.Json)
+struct CheckFact { contains:str, kind:str }
+@derive(std.Json)
+struct CheckCase { turns:Vec<CheckTurn>, expect:Vec<CheckFact>, forbid:Vec<str> }
+
+fn regression_terms(raw:str) -> Vec<str> {
+    let terms:Vec<str>=[]
+    let text=lower_ascii(raw)
+    let start=0u64
+    for i in 0..text.len()+1 {
+        if i<text.len() {
+            let b=text.byte(i)
+            if (b>=97 && b<=122) || (b>=48 && b<=57) { continue }
+        }
+        if i>start+1 { terms.push(cut_text(text,start,i)) }
+        start=i+1
+    }
+    terms
+}
+
+fn regression_hit(words:Vec<Vec<str>>,kinds:Vec<str>,wanted:str,kind:str) -> bool {
+    let needed=regression_terms(wanted)
+    if needed.is_empty() { return false }
+    for i in 0..words.len() {
+        if !kind.is_empty() && kind!=kinds[i] { continue }
+        let complete=true
+        for term in needed {
+            if !words[i].contains(term) { complete=false; break }
+        }
+        if complete { return true }
+    }
+    false
+}
+
+// Only return numeric evidence in input order, never a forbidden or missing body.
+fn extraction_check(data:str) -> str needs { SQLite,CueRegex } {
+    let cases=try { std.json.decode<Vec<CheckCase>>(data)? } catch { std.json.Bad { .. } => return "" }
+    if cases.is_empty() || cases.len()>256 { return "" }
+    let output="["
+    let failed=0u64
+    for item in cases {
+        if item.turns.len()>32 || item.expect.len()+item.forbid.len()>64 { return "" }
+        let words:Vec<Vec<str>>=[]
+        let kinds:Vec<str>=[]
+        for turn in item.turns {
+            if turn.text.len()>4096 || (turn.role!="user" && turn.role!="assistant") { return "" }
+            let facts=extract_turn(turn.text,turn.role)
+            for fact in facts {
+                words.push(regression_terms(fact.content))
+                kinds.push(fact.kind.clone())
+            }
+        }
+        let missing=0u64
+        let forbidden=0u64
+        for expected in item.expect {
+            if expected.contains.len()>256 { return "" }
+            if !regression_hit(words,kinds,expected.contains,expected.kind) { missing+=1 }
+        }
+        for phrase in item.forbid {
+            if phrase.len()>256 { return "" }
+            if regression_hit(words,kinds,phrase,"") { forbidden+=1 }
+        }
+        if missing+forbidden>0 { failed+=1 }
+        if output.len()>1 { output.push(",") }
+        output.push("{\"extracted\":${words.len()},\"missing\":$missing,\"forbidden\":$forbidden}")
+    }
+    let total=cases.len()
+    "{\"failed\":$failed,\"cases\":$total,\"passed\":${total-failed},\"results\":$output]}"
+}

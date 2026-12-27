@@ -1,0 +1,90 @@
+namespace cortex
+
+// Offline source snapshots only. Never execute modules or follow git configuration.
+struct SourceUnit { path:str, symbols:Vec<str> = [] }
+struct SourceTree { missing:bool=false, units:Vec<SourceUnit>=[] }
+
+priv fn declarations(body:str,repo:bool) -> Option<Vec<str>> needs { CueRegex } {
+    let names:Vec<str>=[]
+    let owner=""
+    let depth:u64=0
+    for raw in body.split("\n") {
+        let line=raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if raw.contains("\t") || raw.contains("\\") || raw.contains("\"\"\"") || raw.contains("'''") { return .None }
+        let indent:u64=0
+        while indent<raw.len() && raw.byte(indent)==32 { indent+=1 }
+        if indent==0 { owner=""; depth=0 }
+        else if !owner.is_empty() && depth==0 { depth=indent }
+        let decl=line.clone()
+        if line.starts_with("async ") { decl=cut_text(line,6,line.len()).trim() }
+        let cls=decl.starts_with("class ")
+        if !cls && !decl.starts_with("def ") { continue }
+        let tail=cut_text(decl,if cls { 6 } else { 4 },decl.len()).trim()
+        let end:u64=0
+        while end<tail.len() && tail.byte(end)!=40 && tail.byte(end)!=58 && tail.byte(end)!=32 { end+=1 }
+        let name=cut_text(tail,0,end)
+        if cue(name,r#"^[a-zA-Z_][a-zA-Z_0-9]*$"#)!=1 || credential(name) || !tail.contains(":") { return .None }
+        if cls && indent==0 { owner=name.clone() }
+        if !repo && indent>0 && (cls || owner.is_empty() || indent!=depth) { continue }
+        let symbol=if repo || indent==0 { name.clone() } else { "$owner.$name" }
+        if !names.contains(symbol) { names.push(symbol) }
+        if names.len()>4096 { return .None }
+    }
+    names.sort_by { a,b => a.cmp(b) }
+    .Some(names)
+}
+
+priv fn symbol_tree(path:str,repo:bool) -> Option<SourceTree> needs { SQLite,CueRegex } {
+    if !path.starts_with("/") || path.ends_with("/") || !safe_field(path) || credential(path) { return .None }
+    let dir=terminated(path)
+    let bytes:Vec<u8>=Vec.filled(4194304,0)
+    let n=SQLite.sources(dir.view_of(),mut bytes.view_of_mut())
+    if n == -2 { return .Some(SourceTree { missing:true }) }
+    if n<0 { return .None }
+    let tree=SourceTree {}
+    let part=std.bytes.Bytes.new()
+    let file=""
+    for i in 0..n.to_u64() {
+        if bytes[i]!=0 { part.push_byte(bytes[i]); continue }
+        let value=part.to_str() ?? return .None
+        if file.is_empty() {
+            if cue(value,r#"^[a-zA-Z0-9_./-]+$"#)!=1 || credential(value) { return .None }
+            file=value.clone()
+        } else {
+            let .Some(names)=declarations(value,repo) else { return .None }
+            tree.units.push(SourceUnit { path:file.clone(),symbols:names })
+            file=""
+        }
+        part=std.bytes.Bytes.new()
+    }
+    tree.units.sort_by { a,b => a.path.replace("/","!").cmp(b.path.replace("/","!")) }
+    .Some(tree)
+}
+
+fn symbol_drift(args:Vec<str>) -> str needs { SQLite,CueRegex } {
+    if args.len()!=3 { return "" }
+    let .Some(repo)=symbol_tree(args[1],true) else { return "" }
+    let .Some(snapshot)=symbol_tree(args[2],false) else { return "" }
+    if repo.missing || snapshot.missing {
+        let left=if snapshot.missing { "False" } else { "True" }
+        let right=if repo.missing { "False" } else { "True" }
+        return "cannot compare: live=$left repo=$right"
+    }
+    let known:Vec<str>=[]
+    for unit in repo.units { for name in unit.symbols { known.push(name.clone()) } }
+    let report=""
+    let total:u64=0
+    let files:u64=0
+    for unit in snapshot.units {
+        let first=true
+        for name in unit.symbols {
+            let parts=name.split(".")
+            if known.contains(parts[parts.len()-1]) { continue }
+            if first { report.push("\n  ${unit.path}"); files+=1; first=false }
+            report.push("\n      $name"); total+=1
+        }
+    }
+    if total==0 { return "no drift: every live symbol exists in the repo" }
+    "DRIFT: $total live symbol(s) the repo does not have, in $files file(s).\nA deploy of the repo version deletes these. Port them into the repo first.\n$report"
+}

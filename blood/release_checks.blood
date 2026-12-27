@@ -1,0 +1,34 @@
+namespace cortex
+
+// Supplied snippets only. Never discover a checkout or echo a flagged value.
+fn public_file_check(arg:str) -> str needs { CueRegex } {
+    let fields=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if fields.len()!=2 { return "" }
+    let path=fields[0].clone()
+    let body=fields[1].clone()
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return "" }
+    let fixture=false
+    for part in path.split("/") {
+        if part.is_empty() || part==".." || part=="." { return "" }
+        if part=="tests" || part=="fixtures" || part=="benchmarks" { fixture=true }
+    }
+    for field in fields { for i in 0..field.len() { if field.byte(i)==0 { return "" } } }
+    let private=cue(path,r#"(^|/)([.]env|TWITTER_LAUNCH_KIT[.]md|dashboard-auth[.]json)$|[.](db|db-shm|db-wal|key|pem|private[.]md|private[.]jsonl)$"#)!=0
+    let home=cue(body,r#"/Users/[a-z0-9._-]+/|/root/[.]hermes(/|\b)"#)!=0
+    let key=cue(body,r#"BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY"#)!=0
+    let token=cue(body,r#"\b(sk-[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9]{20,}|AKIA[A-Z0-9]{16}|xox[baprs]-[a-z0-9-]{20,}|eyJ[a-z0-9_-]{20,}[.][a-z0-9_-]{10,}[.][a-z0-9_-]{10,})\b"#)!=0
+    let history=fixture && cue(compact_query(body),r#"\b(trimmed|copied|taken|extracted|captured|sourced|derived) from (the )?(real|live|private) ((operator|user|agent) )?(memories|memory|corpus|history|conversations?|sessions?)\b"#)!=0
+    if private || home || key || token || history || credential(body) { return "[false]" }
+    "[true]"
+}
+
+fn swap_metrics(db:u64,arg:str) -> str needs { SQLite } {
+    let sql=r#"WITH keys(k) AS (VALUES('hit_at_k'),('mean_recall_at_k'),('mrr')),
+        pairs AS (SELECT k,coalesce((?1->0)->>k,0.0) a,coalesce((?1->1)->>k,0.0) b FROM keys)
+        SELECT json_quote(k) FROM pairs WHERE abs(a-b)>1e-9"#
+    let guard=r#"SELECT 1 WHERE json_array_length(?1)=2 AND json_type(?1,'$[0]')='object' AND json_type(?1,'$[1]')='object'
+        AND NOT EXISTS(SELECT 1 FROM json_each(?1) j JOIN json_each(j.value) m WHERE m.key IN ('hit_at_k','mean_recall_at_k','mrr')
+            AND (m.type NOT IN ('integer','real') OR m.value NOT BETWEEN 0 AND 1))"#
+    if select_rows(db,guard,arg,true)!="[1]" { return "" }
+    select_rows(db,sql,arg,true)
+}

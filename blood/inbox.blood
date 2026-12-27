@@ -1,0 +1,207 @@
+namespace cortex
+
+// Listing never opens a writer. Sleep proposals are not creation proposals.
+fn sleep_inbox(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let json = false
+    let kind = ""
+    let limit: u64 = 20
+    let i: u64 = 3
+    let apply=false
+    let action=""
+    let decision=""
+    let reason=""
+    let ids:Vec<str>=[]
+    while i<args.len() {
+        let arg=args[i]
+        if arg=="--json" { json=true }
+        else if arg=="--kind" && i+1<args.len() { i+=1;kind=args[i].clone() }
+        else if arg=="--limit" && i+1<args.len() { i+=1;limit=std.num.parse_u64(args[i]) ?? 0 }
+        else if arg=="--action" && i+1<args.len() { i+=1;decision=args[i].clone() }
+        else if arg=="--reason" && i+1<args.len() { i+=1;reason=args[i].clone() }
+        else if arg=="--apply" { apply=true }
+        else if arg.starts_with("-") || arg.is_empty() { return "" }
+        else if action.is_empty() { action=arg.clone() }
+        else { ids.push(arg.clone()) }
+        i+=1
+    }
+    if action=="approve" && kind=="edge_downscale" && ids.is_empty() && decision.is_empty() {
+        return bulk_downscale(args[1],apply)
+    }
+    if !action.is_empty() && action!="list" {
+        return decide_inbox(args[1],action,decision,reason,ids,json,kind)
+    }
+    if !ids.is_empty() { return "" }
+    if limit<1 { limit=1 }
+    // Python uses SQLite LIMIT directly. Keep collect_rows byte guards.
+    if limit>9223372036854775807 { return "" }
+    let db = surface_open(args[1],false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    let sql = "WITH items AS (SELECT p.*,substr(coalesce(s.content,''),1,90) a,substr(coalesce(d.content,''),1,90) b FROM sleep_proposals p LEFT JOIN memories s ON s.id=p.src_id LEFT JOIN memories d ON d.id=p.dst_id WHERE p.status='proposed' AND (?1='' OR p.kind=?1) ORDER BY p.created_at DESC,p.score DESC LIMIT $limit) "
+    if json {
+        sql.push("SELECT json_object('schema_version',1,'count',count(*),'proposals',json_group_array(json_object('proposal_id',proposal_id,'kind',kind,'score',score,'evidence_count',evidence_count,'rationale',rationale,'created_at',created_at,'src',json_object('id',src_id,'text',a),'dst',json_object('id',dst_id,'text',b)))) FROM items")
+        return one_row(select_rows(db,sql,kind,true))
+    }
+    sql.push("SELECT json_quote(printf('  %s  %-24s score %.2f',substr(proposal_id,1,8),kind,score)||char(10)||'      '||substr(trim(rationale),1,150)||CASE WHEN a='' THEN '' ELSE char(10)||'      a: '||substr(a,1,70) END||CASE WHEN b='' THEN '' ELSE char(10)||'      b: '||substr(b,1,70) END) FROM items")
+    let raw = select_rows(db,sql,kind,true)
+    let lines = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if lines.is_empty() {
+        if kind.is_empty() { return "Nothing is waiting for review." }
+        return "Nothing of kind '$kind' is waiting for review."
+    }
+    let out = "${lines.len()} proposal(s) waiting"
+    if !kind.is_empty() { out.push(" of kind $kind") }
+    out.push(":")
+    for line in lines { out.push("\n$line") }
+    out.push("\n\n  approve: cortex-memory proposals approve <id>\n  skip:    cortex-memory proposals skip <id>")
+    out
+}
+
+// Claim the whole explicit selection before applying effects. Do not resolve
+// subsequent prefixes against a queue changed by earlier decisions.
+priv fn decide_inbox(path:str,action:str,choice:str,note:str,ids:Vec<str>,json:bool,kind:str) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    if ids.is_empty() || ids.len()>1000 || !kind.is_empty() { return "" }
+    for id in ids { if !safe_field(id) || credential(id) || id.is_empty() { return "" } }
+    if !note.is_empty() && (!safe_field(note) || credential(note) || note.len()>1000) { return "" }
+    let db=surface_open(path,true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if action=="undo" && ids.len()==1 { return undo_inbox(db,ids[0]) }
+    let moving=action=="approve" && (choice=="archive" || choice=="trash" || choice=="quarantine")
+    let linking=action=="approve" && choice.is_empty()
+    if action!="skip" && !(action=="approve" && choice=="keep") && !moving && !linking { return "" }
+    if !life_setup(db) { return "" }
+    let input="[${std.json.encode(ids)},${std.json.encode(note)},${std.json.encode(action)},${std.json.encode(choice)}]"
+    let sql="CREATE TEMP TABLE selection AS SELECT j.key pos,${storage_uuid()} rid,p.*,"
+    sql.push(r#"(SELECT stamp FROM clock) stamp, trim(?1->>1) note,
+        iif(p.kind='consolidation',p.dst_id,p.src_id) subject_id,
+        CASE WHEN ?1->>2='approve' THEN CASE ?1->>3 WHEN 'archive' THEN 'archived' WHEN 'trash' THEN 'tombstoned' WHEN 'quarantine' THEN 'quarantine' END END target,
+        CASE WHEN p.kind IN ('association','association_reinforcement','edge_downscale') AND ?1->>2='skip' THEN 'deny'
+             WHEN p.kind IN ('association','association_reinforcement','edge_downscale') AND ?1->>2='approve' AND ?1->>3='' THEN 'approve'
+             WHEN p.kind IN ('lifecycle','dependency_repair','context_review','consolidation') AND (?1->>2='skip' OR ?1->>3<>'') THEN iif(?1->>2='approve',?1->>3,'keep') END decision,
+        p.kind IN ('lifecycle','dependency_repair','context_review') AND (?1->>2='skip' OR ?1->>3='keep') protect
+        FROM json_each(?1->0) j JOIN sleep_proposals p ON instr(p.proposal_id,j.value)=1 AND p.status='proposed'"#)
+    if !write_step(db,sql,input) || scalar(db,"SELECT count(*) FROM selection")!=ids.len().to_i32() { return "" }
+    if !exec_sql(db,"CREATE UNIQUE INDEX distinct_pos ON selection(pos); CREATE UNIQUE INDEX distinct_id ON selection(proposal_id)") { return "" }
+    if scalar(db,r#"SELECT count(*) FROM selection WHERE decision IS NULL OR (protect AND (src_id IS NULL OR dst_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM memories m WHERE m.id=selection.src_id)))"#)!=0 { return "" }
+    if !exec_sql(db,r#"CREATE UNIQUE INDEX distinct_protection ON selection(src_id) WHERE protect;
+        INSERT INTO operator_review_decisions(review_id,item_type,item_key,proposal_id,src_id,dst_id,action,reason_code,reason_text,prior_json,effect_json,learning_signal_json,decision_scope,actor,created_at)
+        SELECT rid,'proposal','proposal:'||proposal_id,proposal_id,src_id,dst_id,decision,substr(coalesce(nullif(note,''),'cli_review'),1,80),nullif(note,''),
+        json_object('proposal_status',status,'memories',(SELECT json_group_object(id,json_object('state',state,'protected',CASE WHEN EXISTS(SELECT 1 FROM selection prev WHERE prev.pos<s.pos AND prev.protect AND prev.src_id=memories.id) THEN 1 ELSE protected END,'source_category',source_category,'confidence',confidence,'trust',trust,'dirty',dirty)) FROM memories WHERE id IN (s.src_id,s.dst_id))),
+        CASE WHEN target IS NOT NULL THEN json_object('proposal_kind',kind,'state_changes',json_object(subject_id,target)) WHEN protect THEN json_object('proposal_kind',kind,'protected',json_array(src_id)) ELSE json_object('proposal_kind',kind) END,
+        json_object('proposal_kind',kind,'action',decision,'reason_code',substr(coalesce(nullif(note,''),'cli_review'),1,80),'decision_scope','item_only'),'item_only','cli-operator',stamp FROM selection s ORDER BY pos;"#) || scalar(db,"SELECT changes()")!=ids.len().to_i32() { return "" }
+    if linking {
+        let scale=scalar(db,"SELECT count(*) FROM selection WHERE kind='edge_downscale'")
+        if scale<0 { return "" }
+        if scale>0 {
+            if scale!=ids.len().to_i32() || !downscale_selection(db,scale) { return "" }
+        } else if !link_inbox(db,ids.len().to_i32()) { return "" }
+    }
+    if moving {
+        if !exec_sql(db,r#"INSERT INTO moves
+            SELECT m.id,m.state,s.target,'operator review: '||substr(coalesce(nullif(s.note,''),'cli_review'),1,80)
+            FROM selection s JOIN memories m ON m.id=s.subject_id
+            WHERE m.state IN ('active','cold') AND m.protected=0 AND m.pinned=0
+            AND ((s.kind IN ('lifecycle','dependency_repair','context_review') AND s.dst_id IS NULL)
+                OR (s.kind='consolidation' AND s.decision IN ('archive','trash') AND s.src_id IS NOT NULL AND s.src_id<>s.dst_id))"#) || scalar(db,"SELECT changes()")!=ids.len().to_i32() { return "" }
+        if !life_apply(db) || !exec_sql(db,r#"UPDATE memories SET dirty=1,dirty_reason='operator review moved evidence to '||x.target FROM moves x JOIN memory_dependencies d ON x.id=d.evidence_id WHERE d.active=1 AND memories.id=d.memory_id"#) { return "" }
+    }
+    if !exec_sql(db,r#"UPDATE memories SET protected=1,updated_at=s.stamp FROM selection s WHERE s.protect AND memories.id=s.src_id"#) || scalar(db,"SELECT changes()")!=scalar(db,"SELECT count(*) FROM selection WHERE protect") { return "" }
+    if !exec_sql(db,"UPDATE sleep_proposals SET status=iif(s.target IS NULL AND s.decision<>'approve','operator_denied','operator_approved') FROM selection s WHERE sleep_proposals.status='proposed' AND sleep_proposals.proposal_id=s.proposal_id") || scalar(db,"SELECT changes()")!=ids.len().to_i32() { return "" }
+    if linking && scalar(db,"SELECT count(*) FROM selection WHERE kind='edge_downscale'")>0 && scalar(db,"SELECT count(*) FROM scales s JOIN edges e USING(src_id,dst_id,relation) WHERE e.weight=s.target")!=ids.len().to_i32() { return "" }
+    let output=""
+    if json {
+        output=one_row(select_rows(db,r#"SELECT json_object('schema_version',1,'decided',json_group_array(json_object('proposal_id',proposal_id,'kind',kind,'decision',decision,'review_id',rid))) FROM (SELECT * FROM selection ORDER BY pos)"#,"",false))
+    } else {
+        let raw=select_rows(db,r#"SELECT json_quote(group_concat(printf('  %s  %-24s -> %s',substr(proposal_id,1,8),kind,decision),char(10))) FROM (SELECT * FROM selection ORDER BY pos)"#,"",false)
+        output=try { std.json.decode<str>(one_row(raw))? } catch { std.json.Bad { .. } => return "" }
+        output.push("\n\n  undo with: cortex-memory proposals undo <review_id>")
+    }
+    if output.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    output
+}
+
+// Restore only the bit changed here, not a stale snapshot of the entire row.
+priv fn undo_inbox(db:u64,id:str) -> str needs { SQLite } {
+    if !write_step(db,r#"CREATE TEMP TABLE reversal AS SELECT d.*,p.kind,p.details_json,d.rowid ordinal,
+        json_extract(d.prior_json,'$.memories') prior_memories
+        FROM operator_review_decisions d JOIN sleep_proposals p USING(proposal_id)
+        WHERE review_id=?1 AND reversed_at IS NULL AND item_type='proposal' AND actor='cli-operator' AND decision_scope='item_only'
+        AND p.status=iif(d.action IN ('approve','archive','trash','quarantine'),'operator_approved','operator_denied') AND p.src_id IS d.src_id AND p.dst_id IS d.dst_id AND p.kind=d.effect_json->>'proposal_kind'
+        AND ((d.action='approve' AND p.kind IN ('association','association_reinforcement')) OR (d.action IN ('archive','trash','quarantine') AND p.kind IN ('lifecycle','dependency_repair','context_review','consolidation')) OR (d.action='approve' AND p.kind='edge_downscale' AND d.prior_json->'edge'->>'src_id'=p.src_id AND d.prior_json->'edge'->>'dst_id'=p.dst_id) OR (d.action='deny' AND p.kind IN ('association','association_reinforcement','edge_downscale')) OR
+             (d.action='keep' AND p.kind IN ('lifecycle','dependency_repair','context_review','consolidation')))"#,id) { return "" }
+    if scalar(db,"SELECT count(*) FROM reversal")!=1 { return "false" }
+    if scalar(db,"SELECT count(*) FROM reversal WHERE action IN ('archive','trash','quarantine')")==1 {
+        if !life_setup(db) || !exec_sql(db,r#"INSERT INTO moves
+            SELECT m.id,m.state,j.value->>'state','review undo by cli-operator'
+            FROM reversal r,json_each(r.prior_memories) j JOIN memories m ON m.id=j.key
+            JOIN memory_versions v ON m.id=v.memory_id AND v.system_to IS NULL
+            WHERE m.id=iif(r.kind='consolidation',r.dst_id,r.src_id)
+              AND m.state=CASE r.action WHEN 'archive' THEN 'archived' WHEN 'trash' THEN 'tombstoned' ELSE 'quarantine' END
+              AND m.state=(SELECT value FROM json_each(r.effect_json->'state_changes') WHERE key=m.id)
+              AND m.pinned=0 AND m.protected=0 AND j.value->>'state' IN ('active','cold')
+              AND m.updated_at=r.created_at AND v.system_from=r.created_at AND v.content=m.content AND v.state=m.state"#) || scalar(db,"SELECT changes()")!=1 || !life_apply(db) { return "false" }
+    }
+    if scalar(db,"SELECT count(*) FROM reversal WHERE action='keep' AND kind IN ('lifecycle','dependency_repair','context_review')")==1 {
+        if !exec_sql(db,r#"UPDATE memories SET protected=j.value->>'protected',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            FROM reversal r,json_each(r.prior_memories) j WHERE memories.id=r.src_id AND j.key=memories.id AND r.dst_id IS NULL
+            AND memories.protected=1 AND memories.updated_at=r.created_at AND memories.state=j.value->>'state' AND j.value->>'protected' IN (0,1)"#) || scalar(db,"SELECT changes()")!=1 { return "false" }
+    }
+    if scalar(db,"SELECT count(*) FROM reversal WHERE action='approve' AND kind IN ('association','association_reinforcement')")==1 && !unlink_inbox(db) { return "false" }
+    if scalar(db,"SELECT count(*) FROM reversal WHERE action='approve' AND kind='edge_downscale'")==1 {
+        if !exec_sql(db,r#"UPDATE edges SET weight=r.prior_json->'edge'->>'weight' FROM reversal r
+            WHERE edges.src_id=r.src_id AND edges.dst_id=r.dst_id AND edges.relation=r.effect_json->'edge'->>'relation'
+              AND edges.weight=r.details_json->>'next_weight' AND edges.relation=r.prior_json->'edge'->>'relation' AND edges.relation=coalesce(nullif(r.details_json->>'relation',''),'related')
+              AND edges.evidence_count=r.prior_json->'edge'->>'evidence_count' AND edges.created_at=r.prior_json->'edge'->>'created_at'
+              AND edges.last_reinforced_at=r.prior_json->'edge'->>'last_reinforced_at' AND r.prior_json->'edge'->>'weight' BETWEEN edges.weight AND 1
+              AND NOT EXISTS(SELECT 1 FROM operator_review_decisions d WHERE d.rowid>r.ordinal AND d.reversed_at IS NULL AND d.src_id=r.src_id AND d.dst_id=r.dst_id AND d.effect_json->'edge'->>'relation'=edges.relation)"#) || scalar(db,"SELECT changes()")!=1 { return "false" }
+    }
+    if !exec_sql(db,"UPDATE sleep_proposals SET status='proposed' WHERE proposal_id IN (SELECT proposal_id FROM reversal) AND status IN ('operator_denied','operator_approved')") || scalar(db,"SELECT changes()")!=1 { return "" }
+    if !write_step(db,"UPDATE operator_review_decisions SET reversed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE review_id=?1 AND reversed_at IS NULL",id) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+    "true"
+}
+
+// Only uniform absolute edge downscales are batchable. Never trust the
+// proposal's prior_weight instead of the current edge, including on undo.
+priv fn bulk_downscale(path:str,apply:bool) -> str needs { SQLite,std.os.Libc } {
+    let db=surface_open(path,apply)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,if apply { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let total=scalar(db,"SELECT count(*) FROM sleep_proposals WHERE status='proposed' AND kind='edge_downscale'")
+    if total==0 { return "Nothing of kind edge_downscale is waiting." }
+    if total<0 { return "" }
+    let sql="CREATE TEMP TABLE batch_edges AS SELECT ${storage_uuid()} rid,"
+    sql.push(r#"p.proposal_id,p.src_id,p.dst_id,e.relation,e.weight,e.evidence_count,e.created_at,e.last_reinforced_at,
+        p.details_json->>'next_weight' target, p.details_json->>'prior_weight' prior,
+        row_number() OVER(PARTITION BY e.src_id,e.dst_id,e.relation ORDER BY p.created_at,p.rowid) seq
+        FROM sleep_proposals p JOIN edges e ON e.src_id=p.src_id AND e.dst_id=p.dst_id AND e.relation=coalesce(nullif(p.details_json->>'relation',''),'related')
+        WHERE p.status='proposed' AND p.kind='edge_downscale' AND json_type(p.details_json,'$.next_weight') IN ('integer','real')
+        AND json_type(p.details_json,'$.prior_weight') IN ('integer','real') AND prior=e.weight AND target>0 AND target<=e.weight AND e.weight<=1
+        ORDER BY p.created_at,p.rowid"#)
+    if !exec_sql(db,sql) || scalar(db,"SELECT count(*) FROM batch_edges")!=total || scalar(db,"SELECT count(DISTINCT target) FROM batch_edges")!=1 { return "" }
+    let count=scalar(db,"SELECT count(*) FROM batch_edges WHERE seq=1")
+    let duplicates=total-count
+    let label=one_row(select_rows(db,r#"SELECT json_quote(printf('%g',target)||' (currently '||(SELECT group_concat(w,', ') FROM (SELECT DISTINCT cast(prior AS TEXT) w FROM batch_edges ORDER BY w))||')') FROM batch_edges LIMIT 1"#,"",false))
+    let weight=try { std.json.decode<str>(label)? } catch { std.json.Bad { .. } => return "" }
+    let result="$total edge_downscale proposal(s) over $count distinct connection(s)\n  every one sets its connection weight to $weight"
+    if duplicates>0 { result.push("\n  $duplicates row(s) repeat a connection with the same target; applying is idempotent") }
+    if !apply {
+        result.push("\n\n[preview] nothing written. Re-run with --apply to approve these.")
+        return result
+    }
+    if !exec_sql(db,r#"INSERT INTO operator_review_decisions(review_id,item_type,item_key,proposal_id,src_id,dst_id,action,reason_code,reason_text,prior_json,effect_json,learning_signal_json,decision_scope,actor,created_at)
+        SELECT rid,'proposal','proposal:'||proposal_id,proposal_id,src_id,dst_id,'approve','bulk_kind_approve',printf('bulk approve: every connection set to weight %g',target),
+        json_object('proposal_status','proposed','memories',(SELECT json_group_object(id,json_object('state',state,'protected',protected,'source_category',source_category,'confidence',confidence,'trust',trust,'dirty',dirty)) FROM memories WHERE id IN (b.src_id,b.dst_id)),
+            'edge',json_object('src_id',src_id,'dst_id',dst_id,'relation',relation,'weight',iif(seq=1,weight,target),'evidence_count',evidence_count,'created_at',created_at,'last_reinforced_at',last_reinforced_at)),
+        json_object('proposal_kind','edge_downscale','edge',json_object('src_id',src_id,'dst_id',dst_id,'relation',relation)),
+        json_object('proposal_kind','edge_downscale','action','approve','reason_code','bulk_kind_approve','decision_scope','item_only'),'item_only','cli-operator',strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM batch_edges b ORDER BY rowid"#) || scalar(db,"SELECT changes()")!=total { return "" }
+    if !exec_sql(db,r#"UPDATE edges SET weight=b.target FROM batch_edges b WHERE b.seq=1 AND edges.src_id=b.src_id AND edges.dst_id=b.dst_id AND edges.relation=b.relation AND edges.weight=b.prior"#) || scalar(db,"SELECT changes()")!=count { return "" }
+    if !exec_sql(db,"UPDATE sleep_proposals SET status='operator_approved' WHERE status='proposed' AND proposal_id IN (SELECT proposal_id FROM batch_edges)") || scalar(db,"SELECT changes()")!=total { return "" }
+    let target=one_row(select_rows(db,"SELECT printf('%g',target) FROM batch_edges LIMIT 1","",false))
+    if target.is_empty() || scalar(db,r#"SELECT count(*) FROM batch_edges b JOIN edges e USING(src_id,dst_id,relation) JOIN sleep_proposals p USING(proposal_id) JOIN operator_review_decisions d ON d.review_id=b.rid WHERE e.weight=b.target AND p.status='operator_approved'"#)!=total || !exec_sql(db,"COMMIT") { return "" }
+    result.push("\n\napproved: $total of $total\nverified: $count connection(s) now read weight ")
+    result.push(target)
+    result
+}

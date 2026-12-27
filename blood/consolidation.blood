@@ -1,0 +1,78 @@
+namespace cortex
+
+// v34 memory_features stores the reference semantic_features(content) vector.
+// Limit the bucket keys (not the similarity vectors) to the first 32 features.
+priv fn cluster_candidates(db: u64) -> bool needs { SQLite } {
+    let sql = ""
+    sql.push(r#"CREATE TEMP TABLE ranked AS SELECT id,kind,context_mode,scope_json,preconditions_json,applicable_systems_json,applicable_versions_json, "#)
+    sql.push(r#"subject,predicate,object_value,state,pinned,protected FROM memories WHERE state IN ('active','cold') "#)
+    sql.push(r#"ORDER BY pinned DESC,protected DESC,validated_count+confirmed_count+success_count DESC,confidence*trust DESC,importance DESC,created_at ASC LIMIT 2500; "#)
+    sql.push(r#"CREATE TEMP TABLE pool AS WITH vectors AS (SELECT memory_id,feature,weight,row_number() OVER(PARTITION BY memory_id ORDER BY weight DESC,feature) r FROM memory_features JOIN ranked ON id=memory_id), "#)
+    sql.push(r#"keys AS (SELECT *,CASE WHEN feature GLOB 'tok:*' AND substr(feature,5) GLOB '*[./:@]*' THEN 1 WHEN feature GLOB 'concept:*' THEN 2 WHEN feature GLOB 'tok:*' THEN 3 END priority FROM vectors WHERE r<=32), "#)
+    sql.push(r#"ordered AS (SELECT *,row_number() OVER(PARTITION BY memory_id ORDER BY priority,feature) n FROM keys WHERE priority IS NOT NULL), "#)
+    sql.push(r#"labels AS (SELECT memory_id,max(CASE WHEN n=1 THEN feature END) a,max(CASE WHEN n=2 THEN feature END) b,min(priority) p,max(priority) q FROM ordered WHERE n<=2 GROUP BY memory_id), "#)
+    sql.push(r#"totals AS (SELECT memory_id,sum(weight) mass FROM vectors GROUP BY memory_id) "#)
+    sql.push(r#"SELECT m.rowid seq,m.id,m.state,m.pinned OR m.protected AS fixed,mass, "#)
+    sql.push(r#"json_array(kind,coalesce(nullif(context_mode,''),'standalone'),coalesce(nullif(scope_json,''),'{}'),coalesce(nullif(preconditions_json,''),'{}'), "#)
+    sql.push(r#"coalesce(nullif(applicable_systems_json,''),'[]'),coalesce(nullif(applicable_versions_json,''),'[]'), "#)
+    sql.push(r#"CASE WHEN length(subject)>0 AND length(predicate)>0 AND object_value IS NOT NULL THEN json_array('claim',lower(subject),lower(predicate),lower(object_value)) "#)
+    sql.push(r#"ELSE json_array('text',a,CASE WHEN p=q AND p<>1 THEN b END) END) bucket "#)
+    sql.push(r#"FROM ranked m JOIN totals t ON t.memory_id=m.id LEFT JOIN labels l ON l.memory_id=m.id WHERE NOT EXISTS(SELECT 1 FROM guarded g WHERE g.id=m.id); "#)
+    sql.push(r#"CREATE INDEX pool_bucket ON pool(bucket,seq); "#)
+    sql.push(r#"CREATE TEMP TABLE pairs AS SELECT a.seq,a.id canonical,b.id member,b.state prior, "#)
+    sql.push(r#"min(1.0,sum(min(f.weight,g.weight))/max(1.0,min(a.mass,b.mass))) similarity,b.seq pos "#)
+    sql.push(r#"FROM pool a JOIN pool b ON a.bucket=b.bucket AND a.seq<b.seq AND b.fixed=0 "#)
+    sql.push(r#"JOIN memory_features f ON f.memory_id=a.id JOIN memory_features g ON g.memory_id=b.id AND g.feature=f.feature "#)
+    sql.push(r#"GROUP BY a.seq,b.seq HAVING similarity>=(SELECT cutoff FROM cluster_policy); "#)
+    sql.push(r#"CREATE INDEX pairs_seq ON pairs(seq); "#)
+    sql.push(r#"CREATE TEMP TABLE chosen(seq INTEGER,canonical TEXT,member TEXT PRIMARY KEY,prior TEXT,similarity REAL,pos INTEGER); "#)
+    if !exec_sql(db,sql) { return false }
+    // A claimed member cannot itself become the next canonical.
+    while true {
+        let n = scalar(db,"SELECT coalesce(min(seq),0) FROM pairs")
+        if n == 0 { return true }
+        if n < 0 || !exec_sql(db,"INSERT OR IGNORE INTO chosen SELECT * FROM pairs WHERE seq=$n AND canonical NOT IN (SELECT member FROM chosen); DELETE FROM pairs WHERE seq=$n") { return false }
+    }
+    false
+}
+
+fn cluster_tx(db: u64, shadow: bool) -> str needs { SQLite } {
+    cluster_at(db,shadow,0.78)
+}
+
+priv fn cluster_at(db:u64,shadow:bool,threshold:f64) -> str needs { SQLite } {
+    if !exec_sql(db,"CREATE TEMP TABLE cluster_policy(cutoff REAL NOT NULL)") ||
+       !write_step(db,"INSERT INTO cluster_policy VALUES(?1)",std.json.encode(threshold)) ||
+       !cluster_candidates(db) { return "" }
+    let flag = if shadow { "1" } else { "0" }
+    let sql = "CREATE TEMP TABLE job AS SELECT ${storage_uuid()} run_id,$flag dry_run; "
+    sql.push(r#"INSERT INTO consolidation_runs SELECT run_id,dry_run,(SELECT count(DISTINCT canonical) FROM chosen),(SELECT count(*) FROM chosen), "#)
+    sql.push(r#"(SELECT json_group_array(json_object('canonical_id',canonical,'members',json(members))) FROM "#)
+    sql.push(r#"(SELECT canonical,json_group_array(json_object('memory_id',member,'similarity',round(similarity,6),'prior_state',prior)) members FROM "#)
+    sql.push(r#"(SELECT * FROM chosen ORDER BY seq,pos) GROUP BY seq ORDER BY seq)),stamp FROM job,clock; "#)
+    sql.push(r#"INSERT INTO consolidation_members SELECT run_id,canonical,member,round(similarity,6),prior FROM job,chosen ORDER BY seq,pos; "#)
+    if !exec_sql(db,sql) { return "" }
+    if !shadow {
+        let effects = "INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,source_ref,metadata_json,created_at) SELECT ${storage_uuid()},"
+    effects.push(r#"canonical,member,'consolidates','consolidation_similarity',run_id||':'||canonical||':'||member, "#)
+    effects.push(r#"printf('A reversible consolidation review measured %.0f%% feature similarity and selected the first memory as canonical.',100*similarity), "#)
+    effects.push(r#"'consolidation:'||run_id,json_object('run_id',run_id,'similarity',round(similarity,6)),stamp FROM chosen,job,clock; "#)
+    effects.push(r#"INSERT INTO edges(src_id,dst_id,relation,weight,evidence_count,created_at,last_reinforced_at) "#)
+    effects.push(r#"SELECT canonical,member,'consolidates',round(similarity,6),1,stamp,stamp FROM chosen,clock WHERE true "#)
+    effects.push(r#"ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET weight=min(1.0,weight+excluded.weight),evidence_count=evidence_count+1,last_reinforced_at=excluded.last_reinforced_at; "#)
+    effects.push(r#"INSERT INTO moves SELECT member,prior,'cold','reversible consolidation into '||substr(canonical,1,8) FROM chosen ORDER BY seq,pos; "#)
+        if !exec_sql(db,effects) || !life_apply(db) { return "" }
+    }
+    select_rows(db,"SELECT json_object('run_id',run_id,'dry_run',json(CASE dry_run WHEN 1 THEN 'true' ELSE 'false' END),'cluster_count',cluster_count,'member_count',member_count,'clusters',json(details)) FROM consolidation_runs JOIN job USING(run_id,dry_run)","",false)
+}
+
+fn undo_cluster(db: u64, uid: str) -> str needs { SQLite } {
+    if select_rows(db,"SELECT 1 FROM consolidation_runs WHERE run_id=?1 AND dry_run=0",uid,true) != "[1]" { return "" }
+    let sql = ""
+    sql.push(r#"INSERT INTO moves SELECT m.id,state,prior_state,'undo consolidation '||substr(run_id,1,8) "#)
+    sql.push(r#"FROM consolidation_members cm JOIN memories m ON m.id=cm.member_id WHERE run_id=?1 AND state='cold' AND prior_state='active' AND pinned=0 AND protected=0 "#)
+    sql.push(r#"AND (SELECT reason FROM lifecycle_events WHERE memory_id=m.id ORDER BY event_id DESC LIMIT 1)='reversible consolidation into '||substr(canonical_id,1,8) "#)
+    sql.push(r#"AND run_id=(SELECT run_id FROM consolidation_members x JOIN consolidation_runs y USING(run_id) WHERE x.member_id=m.id AND dry_run=0 AND prior_state='active' ORDER BY y.rowid DESC LIMIT 1) "#)
+    if !write_step(db,sql,uid) || !life_apply(db) { return "" }
+    select_rows(db,"SELECT json_object('run_id',?1,'restored',count(*)) FROM moves",uid,true)
+}

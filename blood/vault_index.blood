@@ -1,0 +1,61 @@
+namespace cortex
+
+fn vault_index(path:str,root:str,apply:bool,cap:u64,max_bytes:u64) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    if !root.starts_with("/") || root.ends_with("/") || !safe_field(root) || credential(root) || root.contains("/../") || root.contains("/./") { return "" }
+    let .Some(size)=private_size(path)? else { return "" }
+    let bytes:Vec<u8>=Vec.filled(1048576,0)
+    let dir=terminated(root)
+    let n=SQLite.notes(dir.view_of(),mut bytes.view_of_mut())
+    if n<0 { return "" }
+    let items:Vec<str>=[]
+    let part=std.bytes.Bytes.new()
+    let skipped:u64=0
+    let reject=false
+    for i in 0..n.to_u64() {
+        if bytes[i]!=0 { part.push_byte(bytes[i]); continue }
+        let text=part.to_str() ?? ""
+        if text.is_empty() { return "" }
+        if credential(text) || credential(compact_query(text)) { reject=true }
+        items.push(text)
+        part=std.bytes.Bytes.new()
+    }
+    if items.len()%2!=0 { return "" }
+    let kept:Vec<str>=[]
+    for i in 0..(items.len()/2) {
+        if items[2*i+1].len()>max_bytes { skipped+=1; continue }
+        kept.push(items[2*i].clone()); kept.push(items[2*i+1].clone())
+    }
+    items=kept
+    let db=surface_open(path,apply)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,if apply { "PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE" } else { "PRAGMA temp_store=MEMORY; BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if reject { if apply { let _=refusal_tx(db) }; return "" }
+    if !exec_sql(db,"CREATE TEMP TABLE notes(source_path TEXT PRIMARY KEY,digest TEXT);CREATE TEMP TABLE sections(source_path TEXT,chunk_key TEXT,digest TEXT,PRIMARY KEY(source_path,chunk_key))") { return "" }
+    for i in 0..(items.len()/2) {
+        if protected_class(items[2*i+1])!="technical" || !document_import(db,items[2*i],items[2*i+1],"",true,cap) { return "" }
+    }
+    let sql=r#"WITH files AS (SELECT source_path,content_hash,digest FROM notes LEFT JOIN document_sources USING(source_path)),
+        chunks AS (SELECT source_path,chunk_key,chunk_hash,sections.digest,active,files.content_hash IS files.digest unchanged FROM sections JOIN files USING(source_path) LEFT JOIN document_chunks USING(source_path,chunk_key))
+        SELECT json_object('vault_path',?1->>0,'files_scanned',count(*),'files_skipped',?1->>1,'new_files',count(*) FILTER(WHERE content_hash IS NULL),
+            'changed_files',count(*) FILTER(WHERE content_hash<>digest),'unchanged_files',count(*) FILTER(WHERE content_hash=digest),
+            'removed_files',(SELECT count(*) FROM document_sources WHERE status='active' AND source_path NOT IN (SELECT source_path FROM notes)),
+            'chunks_total',(SELECT count(*) FROM chunks),'chunks_add',(SELECT count(*) FROM chunks WHERE NOT unchanged AND chunk_hash IS NULL),
+            'chunks_update',(SELECT count(*) FROM chunks WHERE NOT unchanged AND chunk_hash<>digest),'chunks_reactivate',(SELECT count(*) FROM chunks WHERE active=0),
+            'chunks_archive',(SELECT count(*) FROM document_chunks WHERE active=1 AND source_path NOT IN (SELECT source_path FROM files WHERE content_hash=digest) AND (source_path,chunk_key) NOT IN (SELECT source_path,chunk_key FROM sections)),
+            'wikilinks',0,'redacted_chunks',0,'quarantined_chunks',0,'applied',json('false')) FROM files"#
+    let plan=one_row(select_rows(db,sql,"[${std.json.encode(root)},$skipped]",true))
+    if plan.is_empty() || !apply { return plan }
+    if select_rows(db,"SELECT (?1->>'chunks_archive')+(?1->>'removed_files')+(?1->>'chunks_reactivate')",plan,true)!="[0]" { return "" }
+    if scalar(db,"SELECT count(*) FROM edges WHERE relation='vault_link'")!=0 { return "" }
+    let fence=if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'")==0 { "" } else { " AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)" }
+    for i in 0..(items.len()/2) { if !document_import(db,items[2*i],items[2*i+1],fence,false,cap) { return "" } }
+    let audit=one_row(select_rows(db,integrity_sql(),"",false))
+    let stats=one_row(select_rows(db,stats_query(),"[${std.json.encode(path)},$size]",true))
+    if audit.is_empty() || stats.is_empty() { return "" }
+    let output=one_row(select_rows(db,r#"SELECT json_patch(?1->0,json_object('applied',json('true'),'memories_created',?1->>'$[0].chunks_add',
+        'memories_updated',?1->>'$[0].chunks_update','memories_archived',0,'memories_superseded',0,'memories_reactivated',0,'vault_links_created',0,
+        'vault_links_removed',0,'audit',?1->1,'stats',?1->2))"#,"[$plan,$audit,$stats]",true))
+    if output.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    output
+}

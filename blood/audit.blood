@@ -1,0 +1,90 @@
+namespace cortex
+
+// A fact's history is different from the provenance of an edge. Return
+// only step type and time, never opposing IDs or stored free-form comments.
+fn fact_provenance(db:u64,id:str,summary:bool) -> str needs { SQLite,CueRegex } {
+    let linked=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='belief_chain'")
+    if linked<0 { return "" }
+    let types="('captured','approved','corrected','merged','corroborated','disputed','superseded','verified','unknown')"
+    if summary {
+        if !id.is_empty() { return "" }
+        let data=if linked==0 { "SELECT NULL kind,0 n WHERE 0" } else { "SELECT kind,count(*) n FROM belief_chain WHERE kind IN $types GROUP BY kind ORDER BY kind LIMIT 5000" }
+        return select_rows(db,"WITH counts AS ($data) SELECT json_object('steps',coalesce(sum(n),0),'by_kind',json_group_object(kind,n),'memories',(SELECT count(*) FROM memories),'note','every fact has an origin step assembled from its own row; link() adds events that have nowhere else to live') FROM counts","",false)
+    }
+    if !safe_field(id) || credential(id) { return "" }
+    let sql="WITH origin AS (SELECT m.created_at stamp,m.supersedes_id,CASE upper(m.source_category) WHEN 'TOOL_VERIFIED' THEN 'verified' WHEN 'USER_CORRECTION' THEN 'corrected' ELSE 'captured' END how FROM memories m WHERE m.id=?1 AND ${provider_fence()}), steps(kind,at,seq) AS (SELECT how,stamp,0 FROM origin UNION ALL SELECT 'superseded',stamp,1 FROM origin WHERE coalesce(supersedes_id,'')!='' "
+    if linked==1 { sql.push("UNION ALL SELECT kind,at,2 FROM belief_chain WHERE memory_id=?1 AND kind IN $types ") }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='self_corrections'")!=0 { sql.push("UNION ALL SELECT 'corrected',created_at,3 FROM self_corrections WHERE memory_id=?1 ") }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_merges'")!=0 { sql.push("UNION ALL SELECT 'merged',created_at,4 FROM memory_merges WHERE target_id=?1 ") }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='disputes'")!=0 { sql.push("UNION ALL SELECT 'disputed',created_at,5 FROM disputes WHERE left_id=?1 OR right_id=?1 ") }
+    sql.push("UNION ALL SELECT 'corroborated',stamp,6 FROM edge_evidence,origin WHERE src_id=?1 OR dst_id=?1 GROUP BY evidence_type) SELECT json_object('kind',kind,'at',at) FROM steps WHERE EXISTS(SELECT 1 FROM origin) ORDER BY seq!=0,at,seq")
+    let result=select_rows(db,sql,id,true)
+    if credential(result) || select_rows(db,"SELECT 1 FROM json_each(?1) WHERE julianday(value->>'at') IS NULL LIMIT 1",result,true)!="[]" { return "" }
+    result
+}
+
+// Unlike recall_timing, reconciliation includes cache hits. Break equal
+// timestamps by recall_id, and rank stages by median, not nearest-rank p50.
+fn latency_profile(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let window=if arg.is_empty() { 500 } else { std.num.parse_u64(arg) ?? 10001 }
+    if window>10000 { return "" }
+    let sql="WITH recent AS (SELECT prepare_ms,stage_ms_json,row_number() OVER(ORDER BY created_at DESC,recall_id DESC) seq FROM recall_runs WHERE prepare_ms IS NOT NULL ORDER BY created_at DESC,recall_id DESC LIMIT $window), "
+    sql.push(r#"sample AS (SELECT seq,prepare_ms,CASE WHEN json_valid(stage_ms_json) THEN stage_ms_json ELSE '{}' END obj FROM recent),
+        parts AS (SELECT NULL name,prepare_ms val,0 rank FROM sample UNION ALL
+            SELECT j.key,j.value,row_number() OVER(ORDER BY seq,j.id) FROM sample,json_each(obj) j WHERE json_type(obj)='object'
+            AND j.type IN ('integer','real','true','false') AND substr(j.key,-6)!='_count'),
+        ranked AS (SELECT *,row_number() OVER(PARTITION BY name ORDER BY val)-1 i,count(*) OVER(PARTITION BY name)-1 n FROM parts),
+        q AS (SELECT *,n*0.5 a,n*0.95 b FROM ranked),
+        stats AS (SELECT name,count(*) runs,min(rank) pos,avg(val) FILTER(WHERE i IN (n/2,(n+1)/2)) median,
+            round(max(val) FILTER(WHERE i=round(a)-(a%2=0 AND a-cast(a AS INT)=0.5)),1) p50,
+            round(max(val) FILTER(WHERE i=round(b)-(b%2=0 AND b-cast(b AS INT)=0.5)),1) p95 FROM q GROUP BY name),
+        ordered AS (SELECT * FROM stats WHERE name IS NOT NULL ORDER BY median DESC,pos),
+        summary AS (SELECT count(*) runs,EXISTS(SELECT 1 FROM stats WHERE name='semantic') seen FROM sample)
+        SELECT json_object('runs',runs,'prepare_p50',coalesce((SELECT p50 FROM stats WHERE name IS NULL),0.0),
+            'prepare_p95',coalesce((SELECT p95 FROM stats WHERE name IS NULL),0.0),
+            'stages',(SELECT json_group_array(json_object('stage',name,'p50',p50,'p95',p95,'runs',runs)) FROM ordered),
+            'semantic_seen',json(CASE WHEN seen THEN 'true' ELSE 'false' END),
+            'note',CASE WHEN runs=0 THEN 'no timed runs recorded' WHEN seen THEN '' ELSE 'no semantic stage was recorded: these runs describe the lexical fallback, not a store with embeddings' END) FROM summary"#)
+    let out=select_rows(db,sql,"",false)
+    if credential(out) { return "" }
+    out
+}
+
+// Replay is diagnostic only. Verify the exact bytes before returning anything.
+fn verified_replay(db: u64, task: str) -> str needs { SQLite, CueRegex } {
+    let raw = select_rows(db,"SELECT json_array(block_text,block_sha256) FROM recall_replay WHERE task_id=?1",task,true)
+    let rows = try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if rows.len() != 1 || rows[0].len() != 2 { return "" }
+    let text = rows[0][0].clone()
+    if text.is_empty() || credential(text) || rows[0][1].len() != 64 || hex_digest(std.bytes.of_str(text),64) != rows[0][1] { return "" }
+    std.json.encode(text)
+}
+
+fn provenance_sql() -> str {
+    let sql = ""
+    sql.push(r#"WITH input AS (SELECT json_extract(?1,'$[0]') a,json_extract(?1,'$[1]') b,json_extract(?1,'$[2]') rel), "#)
+    sql.push(r#"types AS (SELECT DISTINCT evidence_type t FROM edge_evidence,input WHERE (rel IS NULL OR relation=rel) AND ((src_id=a AND dst_id=b) OR (src_id=b AND dst_id=a)) ORDER BY t), "#)
+    sql.push(r#"ranked AS (SELECT t,CASE WHEN t='user_feedback' THEN 3 WHEN t IN ('explicit_wikilink','migrated_explicit_wikilink','migrated_structured_claim_conflict') THEN 2 ELSE 0 END strength FROM types), "#)
+    sql.push(r#"summary AS (SELECT coalesce(max(strength),0) best,count(DISTINCT strength)>1 mixed,json_group_array(t) witnesses FROM ranked) "#)
+    sql.push(r#"SELECT json_object('origin',CASE best WHEN 3 THEN 'human' WHEN 2 THEN 'document' ELSE 'machine' END,'witnesses',json(witnesses), "#)
+    sql.push(r#"'citable',json(CASE WHEN best>0 THEN 'true' ELSE 'false' END),'mixed',json(CASE WHEN mixed THEN 'true' ELSE 'false' END), "#)
+    sql.push(r#"'caveat',CASE best WHEN 3 THEN 'stated by a person' WHEN 2 THEN 'supported by a note' ELSE 'inferred from recall history, not stated by anyone' END) FROM summary "#)
+    sql
+}
+
+// Nearest rank, ties to even as in recall_timing.percentile. Counters and
+// cached runs must not enter the measured duration distribution.
+fn timings_sql() -> str {
+    let sql = ""
+    sql.push(r#"WITH sample AS (SELECT prepare_ms,CASE WHEN json_valid(stage_ms_json) THEN stage_ms_json ELSE '{}' END j FROM recall_runs WHERE prepare_ms IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 512), "#)
+    sql.push(r#"real_runs AS (SELECT * FROM sample WHERE json_type(j,'$.cache_lookup') IS NULL AND prepare_ms>=0), "#)
+    sql.push(r#"stages AS (SELECT value name,key pos FROM json_each('["fts","feature","context","neighborhood","scoring","graph","prospective_merge","embed_load","embed","semantic","entity","rerank","validity","stability","negative_cues","select","render"]')), "#)
+    sql.push(r#"samples AS (SELECT 'prepare_ms' name,-1 pos,prepare_ms v FROM real_runs UNION ALL SELECT name,pos,e.value FROM real_runs,json_each(j) e JOIN stages ON e.key=stages.name WHERE e.type IN ('real','integer') AND e.value>=0 AND e.value<1e300), "#)
+    sql.push(r#"ranks AS (SELECT *,row_number() OVER(PARTITION BY name ORDER BY v)-1 i,count(*) OVER(PARTITION BY name)-1 n FROM samples), "#)
+    sql.push(r#"quantiles AS (SELECT *,0.5*n a,0.95*n b,0.99*n c FROM ranks) "#)
+    sql.push(r#"SELECT json_object('stage',name,'runs',n+1,'max',round(max(v),1), "#)
+    sql.push(r#"'p50',round(max(v) FILTER(WHERE i=round(a)-(a%2=0 AND a-cast(a AS INT)=0.5)),1), "#)
+    sql.push(r#"'p95',round(max(v) FILTER(WHERE i=round(b)-(b%2=0 AND b-cast(b AS INT)=0.5)),1), "#)
+    sql.push(r#"'p99',round(max(v) FILTER(WHERE i=round(c)-(c%2=0 AND c-cast(c AS INT)=0.5)),1)) FROM quantiles GROUP BY name ORDER BY pos "#)
+    sql
+}

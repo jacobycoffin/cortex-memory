@@ -1,0 +1,158 @@
+namespace cortex
+
+// Match the pinned CLI's finite clamp. A malformed max must not turn
+// into a successful empty run. No numeric cap is used to authorize writes.
+priv fn pruning_threshold() -> f64 needs { std.sys.Env } {
+    if ledger_limit(std.sys.Env.var("CORTEX_AUTO_JUDGE_PRUNE_MAX_PER_RUN") ?? "50").is_empty() { return -1.0 }
+    let x=try { std.num.parse_f64((std.sys.Env.var("CORTEX_AUTO_JUDGE_PRUNE_THRESHOLD") ?? "0.25").trim())? } catch { std.Malformed { .. } => { return -1.0 } }
+    if !x.is_finite() { return -1.0 }
+    if x<0.0 { return 0.0 }
+    if x>1.0 { return 1.0 }
+    x
+}
+
+// Explicit pass selection bypasses the scheduler. With judging disabled,
+// the pinned pass reports its bounded parameters without claiming work.
+priv fn disabled_pass(args:Vec<str>,db:u64,op:str,model:str,task:str) -> str needs { SQLite,CueRegex,std.sys.Env } {
+    if op=="--link-orphans" {
+        let engine=lower_ascii(std.sys.Env.var("CORTEX_AUTO_JUDGE_LINK_ENGINE") ?? "")
+        let configured=switched("CORTEX_JEV_ENABLED") || (std.sys.Env.var("CORTEX_JEV_ENABLED").is_none() && engine=="jev")
+        let name=if configured && engine!="chat" { "jev" } else { "chat" }
+        return one_row(select_rows(db,"SELECT json_object('orphans_found',0,'linked',0,'links_suggested',0,'links_created',0,'contradictions_found',0,'contradiction_edges_created',0,'link_engine',?1)",name,true))
+    }
+    let override=(std.sys.Env.var("CORTEX_BRAIN_MECHANICS_MODEL") ?? "").trim()
+    let label=if override.is_empty() { model.clone() } else { override.clone() }
+    if credential(label) || !safe_field(label) || label.len()>200 { return "" }
+    let mode=if args.contains("--apply-pruning") || args.contains("--apply-consolidation") { "apply" } else { "shadow" }
+    let sql="SELECT json_object('enabled',json('false'),'mode','$mode','run_id',NULL,'usage',json_object(),'model',?1,"
+    if op=="--consolidate" {
+        sql.push("'policy_version','semantic_consolidation_v1','selected',0,'judged',0,'merge',0,'keep_separate',0,'link_as_related',0,'applied',0,'deferred',0)")
+    } else if op=="--prune" {
+        let x=pruning_threshold()
+        if !x.is_finite() || x<0.0 { return "" }
+        sql.push("'policy_version','adaptive_pruning_v1','selected',0,'judged',0,'applied',0,'deferred',0,'actions',json_object('cool',0,'archive',0,'quarantine',0,'keep',0,'orphan_strand',0),'relevance_threshold',min(1.0,$x),'engine','chat','engine_used','chat','engine_note','')")
+    } else if op=="--tune-weights" {
+        let days=ledger_limit(std.sys.Env.var("CORTEX_AUTO_JUDGE_WEIGHT_AUDIT_DAYS") ?? "7")
+        if days.is_empty() { return "" }
+        sql.push("'policy_version','adaptive_scoring_weights_v1','lookback_days',max(1,min($days,90)),'eligible_task_types',0,'proposals',0,'large_change_proposals',0,'auto_reverted',json_array())")
+    } else if op=="--schemas" {
+        let size=ledger_limit(std.sys.Env.var("CORTEX_AUTO_JUDGE_SCHEMA_MIN_CLUSTER") ?? "3")
+        if size.is_empty() { return "" }
+        sql.push("'policy_version','schema_formation_v1','minimum_cluster',max(3,min($size,10)),'selected',0,'proposals',0,'actions',json_object('abstract',0,'partial',0,'no_schema',0))")
+    } else if op=="--reconsolidate" {
+        let minutes=ledger_limit(std.sys.Env.var("CORTEX_LABILITY_WINDOW_MINUTES") ?? "30")
+        if minutes.is_empty() { return "" }
+        sql.push("'policy_version','adaptive_reconsolidation_v1','task_id',?1->>1,'lability_minutes',max(1,min($minutes,1440)),'selected',0,'proposals',0,'actions',json_object('conflict',0,'extend',0,'supersede',0))")
+        let bound="[${std.json.encode(label)},$task]"
+        return one_row(select_rows(db,std.text.replace(sql,"'model',?1,","'model',?1->>0,"),bound,true))
+    } else { return "" }
+    one_row(select_rows(db,sql,label,true))
+}
+
+priv fn switched(key:str) -> bool needs { std.sys.Env } {
+    let value=lower_ascii((std.sys.Env.var(key) ?? "").trim())
+    value=="yes" || value=="true" || value=="1" || value=="on"
+}
+
+// There is no external judgment transport in the offline binary. Never mark a
+// reservation complete, or advance a proposal, if it requires a model call.
+fn mechanics(args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc, std.sys.Env } {
+    let pass=""
+    let task="null"
+    let modes:Vec<str>=["--link-orphans","--consolidate","--prune","--tune-weights","--reconsolidate","--schemas"]
+    let i:u64=3
+    while i<args.len() {
+        let arg=args[i]
+        if modes.contains(arg) {
+            if !pass.is_empty() && pass!=arg { return "" }
+            pass=arg.clone()
+        } else if arg=="--reconsolidation-task-id" && i+1<args.len() {
+            i+=1
+            if !safe_field(args[i]) || credential(args[i]) || args[i].len()>128 { return "" }
+            task=std.json.encode(args[i])
+        } else if arg!="--quiet" && arg!="--apply-pruning" && arg!="--apply-consolidation" { return "" }
+        i+=1
+    }
+    if args.contains("--apply-pruning") && pass!="--prune" { return "" }
+    if args.contains("--apply-consolidation") && pass!="--consolidate" { return "" }
+    let shadow=pass=="--prune" && args[2]=="auto-judge" && switched("CORTEX_AUTO_JUDGE_ENABLED") && !args.contains("--apply-pruning")
+    if !pass.is_empty() && switched("CORTEX_AUTO_JUDGE_ENABLED") && !shadow { return "" }
+    let db=surface_open(args[1],pass.is_empty() || shadow)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    let judge=args[2]=="auto-judge"
+    let enabled=switched("CORTEX_AUTO_JUDGE_ENABLED")
+    let model=std.sys.Env.var("CORTEX_AUTO_JUDGE_MODEL") ?? "openai/gpt-4o-mini"
+    if credential(model) || !safe_field(model) || model.len()>200 { return "" }
+    if shadow {
+        let override=(std.sys.Env.var("CORTEX_BRAIN_MECHANICS_MODEL") ?? "").trim()
+        let label=if override.is_empty() { model.clone() } else { override.clone() }
+        if label.trim().is_empty() || credential(label) || !safe_field(label) || label.len()>200 { return "" }
+        let threshold=pruning_threshold()
+        if !threshold.is_finite() || threshold<0.0 || threshold>1.0 { return "" }
+        return shadow_prune(db,label,threshold,"")
+    }
+    if !pass.is_empty() {
+        if !judge || enabled || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+        return disabled_pass(args,db,pass,model,task)
+    }
+    if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
+    let selected:i32=0
+    if judge && enabled {
+        let age=std.num.parse_u64(std.sys.Env.var("CORTEX_AUTO_JUDGE_MINIMUM_AGE_SECONDS") ?? "120") ?? 0
+        if age>86400 { return "" }
+        selected=scalar(db,"SELECT count(*) FROM memory_creation_proposals WHERE status='pending' AND ($age=0 OR julianday(last_seen_at)<=julianday('now','-$age seconds'))")
+        if selected!=0 { return "" }
+    }
+    let keys:Vec<str>=["reconsolidation","pruning","consolidation","schemas","weights"]
+    let flags:Vec<str>=["RECONSOLIDATE","PRUNE","CONSOLIDATE","SCHEMAS","TUNE_WEIGHTS"]
+    let minutes:Vec<u64>=[5,1440,720,10080,10080]
+    let passes="{"
+    for i in 0..keys.len() {
+        let flag="CORTEX_AUTO_JUDGE_${flags[i]}"
+        let name=keys[i]
+        if i!=0 { passes.push(",") }
+        passes.push("\"$name\":")
+        if !switched(flag) { passes.push("{\"status\":\"disabled\",\"flag\":\"$flag\"}"); continue }
+        let key="brain_mechanics:$name"
+        let query="WITH gate AS (SELECT (SELECT value FROM meta WHERE key='$key:claimed_at') claimed,(SELECT value FROM meta WHERE key='$key:completed_at') completed,(SELECT max(completed_at) FROM sleep_runs WHERE status='completed') slept) SELECT CASE WHEN julianday(claimed)>julianday('now','-30 minutes') THEN json_object('status','already_running','reserved',json('false')) WHEN julianday(completed)>julianday('now','-${minutes[i]} minutes') THEN json_object('status','not_due','reserved',json('false'),'last_completed_at',completed) WHEN '$name'='schemas' AND (slept IS NULL OR julianday(slept)<=julianday(completed)) THEN json_object('status','awaiting_sleep','reserved',json('false'),'last_completed_at',completed) ELSE 'null' END FROM gate"
+        let gate=one_row(select_rows(db,query,"",false))
+        if gate.is_empty() { return "" }
+        if gate!="null" { passes.push(gate); continue }
+        if name!="pruning" || !exec_sql(db,prune_candidates(false)) { return "" }
+        let threshold=std.num.parse_f64(std.sys.Env.var("CORTEX_AUTO_JUDGE_PRUNE_THRESHOLD") ?? "0.25") ?? 0.25
+        if !(threshold>=0.0 && threshold<=1.0) { return "" }
+        let count=scalar(db,"SELECT count(*) FROM candidate WHERE score<=$threshold")
+        if count!=0 { return "" }
+        let engine=std.sys.Env.var("CORTEX_BRAIN_MECHANICS_MODEL") ?? model.clone()
+        if credential(engine) || !safe_field(engine) { return "" }
+        let insert="INSERT INTO adaptive_pruning_runs(run_id,mode,status,model,relevance_threshold,candidate_count,started_at,completed_at) SELECT ${storage_uuid()},'shadow','completed',?1,$threshold,$count,stamp,stamp FROM clock"
+        if !write_step(db,insert,engine) || scalar(db,"SELECT changes()")!=1 { return "" }
+        let completed=one_row(select_rows(db,r#"SELECT json_object('status','completed','result',json_object('enabled',json('true'),'policy_version','adaptive_pruning_v1','mode',mode,'run_id',run_id,
+            'selected',candidate_count,'judged',judgment_count,'applied',applied_count,'deferred',candidate_count-judgment_count,
+            'actions',json_object('cool',0,'archive',0,'quarantine',0,'keep',0,'orphan_strand',0),'usage',json(usage_json),'model',model,'relevance_threshold',relevance_threshold,
+            'engine','chat','engine_used','chat','engine_note','')) FROM adaptive_pruning_runs WHERE rowid=last_insert_rowid()"#,"",false))
+        if completed.is_empty() || !exec_sql(db,"INSERT OR REPLACE INTO meta(key,value) SELECT '$key:completed_at',stamp FROM clock; DELETE FROM meta WHERE key='$key:claimed_at'") { return "" }
+        passes.push(completed)
+    }
+    passes.push("}")
+    let report=one_row(select_rows(db,r#"SELECT json_object('policy_version','brain_mechanics_scheduler_v1','mode','shadow','generated_at',stamp,'passes',json(?1),
+        'claim_boundary','Scheduler completion means a bounded proposal pass ran. It does not mean any memory, edge, lifecycle state, or scoring profile was promoted.') FROM clock"#,passes,true))
+    if report.is_empty() { return "" }
+    if judge {
+        let engines:Vec<str>=[]
+        for key in ["CORTEX_AUTO_JUDGE_ENGINE","CORTEX_AUTO_JUDGE_LINK_ENGINE"] {
+            let explicit=lower_ascii(std.sys.Env.var(key) ?? "")
+            let use_jev=switched("CORTEX_JEV_ENABLED") || (std.sys.Env.var("CORTEX_JEV_ENABLED").is_none() && explicit=="jev")
+            engines.push(if use_jev && explicit!="chat" { "jev" } else { "chat" })
+        }
+        let links=switched("CORTEX_AUTO_JUDGE_LINKS_ENABLED")
+        let input="[${std.json.encode(enabled)},${std.json.encode(model)},${std.json.encode(engines)},${std.json.encode(links)},$report,$selected]"
+        report=one_row(select_rows(db,r#"SELECT json_object('enabled',?1->0,'selected',?1->>5,'applied',0,'remembered',0,'evidence_only',0,'rejected',0,'needs_context',0,'deferred',0,'guarded',0,
+            'model',?1->>1,'usage',json_object(),'engine',?1->>'$[2][0]','link_engine',?1->>'$[2][1]',
+            'jev',json_object('run_ref',lower(hex(randomblob(6))),'calls',0,'fallback_chunks',0,'unavailable_chunks',0,'audit_flagged',0,'link_calls',0,'link_errors',0,'defer_by_path',json_object(),'latency_ms',json_array(),'models',json_array()),
+            'links_enabled',?1->3,'linked',0,'links_suggested',0,'links_created',0,'contradiction_edges_created',0,'brain_mechanics',?1->4)"#,input,true))
+    }
+    if report.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    report
+}

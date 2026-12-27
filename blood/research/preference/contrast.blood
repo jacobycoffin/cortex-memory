@@ -1,0 +1,76 @@
+namespace prefprobe
+
+// Single-person binary experiment. Keys 1..4: status A, lesson A, status B, lesson B.
+// Return a shadow prediction only for the unseen fourth cell. Avoid extrapolating
+// from two confounded examples or treating a withdrawal as an empty cell.
+fn predict(rows:Vec<Event>, scope:u64, epoch:u64, target:u64, certain:bool) -> u64 {
+    if !certain || target<1 || target>4 || rows.len()>128 { return 0 }
+    for i in 0..rows.len() {
+        let r=rows[i]
+        if r.scope==scope {
+            if r.explicit || r.task==target || r.task<1 || r.task>4 { return 0 }
+            for j in 0..i {
+                let q=rows[j]
+                if q.scope==scope && q.episode==r.episode && q.task!=r.task { return 0 }
+            }
+        }
+    }
+    let same_task:u64=0
+    let same_topic:u64=0
+    let opposite:u64=0
+    for key in 1..5 {
+        if key!=target {
+            let s=prepare(rows,scope,key,epoch)
+            if s.value==0 { return 0 }
+            if key%2==target%2 { same_task=s.value }
+            else if (key-1)/2==(target-1)/2 { same_topic=s.value }
+            else { opposite=s.value }
+        }
+    }
+    if same_task==same_topic { return 0 }
+    if opposite==same_topic { return same_task }
+    if opposite==same_task { return same_topic }
+    return 0
+}
+
+test "leave each context out for opposing users and task versus topic explanations" {
+    for target in 1..5 {
+        for axis in 0..2 {
+            for flip in 0..2 {
+                let rows:Vec<Event> = []
+                let expected:u64=0
+                for key in 1..5 {
+                    let bit=(key-1)%2
+                    if axis==1 { bit=(key-1)/2 }
+                    let v=1+(bit+flip)%2
+                    if key==target { expected=v }
+                    else {
+                        for j in 0..6 {
+                            rows.push(Event {scope:1,task:key,episode:key*10+j,rev:1,value:v,explicit:false})
+                        }
+                    }
+                }
+                assert predict(rows,1,7,target,true)==expected
+                assert predict(rows,1,7,target,false)==0
+                assert predict(rows,2,7,target,true)==0
+                rows.push(Event {scope:1,task:target,episode:80,rev:2,value:0,explicit:true})
+                assert predict(rows,1,8,target,true)==0
+            }
+        }
+    }
+}
+
+test "two diagonal examples cannot separate task and topic" {
+    let rows:Vec<Event> = []
+    for i in 1..7 {
+        rows.push(Event {scope:1,task:1,episode:i,rev:1,value:1,explicit:false})
+        rows.push(Event {scope:1,task:4,episode:i+10,rev:1,value:2,explicit:false})
+    }
+    assert predict(rows,1,1,2,true)==0
+    for j in 1..7 {
+        rows.push(Event {scope:1,task:3,episode:j+20,rev:1,value:1,explicit:false})
+    }
+    assert predict(rows,1,2,2,true)==2
+    rows.push(Event {scope:1,task:3,episode:1,rev:1,value:1,explicit:false})
+    assert predict(rows,1,3,2,true)==0
+}

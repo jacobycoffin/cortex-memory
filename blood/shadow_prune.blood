@@ -1,0 +1,23 @@
+namespace cortex
+
+// An explicit empty pass is a completed run, not a scheduler claim. A
+// populated pass must supply verified judgments before committing anything.
+fn shadow_prune(db:u64,model:str,threshold:f64,record:str) -> str needs { SQLite } {
+    if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) || !exec_sql(db,prune_candidates(false)) { return "" }
+    let count=scalar(db,"SELECT count(*) FROM candidate WHERE score<=$threshold")
+    if count<0 || count>1 || (count==0)!=record.is_empty() { return "" }
+    if !exec_sql(db,"CREATE TEMP TABLE job AS SELECT ${storage_uuid()} run_id,${storage_uuid()} decision_id") { return "" }
+    let insert="INSERT INTO adaptive_pruning_runs(run_id,mode,status,model,relevance_threshold,candidate_count,judgment_count,started_at,completed_at) SELECT run_id,'shadow','completed',?1,$threshold,$count,$count,stamp,stamp FROM clock,job"
+    if !write_step(db,insert,model) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if count!=0 && !record_shadow(db,record,threshold) { return "" }
+    let report=one_row(select_rows(db,r#"SELECT json_object('enabled',json('true'),'policy_version','adaptive_pruning_v1','mode',mode,'run_id',run_id,
+        'selected',candidate_count,'judged',judgment_count,'applied',applied_count,'deferred',0,
+        'actions',json_object('cool',action IS 'cool','archive',action IS 'archive','quarantine',action IS 'quarantine','keep',action IS 'keep','orphan_strand',action IS 'orphan_strand'),'usage',json(usage_json),'model',model,'relevance_threshold',relevance_threshold,
+        'engine',iif(candidate_count,'jev','chat'),'engine_used',iif(candidate_count,'jev','chat'),'engine_note','')
+        FROM adaptive_pruning_runs JOIN job USING(run_id) LEFT JOIN adaptive_pruning_decisions USING(run_id,decision_id)"#,"",false))
+    if count!=0 && !report.is_empty() {
+        report=one_row(select_rows(db,"SELECT json_set(?1->0,'$.engine_model',?1->>'$[1].response.model')","[$report,$record]",true))
+    }
+    if report.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    report
+}

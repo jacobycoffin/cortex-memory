@@ -1,0 +1,204 @@
+{
+  "documents": [
+    "Mara left her red umbrella in the coat closet of the Alder Street library.",
+    "Tomas repaired a brass compass on the kitchen table of his houseboat, the Osprey.",
+    "Nina buried a cracked blue teacup beside the rosemary bush in her courtyard.",
+    "Hugo painted a yellow fire hydrant outside the Linden Bakery before sunrise.",
+    "Priya mailed a lavender scarf to her cousin in the mountain village of Tarn.",
+    "Gideon forgot his green notebook on the upper deck of the evening ferry to Mollow.",
+    "Sonia taught her neighbor to fold a paper crane from a used transit map.",
+    "Bram rescued a gray kitten from the storm drain behind the Bellwether Hotel.",
+    "Elena saved a jar of dark honey from her grandparents' collapsed beehive.",
+    "Karl borrowed a silver handsaw from the groundskeeper at Ivy Fen Cemetery.",
+    "Maeve roasted a tray of purple carrots for the harvest supper at Rook Hall.",
+    "Otto replaced the squeaky hinge on the garden gate with an orange leather strap.",
+    "Lena stitched a small sailboat onto the pocket of her denim jacket.",
+    "Cyrus found a tin of foreign stamps inside the hollow base of a brass candlestick.",
+    "Amina parked her olive scooter beneath the clock tower during the May festival.",
+    "Jonah lost a wooden chess piece while moving furniture into the attic guest room.",
+    "Tessa planted white tulips along the path leading to the old glass greenhouse.",
+    "Dorian sketched a sleeping fox in the margins of his train timetable.",
+    "Beatrice wrapped a peppermint cake in wax paper and hid it in the pantry.",
+    "Samir fixed the wobbly leg of a walnut stool with a folded matchbook.",
+    "Iris returned a library book about tidal pools two days after the due date.",
+    "Felix buried a brass key under the loose brick beside the greenhouse door.",
+    "Nadia wore her grandmother's amber brooch to the winter choir concert.",
+    "Levi traded a jar of pickled plums for a ball of twine at the market.",
+    "Celia labeled every spice jar with a tiny drawing of its plant.",
+    "Arthur patched the torn canvas of his kayak with a strip of red raincoat.",
+    "June brewed ginger tea in a chipped enamel kettle during the thunderstorm.",
+    "Viktor hid a spare house key inside a fake stone near the birdbath.",
+    "Pia taught the children how to whistle through blades of grass in the meadow.",
+    "Malcolm sharpened the kitchen knives on the back steps after sundown.",
+    "Ruth exchanged a stack of novels for a jar of honey at the book swap.",
+    "Emmett counted forty-one fireflies near the drainage ditch behind the school.",
+    "Sylvie hung a wind chime made of forks above the porch swing.",
+    "Desmond wrote a postcard to his sister on the back of a grocery receipt.",
+    "Greta polished the brass letters on the door of the used bookstore.",
+    "Anselm left a trail of sunflower seeds along the windowsill for the sparrows.",
+    "Mireille repaired the torn page of her atlas with wheat paste.",
+    "Owen built a small bridge for the garden ants using fallen twigs.",
+    "Clara froze a batch of strawberry soup in eight glass jars.",
+    "Silas rang the bell of the bicycle rickshaw to warn a family of ducks.",
+    "Yara tucked a dried fern into the back cover of her sketchbook.",
+    "Bertram repaired the leaky faucet in the pottery studio with a rubber washer.",
+    "Odette planted a row of garlic beneath the south-facing fence.",
+    "Rafael rowed across the pond to retrieve a kite caught in the reeds.",
+    "Willa painted constellations on the ceiling of the nursery.",
+    "Emil sold his accordion to a sailor from the ship called the Halcyon.",
+    "Noor folded a map of the orchard into a paper boat for her nephew.",
+    "Casper replaced the burnt wick of the porch lantern with a length of cotton."
+  ],
+  "queries": [
+    {
+      "query": "Where did Mara leave her red umbrella?",
+      "expected": 0,
+      "kind": "direct"
+    },
+    {
+      "query": "What did Tomas repair on the houseboat Osprey?",
+      "expected": 1,
+      "kind": "direct"
+    },
+    {
+      "query": "Who buried a cracked blue teacup beside a rosemary bush?",
+      "expected": 2,
+      "kind": "direct"
+    },
+    {
+      "query": "What did Gideon leave on the upper deck of the ferry to Mollow?",
+      "expected": 5,
+      "kind": "direct"
+    },
+    {
+      "query": "Where did Bram rescue the gray kitten?",
+      "expected": 7,
+      "kind": "direct"
+    },
+    {
+      "query": "What did Maeve roast for the harvest supper at Rook Hall?",
+      "expected": 10,
+      "kind": "direct"
+    },
+    {
+      "query": "Where did Amina park her olive scooter?",
+      "expected": 14,
+      "kind": "direct"
+    },
+    {
+      "query": "Where did Beatrice hide the peppermint cake?",
+      "expected": 18,
+      "kind": "direct"
+    },
+    {
+      "query": "What did Nadia wear to the winter choir concert?",
+      "expected": 22,
+      "kind": "direct"
+    },
+    {
+      "query": "How many fireflies did Emmett count near the drainage ditch?",
+      "expected": 31,
+      "kind": "direct"
+    },
+    {
+      "query": "What did Bertram use to fix the leaky faucet in the pottery studio?",
+      "expected": 41,
+      "kind": "direct"
+    },
+    {
+      "query": "What instrument did Emil sell to a sailor from the Halcyon?",
+      "expected": 45,
+      "kind": "direct"
+    },
+    {
+      "query": "Who gave the fire plug outside a small bakery a golden coat before dawn?",
+      "expected": 3,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Which relative was sent a lilac scarf by post in a hillside village?",
+      "expected": 4,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who showed a neighbor how to make an origami bird out of an old bus map?",
+      "expected": 6,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who kept a jar of dark honey after her grandparents' bee colony died?",
+      "expected": 8,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who fixed a creaking gate hinge with a strip of orange hide?",
+      "expected": 11,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who discovered a cache of overseas postage stamps hidden in the hollow foot of a candle holder?",
+      "expected": 13,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who put pale spring flowers in a row along the walkway to the weathered glasshouse?",
+      "expected": 16,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who took back a book about seaside pools two days past the return date?",
+      "expected": 20,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who mended a ripped cover on a small boat with a piece of crimson rain slicker?",
+      "expected": 25,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who bartered a pile of fiction for a jar of golden syrup at a reading exchange?",
+      "expected": 30,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who shined the metal lettering on the entrance of a secondhand bookshop?",
+      "expected": 34,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "Who took a boat across the pond to free a toy kite snagged in the marsh grass?",
+      "expected": 43,
+      "kind": "paraphrase"
+    },
+    {
+      "query": "What is the chemical symbol for tungsten?",
+      "expected": null,
+      "kind": "absent"
+    },
+    {
+      "query": "How many strings does a standard viola have?",
+      "expected": null,
+      "kind": "absent"
+    },
+    {
+      "query": "Who proved Fermat's Last Theorem?",
+      "expected": null,
+      "kind": "absent"
+    },
+    {
+      "query": "What is the derivative of sine squared x?",
+      "expected": null,
+      "kind": "absent"
+    },
+    {
+      "query": "Which organ produces insulin in the human body?",
+      "expected": null,
+      "kind": "absent"
+    },
+    {
+      "query": "When was the Treaty of Westphalia signed?",
+      "expected": null,
+      "kind": "absent"
+    }
+  ]
+}

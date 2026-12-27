@@ -1,0 +1,48 @@
+namespace cortex
+
+struct PolicyRule { rule_id: str, decision: str, reason: str, basis: str }
+
+@derive(std.Json)
+struct PolicyDecision {
+    decision: str, domain: str, requested_domain: str, action: str,
+    rule_id: str, reason: str, basis: str, policy_version: u64,
+    folded: bool, consented: bool
+}
+
+fn class_hit(text: str, name: str) -> bool needs { CueRegex } {
+    let pattern = class_pattern(name)
+    pattern.is_empty() || cue(text,"(^|[^[:alnum:]_])$pattern([^[:alnum:]_]|$)") != 0
+}
+
+// Only the local operator can attest consent. A grant never covers another class.
+fn protected_class(text: str) -> str needs { CueRegex } {
+    let names: Vec<str> = ["work_systems","finance","health","relationship"]
+    let seen = "technical"
+    let normalized = compact_query(text)
+    for name in names {
+        if class_hit(normalized,name) {
+            if name == "work_systems" || seen != "technical" { return "deny" }
+            seen = name.clone()
+        }
+    }
+    seen
+}
+
+fn sensitive_decision(text: str, action: str, grant: str, version: u64) -> PolicyDecision needs { CueRegex } {
+    let names: Vec<str> = ["credential","legal","finance","health","third_party_personal"]
+    let requested = "unrecognised"
+    if credential(text) { requested = "credential" }
+    else {
+        for name in names {
+            if class_hit(text,name) { requested = name.clone(); break }
+        }
+    }
+    let folded = requested == "unrecognised"
+    // Credential is the only all-refuse row in each supported table.
+    let domain = if folded { "credential" } else { requested.clone() }
+    let rule = action_rule(domain,action,version)
+    let consented = rule.decision == "allow_with_consent" && grant == domain
+    let decision = if consented { "allow" } else { rule.decision.clone() }
+    let reason = if consented { "${rule.reason} (consent granted for $domain)" } else { rule.reason.clone() }
+    PolicyDecision { decision,domain,requested_domain:requested,action:action.clone(),rule_id:rule.rule_id.clone(),reason,basis:rule.basis.clone(),policy_version:version,folded,consented }
+}

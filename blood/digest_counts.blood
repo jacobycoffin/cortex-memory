@@ -1,0 +1,26 @@
+namespace cortex
+
+// Python's audit and weekly digests intentionally do not use the same
+// boundaries. Keep the results separate even when the counts coincide.
+fn digest_counts(db:u64,clock:str) -> str needs { SQLite } {
+    let consent=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='consent_decisions'")==0 { "NULL" } else { "(SELECT count(*) FROM consent_decisions WHERE decided_at>=start_at)" }
+    let sql=r#"WITH bounds AS (SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00',?1,'-7 days') start_at,substr(?1,1,19)||'+00:00' end_at
+        WHERE strftime('%Y-%m-%dT%H:%M:%SZ',?1,'+0 days')=?1)
+        SELECT json_object('audit',json_object(
+            'memories written',(SELECT count(*) FROM memories WHERE created_at>=start_at),
+            'lifecycle changes',(SELECT count(*) FROM lifecycle_events WHERE created_at>=start_at),
+            'maintenance actions',(SELECT count(*) FROM maintenance_log WHERE created_at>=start_at),
+            'reconsolidation',(SELECT count(*) FROM reconsolidation_events WHERE corrected_at>=start_at OR trigger_access_at>=start_at),
+            'consent decisions',CONSENT_COUNT,
+            'corrections in force',(SELECT count(*) FROM memories WHERE source_category='USER_CORRECTION' AND valid_to IS NULL),
+            'beliefs retired',(SELECT count(*) FROM memories WHERE valid_to>=start_at)),
+        'weekly',json_object(
+            'memories written',(SELECT count(*) FROM memories WHERE created_at BETWEEN start_at AND end_at),
+            'corrections recorded',(SELECT count(*) FROM memories WHERE source_category='USER_CORRECTION' AND created_at BETWEEN start_at AND end_at),
+            'beliefs retired',(SELECT count(*) FROM memories WHERE valid_to>=start_at AND valid_to<end_at),
+            'lifecycle changes',(SELECT count(*) FROM lifecycle_events WHERE created_at BETWEEN start_at AND end_at),
+            'maintenance actions',(SELECT count(*) FROM maintenance_log WHERE created_at BETWEEN start_at AND end_at))) FROM bounds"#
+    let out=select_rows(db,sql.replace("CONSENT_COUNT",consent),clock,true)
+    if out=="[]" { return "" }
+    out
+}

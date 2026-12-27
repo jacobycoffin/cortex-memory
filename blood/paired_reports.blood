@@ -1,0 +1,38 @@
+namespace cortex
+
+// Offline report reader. No outbound requests or returned labels, model names,
+// answers or prompts. Reject mixed cohorts and unpaired observations.
+fn paired_reports(data:str) -> str needs { SQLite } {
+    let handle:Vec<u64>=[0]
+    let name=terminated(":memory:")
+    let rc=SQLite.open(name.view_of(),mut handle.view_of_mut(),6,0)
+    let db=handle[0]
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if rc!=0 { return "" }
+    let sql=r#"WITH runs AS MATERIALIZED (SELECT key k,value v,value->>'paired_queries' size,value->>'seed' seed FROM json_each(?1)),
+        cohort AS (SELECT count(*) n,sum(size) total FROM runs HAVING json_type(?1)='array' AND count(*) BETWEEN 1 AND 32
+            AND count(DISTINCT seed)=count(*) AND count(DISTINCT v->>'model')=1 AND count(DISTINCT v->>'corpus_memories')=1
+            AND count(DISTINCT size)=1 AND count(DISTINCT v->>'cortex_mode')=1 AND count(*) FILTER(WHERE v->>'schema_version'=2
+            AND typeof(size)='integer' AND size BETWEEN 1 AND 5000 AND typeof(seed)='integer' AND json_type(v,'$.model')='text'
+            AND json_type(v,'$.corpus_memories')='integer' AND json_type(v,'$.cortex_mode')='text' AND json_array_length(v,'$.observations')=size*2)=count(*)),
+        observations AS MATERIALIZED (SELECT k,j.value->>'label' label,j.value->>'condition' arm,j.value->>'correct' hit,
+            j.value->>'reported_prompt_tokens' prompt,j.value->>'agent_ttft_ms' ttft,j.value->>'agent_total_ms' elapsed
+            FROM runs JOIN json_each(v,'$.observations') j WHERE json_type(j.value,'$.correct') IN ('true','false')
+            AND json_type(j.value,'$.label')='text' AND j.value->>'label'<>'' AND j.value->>'condition' IN ('cortex','default_built_in')
+            AND json_type(j.value,'$.reported_prompt_tokens') IN ('integer','null') AND coalesce(j.value->>'reported_prompt_tokens',0)>=0
+            AND json_type(j.value,'$.agent_ttft_ms') IN ('integer','real') AND json_type(j.value,'$.agent_total_ms') IN ('integer','real')
+            AND j.value->>'agent_ttft_ms' BETWEEN 0 AND 1e100 AND j.value->>'agent_total_ms' BETWEEN 0 AND 1e100),
+        pairs AS (SELECT k,label,sum(iif(arm='cortex',ttft,-ttft)) dt,sum(iif(arm='cortex',elapsed,-elapsed)) de FROM observations
+            GROUP BY k,label HAVING count(*)=2 AND count(DISTINCT arm)=2),
+        deltas AS (SELECT dt,de,row_number() OVER(ORDER BY dt) t,row_number() OVER(ORDER BY de) e FROM pairs),
+        ordered AS (SELECT *,row_number() OVER(PARTITION BY arm ORDER BY prompt IS NULL,prompt) pos,count(prompt) OVER(PARTITION BY arm) cnt FROM observations),
+        summary AS (SELECT arm,round(avg(hit),6) accuracy,avg(prompt) FILTER(WHERE pos BETWEEN (cnt+1)/2 AND (cnt+2)/2) tokens FROM ordered GROUP BY arm)
+        SELECT json_object('runs',n,'total_pairs',total,'cortex_accuracy',c.accuracy,'default_accuracy',b.accuracy,
+            'cortex_prompt_tokens_median',c.tokens,'default_prompt_tokens_median',b.tokens,
+            'ttft_delta',round((SELECT avg(dt) FROM deltas WHERE t BETWEEN (total+1)/2 AND (total+2)/2),3),
+            'total_delta',round((SELECT avg(de) FROM deltas WHERE e BETWEEN (total+1)/2 AND (total+2)/2),3),
+            'cortex_bar',round(1010*c.accuracy,1),'default_bar',round(max(14,1010*b.accuracy),1),'prompt_change',round((c.tokens/b.tokens-1)*100,1))
+            FROM cohort JOIN summary c ON c.arm='cortex' JOIN summary b ON b.arm='default_built_in' WHERE total=(SELECT count(*) FROM pairs)"#
+    one_row(select_rows(db,sql,data,true))
+}

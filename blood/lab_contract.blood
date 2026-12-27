@@ -1,0 +1,23 @@
+namespace cortex
+// Offline recall lab ca1bfce.
+
+// Each row is an immutable revision of one single-valued fact.
+// Half-open logical ticks; until=0 means no scheduled end. IDs start at 1.
+struct Revision { id: u64, scope: u64, fact: u64, since: u64, until: u64, revoked: bool, replaces: u64 }
+struct Decision { id: u64, reason: str }
+struct Signal { id: u64, lexical: u64, semantic: u64, graph: u64 }
+struct Choice { id: u64, score: u64, reason: str }
+
+fn eligible(r: Revision, scope: u64, fact: u64, tick: u64) -> bool {
+    scope != 0 && fact != 0 && r.scope == scope && r.fact == fact && r.id != 0 && !r.revoked && r.since <= tick && (r.until == 0 || tick < r.until)
+}
+
+test "expiration is exclusive and revocation applies even to historical queries" {
+    let r = Revision { id:1, scope:1, fact:2, since:10, until:15, revoked:false, replaces:0 }
+    assert !eligible(r,1,2,9)
+    assert eligible(r,1,2,10)
+    assert !eligible(r,1,2,15)
+    assert !eligible(r,2,2,11)
+    r.revoked = true
+    assert !eligible(r,1,2,11)
+}

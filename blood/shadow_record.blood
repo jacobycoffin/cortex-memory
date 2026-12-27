@@ -1,0 +1,32 @@
+namespace cortex
+
+// Only a test build supplies a recording. Bind its activity snapshot to the
+// eligible row in the same transaction; never trust a supplied action as policy.
+fn record_shadow(db:u64,record:str,threshold:f64) -> bool needs { SQLite } {
+    let fence=provider_fence()
+    let sql=r#"WITH x AS (SELECT ?1->'candidate' c,?1->'request' req,?1->'$.response.answers' a)
+        SELECT json_object('admission',json_array(),'pruning',json_array(json_object(
+        'state',m.state,'choice',a->>'$.action.choice','available',json('true'),'confidence',a->>'$.action.confidence',
+        'useful',a->>'$.still_useful.noul','foundational',a->>'$.foundational.noul','harmful',a->>'$.harmful.noul',
+        'evidence',json(iif(m.harmful_count OR m.false_positive_count,'true','false')))))
+        FROM x, candidate k JOIN memories m ON m.id=k.id WHERE m.id=c->>'$.memory.id'
+        AND m.harmful_count=c->>'$.memory.harmful_count' AND m.false_positive_count=c->>'$.memory.false_positive_count'
+        AND m.used_count=c->>'$.score_evidence.used_count' AND m.helpful_count=c->>'$.score_evidence.helpful_count'
+        AND m.retrieved_count=c->>'$.score_evidence.retrieved_count'
+        AND abs(julianday('now')-julianday(m.created_at)-(c->>'$.score_evidence.age_days'))<0.001
+        AND (req->>'model')=(?1->>'$.response.model') AND (req->'state')=json_object('memory',json_object(
+        'content',m.content,'kind',m.kind,'state',m.state,'importance',m.importance,'relevance_score',c->>'relevance_score',
+        'activity',c->'score_evidence','edge_count',(SELECT count(*) FROM edges WHERE src_id=m.id OR dst_id=m.id))) AND "#
+    sql.push("k.score<=$threshold AND $fence")
+    let grid=one_row(select_rows(db,sql,record,true))
+    if grid.is_empty() { return false }
+    let decision=policy_grid(grid)
+    if decision.is_empty() { return false }
+    let write=r#"WITH x AS (SELECT ?1->'$[0].candidate' c, ?1->'$[0].response.answers' a,?1->>'$[0].response.model' model,?1->'$[1].pruning[0]' d)
+        INSERT INTO adaptive_pruning_decisions(decision_id,run_id,memory_id,memory_hash,relevance_score,score_evidence_json,action,confidence,reason,status,prior_state,created_at)
+        SELECT decision_id,run_id,id,content_hash,c->>'relevance_score',c->'score_evidence',d->>'branch',d->>'confidence',
+        printf('Automatic LLM judgment (%s). Jev pruning judgment (%s); still_useful %.2f foundational %.2f harmful %.2f; chose %s %.2f; rule: %s.',
+        model,model,a->>'$.still_useful.noul',a->>'$.foundational.noul',a->>'$.harmful.noul',a->>'$.action.choice',a->>'$.action.confidence',d->>'guard'),
+        'proposed',state,stamp FROM job,clock,x,candidate WHERE id=c->>'$.memory.id'"#
+    write_step(db,write,"[$record,$decision]") && scalar(db,"SELECT changes()") == 1
+}

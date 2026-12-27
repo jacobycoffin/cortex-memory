@@ -1,0 +1,52 @@
+namespace cortex
+
+@derive(std.Json)
+struct PriorTurn { query:str, session:str, ids:Vec<str>, cap:u64, budget:u64 }
+
+// Never treat replay against the current store as proof of a causal change.
+// A single read transaction covers both recorded selection and fresh rank.
+fn lesson_drift(path:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let .Some(s)=prepare_rank(path,6) else { return "" }
+    defer release_rank(s)
+    if !command(s.db,"BEGIN") || scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")!=0 { return "" }
+    let raw=select_rows(s.db,r#"SELECT json_object('query',r.query,'session',coalesce(t.session_id,''),'ids',json(t.selected_memory_ids_json),
+        'cap',coalesce(nullif(r.requested_limit,0),6),'budget',coalesce(nullif(r.token_budget,0),700)) FROM memory_traces t JOIN recall_runs r USING(task_id)
+        WHERE t.selected_memory_ids_json NOT IN ('','[]') AND r.query<>'' ORDER BY t.created_at DESC LIMIT 20"#,"",false)
+    if raw=="[]" && scalar(s.db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_replay'")==1 {
+        raw=select_rows(s.db,r#"SELECT json_object('query',r.query,'session',coalesce(t.session_id,''),'ids',json(t.memory_ids_json),'cap',6,'budget',700)
+            FROM recall_replay t JOIN recall_runs r USING(task_id) WHERE r.query<>'' ORDER BY t.created_at DESC LIMIT 20"#,"",false)
+    }
+    let turns=try { std.json.decode<Vec<PriorTurn>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let count=0u64
+    let changed=0u64
+    let disappeared=0u64
+    for turn in turns {
+        if turn.query.trim().is_empty() { continue }
+        if turn.query.len()>4096 || credential(turn.query) || !turn.session.is_empty() || turn.cap!=6 || turn.budget>1999 { return "" }
+        let q=expand_terms(turn.query)?
+        let rows=rank_pool(s,q)?
+        let safe=select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' WHERE ${provider_fence()} ORDER BY j.key",rows,true)
+        let items=try { std.json.decode<Vec<Candidate>>(safe)? } catch { std.json.Bad { .. } => return "" }
+        for item in items { if credential(item.body) || protected_class(item.body)!="technical" { return "" } }
+        let pool=score_candidates(items,q,0.0,false)?
+        if !graph_boost(s,mut pool) { return "" }
+        apply_exclusions(mut pool,items,turn.query,0.0)
+        let picked=select_hits(mut pool,turn.cap,turn.budget,false)
+        let after=try { std.json.decode<Vec<Pick>>(picked)? } catch { std.json.Bad { .. } => return "" }
+        count+=1
+        if after.is_empty() {
+            if !turn.ids.is_empty() { disappeared+=1 }
+            continue
+        }
+        let ids:Vec<str>=[]
+        let difference=false
+        for hit in after {
+            if !turn.ids.contains(hit.id) { difference=true }
+            ids.push(hit.id.clone())
+        }
+        for old in turn.ids { if !ids.contains(old) { difference=true } }
+        if difference { changed+=1 }
+    }
+    if !command(s.db,"ROLLBACK") { return "" }
+    "[{\"basis\":\"drift\",\"turns\":$count,\"changed\":$changed,\"now_empty\":$disappeared}]"
+}

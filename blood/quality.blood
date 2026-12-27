@@ -1,0 +1,108 @@
+namespace cortex
+
+// Read all component reports and sleep windows from one WAL snapshot.
+fn quality_report(path:str) -> str needs { SQLite, std.os.Libc } {
+    let db=surface_open(path,false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let input="["
+    let parts:Vec<str>=["trace-summary","scoring-trend","attention-learning","write-summary","context-feedback","audit"]
+    for op in parts {
+        let value=if op=="scoring-trend" { "[10000,12,${weight_defaults()}]" } else if op=="attention-learning" { "100" } else { "1000" }
+        let item=one_row(select_rows(db,report_sql(op),value,op!="audit"))
+        if item.is_empty() { return "" }
+        if input.len()>1 { input.push(",") }
+        input.push(item)
+    }
+    input.push("]")
+    let sql=r#"WITH recent AS MATERIALIZED (SELECT * FROM sleep_runs ORDER BY started_at DESC LIMIT 100),
+        latest AS (SELECT * FROM recent LIMIT 1),
+        proposals AS (SELECT kind,count(*) n FROM (SELECT * FROM sleep_proposals ORDER BY created_at DESC LIMIT 1000)
+            WHERE status IN ('proposed','applied','revert_review') GROUP BY kind),
+        effects AS (SELECT r.run_id,
+            (SELECT COUNT(*) FROM recall_runs rr
+            WHERE rr.created_at>=COALESCE(r.completed_at,r.started_at)
+            AND rr.created_at<COALESCE(
+            (SELECT MIN(n.started_at) FROM sleep_runs n WHERE n.started_at>r.started_at),
+            '9999-12-31T23:59:59.999+00:00')) recall_runs_after,
+            (SELECT COUNT(*) FROM recall_budget_observations b
+            WHERE b.outcome IN ('helpful','validated')
+            AND COALESCE(b.resolved_at,b.created_at)>=COALESCE(r.completed_at,r.started_at)
+            AND COALESCE(b.resolved_at,b.created_at)<COALESCE(
+            (SELECT MIN(n.started_at) FROM sleep_runs n WHERE n.started_at>r.started_at),
+            '9999-12-31T23:59:59.999+00:00')) helpful_outcomes_after,
+            (SELECT COUNT(*) FROM recall_budget_observations b
+            WHERE b.outcome IN ('harmful','corrected')
+            AND COALESCE(b.resolved_at,b.created_at)>=COALESCE(r.completed_at,r.started_at)
+            AND COALESCE(b.resolved_at,b.created_at)<COALESCE(
+            (SELECT MIN(n.started_at) FROM sleep_runs n WHERE n.started_at>r.started_at),
+            '9999-12-31T23:59:59.999+00:00')) harmful_outcomes_after,
+            (SELECT COUNT(*) FROM pruning_regret p
+            WHERE p.created_at>=COALESCE(r.completed_at,r.started_at)
+            AND p.created_at<COALESCE(
+            (SELECT MIN(n.started_at) FROM sleep_runs n WHERE n.started_at>r.started_at),
+            '9999-12-31T23:59:59.999+00:00')) pruning_regrets_after,
+            (SELECT COUNT(*) FROM sleep_edge_changes c
+            WHERE c.run_id=r.run_id AND c.reversed_at IS NULL) live_edge_changes,
+            (SELECT COUNT(*) FROM sleep_state_changes c
+            WHERE c.run_id=r.run_id AND c.reversed_at IS NULL) live_state_changes,
+            (SELECT COUNT(*) FROM sleep_edge_changes c
+            WHERE c.run_id=r.run_id AND c.reversed_at IS NOT NULL) reversed_edge_changes,
+            (SELECT COUNT(*) FROM sleep_state_changes c
+            WHERE c.run_id=r.run_id AND c.reversed_at IS NOT NULL) reversed_state_changes
+            FROM sleep_runs r ORDER BY r.started_at DESC LIMIT 1),
+        hypotheses AS (SELECT p.proposal_id,p.run_id,p.kind,p.src_id,p.dst_id,p.score,p.evidence_count,
+            p.rationale,p.created_at,r.mode,r.completed_at,
+            (SELECT COUNT(DISTINCT u.task_id) FROM usage_records u
+            WHERE u.used=1 AND u.memory_id IN (p.src_id,p.dst_id)
+            AND u.created_at>=COALESCE(r.completed_at,r.started_at)) post_use_tasks,
+            (SELECT COUNT(DISTINCT u.task_id) FROM usage_records u
+            WHERE u.used=1 AND u.outcome IN ('helpful','validated')
+            AND u.memory_id IN (p.src_id,p.dst_id)
+            AND COALESCE(u.resolved_at,u.created_at)>=COALESCE(r.completed_at,r.started_at)) positive_tasks,
+            (SELECT COUNT(DISTINCT u.task_id) FROM usage_records u
+            WHERE u.used=1 AND u.outcome IN ('harmful','corrected')
+            AND u.memory_id IN (p.src_id,p.dst_id)
+            AND COALESCE(u.resolved_at,u.created_at)>=COALESCE(r.completed_at,r.started_at)) negative_tasks,
+            CASE WHEN EXISTS(
+            SELECT 1 FROM sleep_edge_changes c WHERE c.run_id=p.run_id
+            AND c.src_id=p.src_id AND c.dst_id=p.dst_id
+            ) OR EXISTS(
+            SELECT 1 FROM sleep_state_changes s WHERE s.run_id=p.run_id
+            AND s.memory_id=p.src_id
+            ) THEN 1 ELSE 0 END applied
+            FROM sleep_proposals p JOIN sleep_runs r ON r.run_id=p.run_id
+            ORDER BY p.created_at DESC,p.score DESC LIMIT 300),
+        context AS (SELECT value item,value->>'usefulness' score FROM json_each(?1,'$[4].items')),
+        noise AS (SELECT id FROM memories WHERE pinned=0 AND protected=0 AND state IN ('active','cold') AND helpful_count+validated_count+confirmed_count+success_count=0
+            AND (lower(source_type) IN ('tool_execution','tool_outcome_aggregation','tool_workflow_aggregation') OR lower(extraction_method) IN ('tool_outcome_observer_v1','tool_outcome_aggregator_v1','tool_workflow_aggregator_v1')))
+        SELECT json_object('generated_at',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),'retrieval',?1->0,'scoring',?1->1,'attention',?1->2,'storage',?1->3,
+            'context_adaptation',json_set(json_remove(?1->4,'$.items','$.claim_boundary'),
+                '$.most_positive',(SELECT json_group_array(json(item)) FROM (SELECT item FROM context ORDER BY score DESC LIMIT 10)),
+                '$.most_downweighted',(SELECT json_group_array(json(item)) FROM (SELECT item FROM context ORDER BY score LIMIT 10))),
+            'health',json_object('duplicate_review_candidates',coalesce((SELECT n FROM proposals WHERE kind='consolidation'),0),
+                'context_review_candidates',coalesce((SELECT n FROM proposals WHERE kind='context_review'),0),
+                'active_contradictions',(SELECT count(*) FROM edges JOIN memories a ON a.id=src_id JOIN memories b ON b.id=dst_id WHERE relation='contradicts' AND a.state IN ('active','cold') AND b.state IN ('active','cold')),
+                'stale_or_inactive_items',(SELECT count(*) FROM memories WHERE state IN ('cold','archived')),
+                'contextless_memories',?1->>'$[5].contextless_memories','audit_ok',?1->'$[5].ok',
+                'unsupported_inferences',(SELECT min(2000,count(*)) FROM memories m WHERE source_category IN ('AGENT_INFERENCE','REFLECTION') AND state IN ('active','cold') AND NOT EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=m.id AND active=1)),
+                'pruning_candidates',(SELECT count(*) FROM noise),'pruning_candidates_by_reason',json((SELECT iif(count(*)>0,json_object('legacy_tool_telemetry',count(*)),'{}') FROM noise)),
+                'unexplained_links',(SELECT count(*) FROM edges e WHERE NOT EXISTS(SELECT 1 FROM edge_evidence v WHERE v.src_id=e.src_id AND v.dst_id=e.dst_id AND v.relation=e.relation AND v.evidence_type<>'legacy_unattributed')),
+                'weak_single_witness_links',(SELECT count(*) FROM edges WHERE relation IN ('related','co_observed','co_used','sleep_replay') AND evidence_count<=1 AND weight<0.35)),
+            'sleep',json_object('runs',(SELECT count(*) FROM recent),'open_proposals_by_kind',(SELECT json_group_object(kind,n) FROM proposals),
+                'latest_run',json((SELECT json_object('run_id',run_id,'mode',mode,'status',status,'cutoff_at',cutoff_at,'episodes_scanned',episodes_scanned,'episodes_replayed',episodes_replayed,'association_proposals',association_proposals,'interference_proposals',interference_proposals,'edge_decay_proposals',edge_decay_proposals,'lifecycle_candidates',lifecycle_candidates,'consolidation_candidates',consolidation_candidates,'dependency_candidates',dependency_candidates,'applied_changes',applied_changes,'reflection_token_budget',reflection_token_budget,'reflection_estimated_tokens',reflection_estimated_tokens,'reflection_billed_tokens',reflection_billed_tokens,'reflection_status',reflection_status,'error',error,'started_at',started_at,'completed_at',completed_at,'report',json(CASE WHEN json_valid(report_json) AND substr(ltrim(report_json),1,1)='{' THEN report_json ELSE '{}' END)) FROM latest)),
+                'latest_observed_effect_window',json((SELECT json_object('run_id',run_id,'recall_runs_after',recall_runs_after,'helpful_outcomes_after',helpful_outcomes_after,'harmful_outcomes_after',harmful_outcomes_after,'pruning_regrets_after',pruning_regrets_after,'live_edge_changes',live_edge_changes,'live_state_changes',live_state_changes,'reversed_edge_changes',reversed_edge_changes,'reversed_state_changes',reversed_state_changes) FROM effects)),
+                'hypotheses',(SELECT json_group_array(json_object('proposal_id',proposal_id,'run_id',run_id,'kind',kind,'src_id',src_id,'dst_id',dst_id,'score',score,'evidence_count',evidence_count,'rationale',rationale,'created_at',created_at,'mode',mode,'completed_at',completed_at,'post_use_tasks',post_use_tasks,'positive_tasks',positive_tasks,'negative_tasks',negative_tasks,'applied',applied,
+                    'hypothesis',CASE WHEN lower(kind) IN ('association','association_reinforcement') THEN 'If this evidence-backed connection is applied, future cues should retrieve both memories more reliably.'
+                    WHEN lower(kind) IN ('edge_downscale','lifecycle') THEN 'If this cooling or pruning change is applied, context cost should fall without later pruning regret.'
+                    WHEN lower(kind)='consolidation' THEN 'If these duplicates are consolidated, retrieval redundancy should fall without losing labeled recall.'
+                    WHEN lower(kind) IN ('interference_review','conflict') THEN 'If this interference is resolved, competing-fact errors should fall on time-labeled questions.'
+                    WHEN lower(kind)='dependency_repair' THEN 'If dependent evidence is repaired, unsupported active inference should fall without hiding valid claims.'
+                    ELSE 'If this proposal is applied, its named quality metric should improve without harming retrieval or reversibility.' END,
+                    'success_metric','Helpful or validated future use without harmful/corrected use.',
+                    'causal_status',iif(applied,'observational_after_apply','proposal_only_no_exposure'),
+                    'evidence_ready',json(iif(applied AND post_use_tasks>=8,'true','false')))) FROM hypotheses WHERE run_id=(SELECT run_id FROM latest))),
+            'claim_boundary','This report measures storage, selection, attributed use, labeled outcomes, and maintenance effects. It does not claim that Cortex caused an answer or task outcome without a controlled test.')"#
+    one_row(select_rows(db,sql,input,true))
+}

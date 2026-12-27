@@ -1,0 +1,70 @@
+namespace cortex
+
+fn learning_report(op:str) -> bool {
+    op=="correction-coverage" || op=="correction-history" || op=="learned-counts" || op=="lesson-counts" || op=="dispute-counts"
+}
+
+// Optional ledgers are lazy-created by Python. Never create them to report zero.
+fn learning_counts(db:u64, op:str) -> str needs { SQLite } {
+    let sql=""
+    if op=="correction-coverage" {
+        sql="SELECT json_object('total',count(*),'corrections',count(*) FILTER(WHERE source_category='USER_CORRECTION'),'supersessions',count(supersedes_id),'retired',count(valid_to)) FROM memories WHERE state<>'archived'"
+    } else if op=="correction-history" {
+        if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='self_corrections'")==0 { return r#"[{"corrections":0,"with_target":0,"undoable":0}]"# }
+        sql="SELECT json_object('corrections',count(*),'with_target',count(nullif(superseded_id,'')),'undoable',count(*)-count(nullif(reverted_at,''))) FROM (SELECT superseded_id,reverted_at FROM self_corrections ORDER BY created_at DESC LIMIT 1000)"
+    } else if op=="learned-counts" {
+        if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='learned_changes'")==0 { return r#"[{"steps":0,"undone":0,"undoable":0}]"# }
+        sql="SELECT json_object('steps',count(*),'undone',count(nullif(undone_at,'')),'undoable',count(*)-count(nullif(undone_at,''))) FROM (SELECT undone_at FROM learned_changes ORDER BY created_at DESC LIMIT 100)"
+    } else if op=="lesson-counts" {
+        let states=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='outcome_lessons'")==0 { "SELECT NULL state WHERE 0" } else { "SELECT state FROM outcome_lessons" }
+        let outcomes=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_outcomes'")==0 { "SELECT NULL memory_id,NULL outcome WHERE 0" } else { "SELECT memory_id,outcome FROM memory_outcomes" }
+        // Python caps by failure count before checking the share, not after.
+        sql="WITH lessons AS ($states), records AS ($outcomes), shortlist AS (SELECT memory_id,sum(outcome='failure') failures,sum(outcome='success') successes FROM records GROUP BY memory_id HAVING failures>=2 ORDER BY failures DESC LIMIT 50) SELECT json_object('lessons',count(*),'open',count(*) FILTER(WHERE state='open'),'outcomes_recorded',(SELECT count(*) FROM records),'failing',(SELECT count(*) FROM shortlist WHERE failures>=successes)) FROM lessons"
+    } else { return dispute_counts(db) }
+    select_rows(db,sql,"",false)
+}
+
+// Union by size; never return a dispute ID, topic, winner or statement.
+fn dispute_counts(db:u64) -> str needs { SQLite } {
+    let raw="[]"
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='disputes'")!=0 {
+        raw=select_rows(db,"SELECT json_array(left_id,right_id,CASE WHEN nullif(winner_id,'') IS NULL THEN 'open' ELSE 'resolved' END) FROM disputes","",false)
+    }
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let positions:Map<str,u64>=Map.new()
+    let parents:Vec<u64>=[]
+    let sizes:Vec<u64>=[]
+    let groups=0u64
+    let largest=0u64
+    let pending=0u64
+    for row in rows {
+        if row.len()!=3 { return "" }
+        if row[2]!="open" { continue }
+        pending+=1
+        let roots:Vec<u64>=[]
+        for i in 0..2 {
+            let at=positions.get(row[i]) ?? parents.len()
+            if at==parents.len() {
+                positions.insert(row[i].clone(),at)
+                parents.push(at)
+                sizes.push(1)
+                groups+=1
+                if largest==0 { largest=1 }
+            }
+            while parents[at]!=at { at=parents[at] }
+            roots.push(at)
+        }
+        if roots[0]!=roots[1] {
+            let big=if sizes[roots[0]]>=sizes[roots[1]] { 0u64 } else { 1u64 }
+            let leader=roots[big]
+            let child=roots[1-big]
+            parents[child]=leader
+            sizes[leader]=sizes[leader]+sizes[child]
+            if sizes[leader]>largest { largest=sizes[leader] }
+            groups-=1
+        }
+    }
+    let total=rows.len()
+    let collapsed=pending-groups
+    "[{\"pairs_recorded\":$total,\"pairs_open\":$pending,\"clusters\":$groups,\"largest\":$largest,\"collapsed\":$collapsed}]"
+}

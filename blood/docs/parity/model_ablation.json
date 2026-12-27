@@ -1,0 +1,118 @@
+{
+  "binary_sha256": "4d139131b2cdc353906321240fb87c53525b6e51e624bd5f180c9d662e16936d",
+  "index": 7,
+  "answers": {
+    "rank": [
+      {
+        "index": 1,
+        "score": 0.30845158620624025
+      }
+    ],
+    "direct": [
+      {
+        "index": 1,
+        "score": 0.40845
+      },
+      {
+        "index": 2,
+        "score": 0.3212
+      }
+    ],
+    "python_graph0_weight0": [
+      {
+        "index": 1,
+        "score": 0.3084515858363655,
+        "components": {
+          "lexical": 0.022222222222222223,
+          "graph": 0.0
+        }
+      }
+    ],
+    "python_graph0_weight0.25": [
+      {
+        "index": 1,
+        "score": 0.3084515858133002,
+        "components": {
+          "lexical": 0.022222222222222223,
+          "graph": 0.0
+        }
+      }
+    ],
+    "blood_graph0": {
+      "index": null,
+      "reason": "weak",
+      "signals": [
+        {
+          "slot": 0,
+          "components": {
+            "lexical": 0,
+            "semantic": 0,
+            "graph": 0
+          },
+          "score": 0,
+          "decision": "weak",
+          "reason": "weak"
+        },
+        {
+          "slot": 1,
+          "components": {
+            "lexical": 0,
+            "semantic": 0,
+            "graph": 0
+          },
+          "score": 0,
+          "decision": "weak",
+          "reason": "weak"
+        }
+      ]
+    },
+    "python_graph1_weight0": [
+      {
+        "index": 1,
+        "score": 0.40845157915462016,
+        "components": {
+          "lexical": 0.022222222222222223,
+          "graph": 1.0
+        }
+      }
+    ],
+    "python_graph1_weight0.25": [
+      {
+        "index": 1,
+        "score": 0.4084515791289449,
+        "components": {
+          "lexical": 0.022222222222222223,
+          "graph": 1.0
+        }
+      }
+    ],
+    "blood_graph1": {
+      "index": null,
+      "reason": "weak",
+      "signals": [
+        {
+          "slot": 0,
+          "components": {
+            "lexical": 0,
+            "semantic": 0,
+            "graph": 0
+          },
+          "score": 0,
+          "decision": "weak",
+          "reason": "weak"
+        },
+        {
+          "slot": 1,
+          "components": {
+            "lexical": 0,
+            "semantic": 0,
+            "graph": 0
+          },
+          "score": 0,
+          "decision": "weak",
+          "reason": "weak"
+        }
+      ]
+    }
+  }
+}

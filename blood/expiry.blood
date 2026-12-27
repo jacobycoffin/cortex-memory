@@ -1,0 +1,32 @@
+namespace cortex
+
+// Reviews are questions, not authority to expire or change a record.
+@derive(std.Json)
+struct ExpiryRequest { kind:str, volatility:str, at:str }
+
+fn expiry_preview(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let data=try { std.json.decode<ExpiryRequest>(arg)? } catch { std.json.Bad { .. } => return "" }
+    let kind=lower_ascii(data.kind.trim())
+    let flow=lower_ascii(data.volatility.trim())
+    let permanent:Vec<str>=["identity","preference","procedure","procedural","commitment","correction","schema"]
+    let short:Vec<str>=["episode","episodic","operational","tool"]
+    let days:u64=if flow=="seasonal" { 90 } else if flow=="durable" || permanent.contains(kind) { 0 } else if flow=="ephemeral" || short.contains(kind) { 30 } else { 90 }
+    let label=if days==0 { "permanent" } else { "review_$days" }
+    if !expiry_instant(db,data.at) { return "" }
+    select_rows(db,"SELECT json_object('expiry_class','$label','review_after',CASE WHEN $days>0 THEN strftime('%Y-%m-%dT%H:%M:%S+00:00',?1,'+$days days') END) WHERE datetime(?1) IS NOT NULL",data.at,true)
+}
+
+fn expiry_instant(db:u64,at:str) -> bool needs { SQLite,CueRegex } {
+    cue(at,r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+]00:00$"#)==1 && !at.starts_with("0000") &&
+    select_rows(db,"SELECT 1 WHERE strftime('%Y-%m-%dT%H:%M:%S+00:00',julianday(?1))=?1",at,true)=="[1]"
+}
+
+fn expiry_summary(db:u64,at:str) -> str needs { SQLite,CueRegex } {
+    if !expiry_instant(db,at) { return "" }
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='memory_expiry'")
+    if exists==0 { return r#"[{"assigned":0,"due":0,"by_class":{}}]"# }
+    if exists!=1 || scalar(db,"SELECT count(*) FROM memory_expiry WHERE expiry_class NOT IN ('review_30','review_90','permanent') OR expiry_class IS NULL")!=0 { return "" }
+    // report() includes archived assignments, unlike due(). Do not return their bodies.
+    let sql="WITH overdue AS (SELECT expiry_class,count(*) n FROM memory_expiry WHERE review_after IS NOT NULL AND review_after<=?1 GROUP BY expiry_class) SELECT json_object('assigned',(SELECT count(*) FROM memory_expiry),'due',coalesce(sum(n),0),'by_class',json_group_object(expiry_class,n)) FROM overdue"
+    select_rows(db,sql,at,true)
+}

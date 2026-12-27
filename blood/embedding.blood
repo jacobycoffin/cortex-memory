@@ -1,0 +1,45 @@
+namespace cortex
+
+extern service Ort {
+    fn load(path: [u8]) -> i32 = "cortex_model";
+    fn cls(ids: [u64], mut output: [f32]) -> i32 = "cortex_cls";
+}
+
+// Match embeddings.MAX_LEN, not the shorter standalone tokenizer fixture.
+fn bge_ids(tok: Tokenizer, text: str) -> Vec<u64> {
+    tok.encode_limit(text,512)
+}
+
+fn embedding(tok: Tokenizer, text: str) -> Option<Vec<f32>> needs { Ort } {
+    let ids = bge_ids(tok,text)
+    let v: Vec<f32> = Vec.filled(384,0.0)
+    if Ort.cls(ids.view_of(),mut v.view_of_mut()) != 1 { return .None }
+    let norm: f32 = 0.0
+    for x in v { norm += x*x }
+    if !norm.is_finite() || norm <= 0.0 { return .None }
+    let scale = norm.sqrt()
+    for i in 0..v.len() { v[i] = v[i]/scale }
+    .Some(v)
+}
+
+struct SemanticHit { idx: u64, id: str, sim: f32 }
+
+fn semantic_hints(mut b: Brain, folder: str, scope: str, query: str) -> bool needs { Ort, std.sys.Fs } {
+    let .Some(tok) = Tokenizer.load("$folder/tokenizer.json") else { return false }
+    if Ort.load(std.bytes.of_str("$folder/model_optimized.onnx")) != 1 { return false }
+    let .Some(q) = embedding(tok,"Represent this sentence for searching relevant passages: $query") else { return false }
+    let hits: Vec<SemanticHit> = []
+    for i in 0..b.rows.len() {
+        let r = b.rows[i]
+        if !r.active || !r.key.starts_with("$scope\t") { continue }
+        let .Some(v) = embedding(tok,r.text) else { return false }
+        let sim: f32 = 0.0
+        for j in 0..q.len() { sim += q[j]*v[j] }
+        if sim >= 0.60 { hits.push(SemanticHit { idx:i, id:r.id.clone(), sim }) }
+    }
+    hits.sort_by { a,c => if a.sim == c.sim { c.id.cmp(a.id) } else if a.sim > c.sim { .Less } else { .Greater } }
+    for i in 0..std.num.min(hits.len(),10) {
+        b.hints.insert(hits[i].idx,std.num.min(200,(hits[i].sim*200.0).round_ties_even().to_u64()))
+    }
+    true
+}

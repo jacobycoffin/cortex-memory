@@ -1,0 +1,112 @@
+namespace cortex
+
+// Calendar arithmetic uses an ephemeral SQLite handle only. Resolve in rule
+// order, not text order: the longer yesterday phrase must be protected first.
+priv fn anchor_day(db:u64,at:str,phrase:str,rule:u64) -> str needs { SQLite,CueRegex } {
+    let words=spans_for(phrase,"()([a-z]+|[0-9]+)")
+    let token=""
+    let number="0"
+    let i:u64=0
+    while i<words.len() {
+        let part=lower_ascii(cut_text(phrase,words[i],words[i+1]))
+        if part.byte(0)>=48 && part.byte(0)<=57 { number=part.clone() }
+        else if rule!=13 || i==0 { token=part.clone() }
+        i+=2
+    }
+    if token.len()>3 { token=cut_text(token,0,3) }
+    let sql=r#"WITH input AS (SELECT ?1->>0 d, cast(?1->>1 AS INTEGER) k, cast(?1->>2 AS INTEGER) n, ?1->>3 t),
+    parts AS (SELECT *, (cast(strftime('%w',d) AS INTEGER)+6)%7 wd,
+        (instr('montuewedthufrisatsun',t)-1)/3 target,
+        printf('%02d-%02d',1+(instr('janfebmaraprmayjunjulaugsepoctnovdec',t)-1)/3,n) md,
+        date(d,'start of month',case k when 6 then '-1 month' when 7 then '+1 month' else '-1 year' end) first FROM input),
+    dates AS (SELECT *, printf('%04d-%s',cast(substr(d,1,4) AS INTEGER)-(md>substr(d,6)),md) named,
+        substr(first,1,8)||substr(d,9) shifted FROM parts)
+    SELECT json_quote(coalesce(CASE
+        WHEN k<=3 THEN date(d,printf('%d days',k-2))
+        WHEN k<=5 THEN date(d,printf('%d days',(case k when 4 then -7 else 7 end)-wd))
+        WHEN k<=8 THEN case when date(shifted,'+0 days')=shifted then shifted else date(first,'+27 days') end
+        WHEN k<=10 THEN date(d,printf('%d days',case k when 9 then -n else n end))
+        WHEN k=11 THEN date(d,printf('-%d days',1+(wd-target+6)%7))
+        WHEN k=12 THEN date(d,printf('+%d days',1+(target-wd+6)%7))
+        WHEN date(named,'+0 days')=named THEN named END,'')) FROM dates"#
+    let raw=select_rows(db,sql,"[${std.json.encode(at)},$rule,${std.json.encode(number)},${std.json.encode(token)}]",true)
+    let days=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if days.len()==1 { return days[0].clone() }
+    ""
+}
+
+fn anchor_preview(args:Vec<str>) -> str needs { SQLite,CueRegex } {
+    let at="now"
+    let text=""
+    let i:u64=1
+    let literal=false
+    while i<args.len() {
+        let arg=args[i]
+        if !literal && arg=="--" { literal=true }
+        else if !literal && (arg=="--at" || arg.starts_with("--at=")) {
+            if arg=="--at" { i+=1; if i>=args.len() { return "" }; at=args[i].clone() }
+            else { at=cut_text(arg,5,arg.len()) }
+            if cue(at,"^[0-9]{4}-[0-9]{2}-[0-9]{2}$$")!=1 { return "" }
+        } else {
+            if !literal && arg.starts_with("-") && arg!="-" { return "" }
+            if !text.is_empty() { text.push(" ") }
+            text.push(arg)
+        }
+        i+=1
+    }
+    if text.is_empty() { return "pass some text" }
+    if text.len()>8192 || credential(text) || protected_class(text)!="technical" { return "" }
+    calendar_text(text,at,true)
+}
+
+fn calendar_text(input:str,at:str,describe:bool) -> str needs { SQLite,CueRegex } {
+    // The common extraction path has no date vocabulary. No clock or DB then.
+    if !describe && cue(input,r#"\b(today|tomorrow|yesterday|last|next|days?|jan[a-z]*|feb[a-z]*|mar[a-z]*|apr[a-z]*|may|jun[a-z]*|jul[a-z]*|aug[a-z]*|sep[a-z]*|oct[a-z]*|nov[a-z]*|dec[a-z]*)\b"#)==0 { return input.clone() }
+    let text=input.clone()
+    let handle:Vec<u64>=[0]
+    let name=terminated(":memory:")
+    let rc=SQLite.open(name.view_of(),mut handle.view_of_mut(),6,0)
+    let db=handle[0]
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if rc!=0 { return "" }
+    let day=anchor_day(db,at,"today",2)
+    if day.is_empty() || (at!="now" && day!=at) { return "" }
+    let patterns:Vec<str>=["the day before yesterday","yesterday","today","tomorrow","last week","next week","last month","next month","last year",
+        "[0-9]{1,2}[[:space:]]+days?[[:space:]]+ago","in[[:space:]]+[0-9]{1,2}[[:space:]]+days?",
+        "last[[:space:]]+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)",
+        "next[[:space:]]+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)",
+        "(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|jun(e)?|jul(y)?|aug(ust)?|sep(t|tember)?|oct(ober)?|nov(ember)?|dec(ember)?)[[:space:]]+[0-9]{1,2}(st|nd|rd|th)?"]
+    let detail=""
+    for k in 0..patterns.len() {
+        let pattern=r#"()\b("#
+        pattern.push(patterns[k])
+        pattern.push(r#")\b"#)
+        let offsets=spans_for(text,pattern)
+        let result=""
+        let pos:u64=0
+        let j:u64=0
+        while j<offsets.len() {
+            let start=offsets[j]
+            let end=offsets[j+1]
+            result.push(cut_text(text,pos,end))
+            let tail=cut_text(text,end,if end+16<text.len() { end+16 } else { text.len() })
+            if cue(tail,r#"^[[:space:]]*\([0-9]{4}-[0-9]{2}-[0-9]{2}\)"#)==0 {
+                let phrase=cut_text(text,start,end)
+                let value=anchor_day(db,day,phrase,k)
+                if !value.is_empty() {
+                    result.push(" ($value)")
+                    if !detail.is_empty() { detail.push(", ") }
+                    detail.push("$phrase -> $value")
+                }
+            }
+            pos=end
+            j+=2
+        }
+        result.push(cut_text(text,pos,text.len()))
+        text=result
+    }
+    if !describe { return text }
+    if detail.is_empty() { detail="nothing to anchor" }
+    "$text\nresolved: $detail"
+}

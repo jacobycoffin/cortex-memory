@@ -1,0 +1,185 @@
+{
+  "binary_sha256": "4d139131b2cdc353906321240fb87c53525b6e51e624bd5f180c9d662e16936d",
+  "cases": {
+    "cli-api": {
+      "operation": "harness-contract",
+      "reference": "python",
+      "abba_ms": [
+        238.578,
+        5.035,
+        5.245,
+        243.708
+      ],
+      "reference_ms": 241.143,
+      "native_ms": 5.140000000000001
+    },
+    "provider-hermes": {
+      "operation": "provider",
+      "reference": "python",
+      "abba_ms": [
+        300.329,
+        23.234,
+        32.696,
+        273.855
+      ],
+      "reference_ms": 287.092,
+      "native_ms": 27.965
+    },
+    "storage": {
+      "operation": "stats",
+      "reference": "python",
+      "abba_ms": [
+        279.982,
+        8.155,
+        8.145,
+        263.014
+      ],
+      "reference_ms": 271.49800000000005,
+      "native_ms": 8.149999999999999
+    },
+    "retrieval": {
+      "operation": "rank",
+      "reference": "python",
+      "abba_ms": [
+        271.792,
+        11.605,
+        10.443,
+        256.019
+      ],
+      "reference_ms": 263.90549999999996,
+      "native_ms": 11.024000000000001
+    },
+    "admission": {
+      "operation": "write-decisions",
+      "reference": "python",
+      "abba_ms": [
+        277.636,
+        7.281,
+        7.039,
+        239.313
+      ],
+      "reference_ms": 258.47450000000003,
+      "native_ms": 7.16
+    },
+    "cognition": {
+      "operation": "plan",
+      "reference": "python",
+      "abba_ms": [
+        222.52,
+        5.663,
+        5.379,
+        255.82
+      ],
+      "reference_ms": 239.17000000000002,
+      "native_ms": 5.521
+    },
+    "relations-entities": {
+      "operation": "graph",
+      "reference": "python",
+      "abba_ms": [
+        261.45,
+        15.138,
+        18.738,
+        249.485
+      ],
+      "reference_ms": 255.4675,
+      "native_ms": 16.938
+    },
+    "lifecycle": {
+      "operation": "pruning-report",
+      "reference": "python",
+      "abba_ms": [
+        288.821,
+        7.089,
+        6.676,
+        258.342
+      ],
+      "reference_ms": 273.5815,
+      "native_ms": 6.8825
+    },
+    "sync-federation": {
+      "operation": "devices",
+      "reference": "python",
+      "abba_ms": [
+        238.748,
+        7.063,
+        5.38,
+        246.817
+      ],
+      "reference_ms": 242.7825,
+      "native_ms": 6.2215
+    },
+    "viewer": {
+      "operation": "panel",
+      "reference": "python",
+      "abba_ms": [
+        256.969,
+        5.074,
+        5.871,
+        249.697
+      ],
+      "reference_ms": 253.333,
+      "native_ms": 5.4725
+    },
+    "observability": {
+      "operation": "traces",
+      "reference": "python",
+      "abba_ms": [
+        264.377,
+        7.452,
+        6.229,
+        248.782
+      ],
+      "reference_ms": 256.5795,
+      "native_ms": 6.8405000000000005
+    },
+    "evaluation": {
+      "operation": "paired",
+      "reference": "python",
+      "abba_ms": [
+        261.935,
+        9.236,
+        8.991,
+        272.91
+      ],
+      "reference_ms": 267.4225,
+      "native_ms": 9.1135
+    },
+    "security-privacy": {
+      "operation": "policy",
+      "reference": "python",
+      "abba_ms": [
+        243.473,
+        5.215,
+        4.907,
+        261.6
+      ],
+      "reference_ms": 252.53650000000002,
+      "native_ms": 5.061
+    },
+    "operations": {
+      "operation": "status",
+      "reference": "python",
+      "abba_ms": [
+        309.938,
+        6.997,
+        8.384,
+        268.234
+      ],
+      "reference_ms": 289.086,
+      "native_ms": 7.6905
+    },
+    "rust-service": {
+      "operation": "sleep-status",
+      "reference": "rust",
+      "abba_ms": [
+        7.73,
+        6.952,
+        7.081,
+        8.362
+      ],
+      "reference_ms": 8.046,
+      "native_ms": 7.016500000000001
+    }
+  }
+}

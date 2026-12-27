@@ -1,0 +1,474 @@
+namespace cortex
+
+// Lexical recall read model: one recall JSON command matching the pinned Rust
+// store lexical query. Read-only; no provider, writer or log surface.
+
+const DEFAULT_LIMIT: i64 = 6
+const NOTE_NO_MATCH: str = "no match"
+const NOTE_NO_TOKENS: str = "no fts tokens"
+const NOTE_FTS_MISSING: str = "memory_fts is missing"
+const NOTE_BREAKDOWN: str = "why is the last recorded breakdown, not the lexical score"
+const NOTE_LEXICAL_ONLY: str = "lexical read model; semantic fusion stays in the Python retriever"
+const NOTE_CORRUPT: str = "unreadable: file is not a database"
+
+struct RecallParse { ok: bool, message: str, query: str, limit: i64 }
+struct Weight { word: str, value: f64 }
+
+fn usage_text() -> str {
+    let text = "usage:\n  cortex-cli [--db PATH] recall QUERY --json [--limit N]\n  cortex-cli [--db PATH] status --json\n  cortex-cli [--db PATH] remember TEXT --json [--kind KIND]\n  cortex-cli [--db PATH] sleep-status --json\n\n--db defaults to "
+    text.push(r#"$CORTEX_DB"#)
+    text.push(", else ")
+    text.push(r#"$HERMES_HOME"#)
+    text.push("/cortex/cortex.db, else ~/.hermes/cortex/cortex.db.\n--json is required. stdout is one JSON object and schema_version is 1.\n\nexit 0  the command finished\nexit 1  recall found nothing\nexit 2  bad usage\nexit 3  the store is unreadable, or cortex-memory could not be run")
+    text
+}
+
+fn recall_parse_fail(message: str) -> RecallParse {
+    RecallParse { ok: false, message: message.clone(), query: "", limit: 0 }
+}
+
+fn parse_recall(args: Vec<str>, start: u64) -> RecallParse {
+    let json = false
+    let positionals: Vec<str> = []
+    let limit: i64 = DEFAULT_LIMIT
+    let index = start
+    while index < args.len() {
+        let text = args[index]
+        if text == "--" {
+            index += 1
+            while index < args.len() {
+                positionals.push(args[index].clone())
+                index += 1
+            }
+            break
+        }
+        if text == "--json" {
+            json = true
+            index += 1
+            continue
+        }
+        if text == "--limit" {
+            index += 1
+            if index >= args.len() { return recall_parse_fail("--limit needs a positive integer") }
+            let raw = args[index]
+            let value = try { std.num.parse_i64(raw)? } catch {
+                std.Malformed { .. } => return recall_parse_fail("--limit needs a positive integer"),
+                std.Overflow { .. } => return recall_parse_fail("--limit needs a positive integer")
+            }
+            if value <= 0 { return recall_parse_fail("--limit needs a positive integer") }
+            limit = value
+            index += 1
+            continue
+        }
+        if text == "--kind" { return recall_parse_fail("unknown flag --kind") }
+        if text.starts_with("-") { return recall_parse_fail("unknown flag $text") }
+        positionals.push(text.clone())
+        index += 1
+    }
+    if !json { return recall_parse_fail("--json is required") }
+    if positionals.is_empty() { return recall_parse_fail("recall needs a query") }
+    if positionals.len() != 1 { return recall_parse_fail("recall takes one query") }
+    RecallParse { ok: true, message: "", query: positionals[0].clone(), limit }
+}
+
+fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value.is_empty() { return .None }
+    .Some(value)
+}
+
+fn home_path() -> str needs { std.sys.Env } {
+    let .Some(value) = env_non_empty("HOME") else { return "." }
+    value
+}
+
+fn expand_home(path: str) -> str needs { std.sys.Env } {
+    let home = home_path()
+    if path == "~" { return home }
+    if path.starts_with("~/") {
+        let rest = path[2..path.len()].clone()
+        return "$home/$rest"
+    }
+    path.clone()
+}
+
+fn trim_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+    path[0..end].clone()
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn default_db() -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("CORTEX_DB") is .Some(value) { return value }
+    let home = home_path()
+    let base = if env_non_empty("HERMES_HOME") is .Some(value) { expand_home(value) } else { "$home/.hermes" }
+    let trimmed = trim_slash(base)
+    let primary = "$trimmed/cortex/cortex.db"
+    if !path_exists(primary) {
+        let shared = "$home/.hermes/cortex/cortex.db"
+        if path_exists(shared) { return shared }
+    }
+    primary
+}
+
+// Rust char::is_alphanumeric uses Unicode Alphabetic or Numeric.
+fn is_fts_token_char(ch: std.text.Char) -> bool {
+    std.text.is_alphanumeric(ch)
+}
+
+fn fts_match_query(query: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let current = std.bytes.Bytes.new()
+    let any = false
+    let i: u64 = 0
+    while i < query.len() {
+        let d = std.text.decode_char(query, i)
+        let ch: std.text.Char = d.c
+        if is_fts_token_char(ch) {
+            let cp: u32 = ch
+            current.push_scalar(cp)
+        } else if current.len() > 0 {
+            if any { out.push_str(" AND ") } else { any = true }
+            out.push_byte(34)
+            out.push_str(current.to_str() ?? "")
+            out.push_byte(34)
+            current.clear()
+        }
+        i += d.len
+    }
+    if current.len() > 0 {
+        if any { out.push_str(" AND ") } else { any = true }
+        out.push_byte(34)
+        out.push_str(current.to_str() ?? "")
+        out.push_byte(34)
+        current.clear()
+    }
+    if !any { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+fn component_words(key: str) -> str {
+    if key == "semantic" || key == "semantic_similarity" || key == "lexical" { return "wording match" }
+    if key == "keyword" || key == "bm25" { return "keyword match" }
+    if key == "semantic_fusion" { return "found by meaning" }
+    if key == "recency" { return "recency" }
+    if key == "importance" { return "importance" }
+    if key == "trust" { return "trust" }
+    if key == "confidence" { return "confidence" }
+    if key == "currentness" { return "up-to-dateness" }
+    if key == "usage" || key == "usage_weight" { return "past usefulness" }
+    if key == "activation" { return "how often it comes up" }
+    if key == "graph" || key == "graph_expansion" || key == "association" { return "connected memories" }
+    if key == "entity_anchored" || key == "entity_boost" { return "named-entity match" }
+    if key == "project_match" { return "same project" }
+    if key == "scope_match" { return "same scope" }
+    if key == "goal_match" { return "same goal" }
+    if key == "system_match" { return "same system" }
+    if key == "version_match" { return "same version" }
+    if key == "precondition_match" { return "preconditions match" }
+    std.text.replace(key, "_", " ")
+}
+
+fn round_2(value: f64) -> f64 {
+    if !std.f64.is_finite(value) { return 0.0 }
+    std.f64.round(value * 100.0) / 100.0
+}
+
+fn translate_components(components_json: str) -> Vec<Weight> {
+    let empty: Vec<Weight> = []
+    let doc = std.json.Doc.parse(components_json) catch { std.json.Bad { .. } => return empty }
+    let root = doc.root()
+    if !root.is_object() { return empty }
+    let summed = Map.new<str,f64>()
+    let it = root.fields()
+    let more = true
+    while more {
+        match it.next(root) {
+            .Some(field) => {
+                let key = field.key_str()
+                let node = field.value
+                if key != "shadow_score" && key != "shadow_score_delta" {
+                    if node.is_number() {
+                        if node.as_f64() is .Some(number) {
+                            if std.f64.is_finite(number) && number != 0.0 {
+                                let word = component_words(key)
+                                let previous = summed.lookup(word) ?? 0.0
+                                summed.insert(word, previous + number)
+                            }
+                        }
+                    }
+                }
+            }
+            .None => { more = false }
+        }
+    }
+    let ranked: Vec<Weight> = []
+    for word in summed.keys_view() {
+        let value = summed.lookup(word) ?? 0.0
+        if value != 0.0 { ranked.push(Weight { word: word.clone(), value }) }
+    }
+    ranked.sort_by { left, right =>
+        let la: f64 = std.f64.abs(left.value)
+        let ra: f64 = std.f64.abs(right.value)
+        if la > ra { .Less } else if la < ra { .Greater } else { std.text.cmp(left.word, right.word) }
+    }
+    ranked.truncate(4)
+    ranked.sort_by { left, right => std.text.cmp(left.word, right.word) }
+    ranked
+}
+
+fn lexical_why(score: f64) -> Vec<Weight> {
+    let weights: Vec<Weight> = [Weight { word: "wording match", value: round_2(score) }]
+    weights
+}
+
+fn weights_json(weights: Vec<Weight>) -> str {
+    let out = "{"
+    for i in 0..weights.len() {
+        if i > 0 { out.push(",") }
+        let key = std.json.encode(weights[i].word)
+        let value = std.json.encode(round_2(weights[i].value))
+        out.push("$key:$value")
+    }
+    out.push("}")
+    out
+}
+
+fn score_json(score: f64) -> str {
+    if !std.f64.is_finite(score) { return "null" }
+    std.json.encode(score)
+}
+
+fn recall_envelope(query: str, memories: str, count: str, note: str) -> str {
+    let q = std.json.encode(query)
+    "{\"schema_version\":1,\"query\":$q,\"ranker\":\"lexical\",\"memories\":$memories,\"count\":$count,\"note\":$note}"
+}
+
+fn recall_error_json(query: str, note: str) -> str {
+    recall_envelope(query, "null", "null", std.json.encode(note))
+}
+
+fn bind_text(stmt: u64, value: str) -> bool needs { SQLite } {
+    SQLite.bind(stmt, std.bytes.of_str(value)) == 0
+}
+
+fn row_text(stmt: u64) -> Option<str> needs { SQLite } {
+    let n = SQLite.size(stmt, 0)
+    if n <= 0 || n > 8388608 { return .None }
+    let row: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    if SQLite.copy(stmt, mut row.view_of_mut()) != 1 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    for c in row { bytes.push_byte(c) }
+    try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+fn json_str_field(root: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(node) = root.get(key) else { return .None }
+    if !node.is_str() { return .None }
+    node.as_str()
+}
+
+fn json_node_text(root: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(node) = root.get(key) else { return .None }
+    if node.is_null() { return .None }
+    if node.is_str() { return node.as_str() }
+    .None
+}
+
+fn recall_db(path: str, query: str, limit: i64) -> (u8, str) needs { SQLite, std.os.Libc } {
+    if !path.starts_with("/") || !safe_field(path) {
+        return (3, recall_error_json(query, "unreadable: unavailable private store"))
+    }
+    let open_code: i32 = 0
+    let size_opt = try { private_size(path)? } catch { std.os.Errno { code } => { open_code = code; .None } }
+    if size_opt is .None {
+        if open_code == 2 {
+            return (3, recall_error_json(query, "unreadable: database file does not exist: $path"))
+        }
+        return (3, recall_error_json(query, "unreadable: unavailable private store"))
+    }
+    let name = terminated(path)
+    let handle: Vec<u64> = [0]
+    let rc = SQLite.open(name.view_of(), mut handle.view_of_mut(), DB_READ, 0)
+    let db = handle[0]
+    if db == 0 {
+        return (3, recall_error_json(query, "unreadable: unavailable private store"))
+    }
+    let setup = terminated("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA busy_timeout=5000; BEGIN")
+    if rc != 0 || SQLite.exec(db, setup.view_of(), 0, 0, 0) != 0 {
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, "unreadable: unavailable private store"))
+    }
+
+    let required: Vec<str> = ["meta", "memories", "usage_records", "access_log", "sleep_runs"]
+    let missing: Vec<str> = []
+    let corrupt = false
+    for table in required {
+        let count = scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='$table'")
+        if count < 0 { corrupt = true }
+        else if count == 0 { missing.push(table.clone()) }
+    }
+    if corrupt {
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, NOTE_CORRUPT))
+    }
+    if !missing.is_empty() {
+        let joined = ""
+        for i in 0..missing.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(missing[i])
+        }
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, "not a cortex database: missing $joined"))
+    }
+
+    let match_opt = fts_match_query(query)
+    let .Some(match_query) = match_opt else {
+        let _ = SQLite.close(db)
+        return (2, recall_error_json(query, NOTE_NO_TOKENS))
+    }
+
+    let fts_count = scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_fts'")
+    if fts_count < 0 {
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, NOTE_CORRUPT))
+    }
+    if fts_count == 0 {
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, NOTE_FTS_MISSING))
+    }
+    if limit <= 0 {
+        let _ = SQLite.close(db)
+        return (1, recall_envelope(query, "[]", "0", std.json.encode(NOTE_NO_MATCH)))
+    }
+
+    let breakdown_count = scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='recall_score_breakdown'")
+    if breakdown_count < 0 {
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, NOTE_CORRUPT))
+    }
+    let breakdown_present = breakdown_count > 0
+
+    let sql = "SELECT json_object('id',m.id,'kind',m.kind,'content',m.content,'score',printf('%!.17g',-bm25(memory_fts))"
+    if breakdown_present {
+        sql.push(",'components',(SELECT components_json FROM recall_score_breakdown b WHERE b.memory_id=m.id ORDER BY b.created_at DESC LIMIT 1)")
+    }
+    sql.push(") FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ?1 AND m.state IN ('active','cold') ORDER BY bm25(memory_fts) LIMIT ${limit}")
+
+    let sql_buf = terminated(sql)
+    let out: Vec<u64> = [0]
+    if SQLite.prepare(db, sql_buf.view_of(), -1, mut out.view_of_mut(), 0) != 0 || out[0] == 0 {
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, NOTE_CORRUPT))
+    }
+    let stmt = out[0]
+    if !bind_text(stmt, match_query) {
+        let _ = SQLite.finalize(stmt)
+        let _ = SQLite.close(db)
+        return (3, recall_error_json(query, NOTE_CORRUPT))
+    }
+
+    let hits = ""
+    let slots:Vec<str> = []
+    let count: i64 = 0
+    let failed = false
+    while true {
+        let step = SQLite.step(stmt)
+        if step == 101 { break }
+        if step != 100 { failed = true; break }
+        let .Some(raw) = row_text(stmt) else { failed = true; break }
+        let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => { failed = true; break } }
+        let root = doc.root()
+        let id = json_str_field(root, "id") ?? ""
+        let kind = json_str_field(root, "kind") ?? ""
+        let content = json_str_field(root, "content") ?? ""
+        let score_text = json_str_field(root, "score") ?? "0"
+        let score = try { std.num.parse_f64(score_text)? } catch { std.Malformed { .. } => 0.0 }
+        let weights: Vec<Weight> = []
+        let note = NOTE_LEXICAL_ONLY
+        if breakdown_present {
+            let component_text = json_node_text(root, "components")
+            if component_text is .Some(components) {
+                weights = translate_components(components)
+                note = NOTE_BREAKDOWN
+            } else {
+                weights = lexical_why(score)
+            }
+        } else {
+            weights = lexical_why(score)
+        }
+        let why = weights_json(weights)
+        if count > 0 { hits.push(",") }
+        let id_json = std.json.encode(id)
+        let kind_json = std.json.encode(kind)
+        let content_json = std.json.encode(content)
+        let score_out = score_json(score)
+        if trace_enabled() { slots.push("{\"slot\":$count,\"components\":{\"bm\":$score_out},\"score\":$score_out,\"decision\":\"selected\",\"reason\":\"selected\"}") }
+        let note_json = std.json.encode(note)
+        hits.push("{\"id\":$id_json,\"kind\":$kind_json,\"content\":$content_json,\"score\":$score_out,\"why\":$why,\"note\":$note_json}")
+        count += 1
+    }
+    if trace_enabled() && !failed && count==limit {
+        // Fetch rejected scores only, never the rejected documents. Limit
+        // diagnostic work independently of the result count.
+        let extra=select_rows(db,"SELECT json_quote(printf('%!.17g',-bm25(memory_fts))) FROM memory_fts JOIN memories m ON m.id=memory_fts.memory_id WHERE memory_fts MATCH ?1 AND m.state IN ('active','cold') ORDER BY bm25(memory_fts) LIMIT 1000 OFFSET $limit",match_query,true)
+        let scores=try { std.json.decode<Vec<str>>(extra)? } catch { std.json.Bad { .. } => [] }
+        for score in scores {
+            let value=score_json(std.num.parse_f64(score) ?? 0.0)
+            slots.push("{\"slot\":${slots.len()},\"components\":{\"bm\":$value},\"score\":$value,\"decision\":\"limit\",\"reason\":\"limit\"}")
+        }
+    }
+    let _ = SQLite.finalize(stmt)
+    let _ = SQLite.close(db)
+    if failed {
+        return (3, recall_error_json(query, NOTE_CORRUPT))
+    }
+    if trace_enabled() { emit_slots("lexical",slots) }
+    if count == 0 {
+        return (1, recall_envelope(query, "[]", "0", std.json.encode(NOTE_NO_MATCH)))
+    }
+    (0, recall_envelope(query, "[$hits]", "${count}", "null"))
+}
+
+pub fn lexical_cli(args: Vec<str>) -> bool needs { std.os.Libc, SQLite, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let db: Option<str> = .None
+    let command: Option<str> = .None
+    let index: u64 = 0
+    let bad = false
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--" { bad = true; break }
+        if arg == "--db" {
+            index += 1
+            if index >= args.len() { bad = true; break }
+            db = .Some(args[index].clone())
+            index += 1
+            continue
+        }
+        if arg.starts_with("-") { bad = true; break }
+        command = .Some(arg.clone())
+        index += 1
+        break
+    }
+    if bad { return false }
+    let .Some(name) = command else { return false }
+    if name != "recall" { return false }
+    let parsed = parse_recall(args, index)
+    if !parsed.ok {
+        let message = parsed.message
+        let usage = usage_text()
+        std.sys.Stdio.eprintln("$message\n\n$usage")
+        std.os.exit(2)
+        return true
+    }
+    let path = if db is .Some(value) { value } else { default_db() }
+    let (code, body) = recall_db(path, parsed.query, parsed.limit)
+    let wrote = try { std.sys.Stdio.write_out("$body\n")?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { std.os.exit(3) }
+    if code != 0 { std.os.exit(code) }
+    true
+}

@@ -1,0 +1,63 @@
+namespace cortex
+
+// Drain an explicit burst of hints against one consistent read snapshot.
+// Return scheduling decisions and aggregate counts, never stale hits or bodies.
+@derive(std.Json)
+struct QueuedHint { session:str, query:str, demand:bool, limit:i32, token_budget:i32, graph_depth:i32 }
+@derive(std.Json)
+struct HintBatch { capacity:u64, hints:Vec<QueuedHint> }
+@derive(std.Json)
+struct HintResult { accepted:Vec<bool>, queued:u64, replaced:u64, dropped:u64, deduplicated:u64, order:Vec<u64>, counts:Vec<u64> }
+
+fn hint_batch(path:str,line:str) -> str needs { SQLite, std.os.Libc, CueRegex } fails { std.Malformed } {
+    let batch=try { std.json.decode<HintBatch>(line)? } catch { std.json.Bad { .. } => return "" }
+    if batch.hints.len()>512 { return "" }
+    let cap=if batch.capacity<1 { 1 } else if batch.capacity>128 { 128 } else { batch.capacity }
+    let accepted:Vec<bool>=[]
+    let queued:u64=0
+    let dropped:u64=0
+    let replaced:u64=0
+    let deduplicated:u64=0
+    let pending:Vec<u64>=[]
+    for i in 0..batch.hints.len() {
+        let h=batch.hints[i]
+        if h.session.is_empty() || h.session.len()>128 || credential(h.session) || credential(h.query) { return "" }
+        if h.query.trim().is_empty() || h.query.len()>4096 || h.limit<0 || h.limit>20 || h.token_budget<0 || h.token_budget>4000 || h.graph_depth<0 || h.graph_depth>2 {
+            accepted.push(false)
+            continue
+        }
+        accepted.push(true)
+        let slot=i
+        let rest:Vec<u64>=[]
+        for j in pending {
+            let prev=batch.hints[j]
+            if prev.session!=h.session { rest.push(j); continue }
+            if prev.query==h.query && prev.limit==h.limit && prev.graph_depth==h.graph_depth && prev.token_budget==h.token_budget {
+                slot=j
+                deduplicated+=1
+                if !h.demand { rest.push(j) }
+            } else { replaced+=1 }
+        }
+        if slot!=i && !h.demand { continue }
+        if slot==i { queued+=1 }
+        let start:u64=0
+        if rest.len()>=cap { start=1; dropped+=1 }
+        pending=[]
+        if h.demand { pending.push(slot) }
+        for j in start..rest.len() { pending.push(rest[j]) }
+        if !h.demand { pending.push(slot) }
+    }
+    let db=surface_open(path,false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let counts:Vec<u64>=[]
+    for i in pending {
+        let key=match_expression(batch.hints[i].query)?
+        let rows=select_rows(db,fts_statement(key.is_empty(),40),key,!key.is_empty())
+        let data=try { std.json.decode<Vec<WarmHit>>(rows)? } catch { std.json.Bad { .. } => return "" }
+        counts.push(data.len())
+    }
+    if !exec_sql(db,"ROLLBACK") || SQLite.same_file(db)!=1 { return "" }
+    std.json.encode(HintResult { accepted, queued, replaced, dropped, deduplicated, order:pending, counts })
+}

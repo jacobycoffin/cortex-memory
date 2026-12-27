@@ -1,0 +1,41 @@
+namespace cortex
+
+// Use only recent, still-visible evidence from this launch's session and
+// audience. The retrieval aid must never replace the query in the ledger.
+priv fn session_terms(text:str) -> Vec<str> {
+    let stop:Vec<str>=["about", "again", "also", "and", "another", "are", "can", "could", "did", "does", "doing", "done", "for", "from", "get", "got", "had", "has", "have", "here", "how", "into", "it", "its", "just", "like", "made", "make", "more", "most", "need", "next", "now", "ok", "okay", "one", "ones", "other", "our", "over", "please", "same", "should", "still", "sure", "than", "that", "the", "them", "then", "there", "these", "they", "this", "those", "under", "use", "using", "very", "want", "was", "were", "what", "when", "where", "which", "why", "will", "with", "would", "yeah", "you", "your"]
+    let out:Vec<str>=[]
+    for word in cue_terms(lower_ascii(text)) {
+        if word.len()>=4 && !stop.contains(word) { out.push(word.clone()) }
+    }
+    out
+}
+
+fn session_rewrite(db:u64,query:str,ctx:str) -> str needs { SQLite,CueRegex } {
+    let original=compact_query(query)
+    if original.is_empty() || original.len()>2000 || !safe_field(original) || refused_write("","",original) || protected_class(original)!="technical" { return "" }
+    let existing=session_terms(original)
+    if existing.len()>2 || scalar(db,"SELECT count(*) FROM pragma_table_info('access_log') WHERE name='blood_channel'")!=1 { return original }
+    let sql="SELECT json_quote(a.query) FROM access_log a JOIN memories m ON m.id=a.memory_id WHERE a.blood_channel=?1->>0 AND a.session_id=?1->>1 AND length(a.query) BETWEEN 1 AND 500 AND ${provider_fence()} ORDER BY a.created_at DESC,a.id DESC LIMIT 8"
+    let raw=select_rows(db,sql,ctx,true)
+    let turns=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return original }
+    let order:Vec<str>=[]
+    let recurring:Vec<str>=[]
+    for text in turns {
+        if !safe_field(text) || refused_write("","",text) || protected_class(text)!="technical" { continue }
+        for word in session_terms(text) {
+            if existing.contains(word) { continue }
+            if !order.contains(word) { order.push(word.clone()) }
+            else if !recurring.contains(word) { recurring.push(word.clone()) }
+        }
+    }
+    let out=original.clone()
+    let added:u64=0
+    for term in order {
+        if !recurring.is_empty() && !recurring.contains(term) { continue }
+        if added>=6 || out.len()+1+term.len()>2000 { break }
+        out.push(" ");out.push(term);added+=1
+    }
+    if credential(out) || protected_class(out)!="technical" { return original }
+    out
+}

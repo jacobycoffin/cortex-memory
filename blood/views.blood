@@ -1,0 +1,89 @@
+namespace cortex
+
+// Trusted operator view: historical and edge rows include non-recallable records.
+fn operator_query(op: str) -> str {
+    if op == "association" || op == "association2" { return graph_statement(op == "association2") }
+    if op == "neighbors" {
+        return r#"SELECT json_object('src_id',src_id,'dst_id',dst_id,'relation',relation,'weight',weight,'evidence_count',evidence_count,'created_at',created_at,'last_reinforced_at',last_reinforced_at,'neighbor_id',neighbor_id) FROM (SELECT e.*, CASE WHEN e.src_id=?1 THEN e.dst_id ELSE e.src_id END AS neighbor_id FROM edges e WHERE e.src_id=?1 OR e.dst_id=?1 ORDER BY e.weight DESC,e.evidence_count DESC LIMIT 30)"#
+    }
+    if op == "versions" {
+        return r#"SELECT json_object('version_id',version_id,'memory_id',memory_id,'content',content,'confidence',confidence,'state',state,'valid_from',valid_from,'valid_to',valid_to,'system_from',system_from,'system_to',system_to,'reason',reason,'source_ref',source_ref) FROM memory_versions WHERE memory_id=?1 ORDER BY system_from"#
+    }
+    if op == "lifecycle" {
+        return r#"SELECT json_object('event_id',event_id,'memory_id',memory_id,'from_state',from_state,'to_state',to_state,'reason',reason,'retention_score',retention_score,'created_at',created_at) FROM lifecycle_events WHERE memory_id=?1 ORDER BY event_id DESC LIMIT 1"#
+    }
+    if op == "history" {
+        return r#"SELECT json_object('version_id',version_id,'content',content,'confidence',confidence,'state',state,'system_from',system_from,'system_to',system_to,'reason',reason) FROM memory_versions WHERE memory_id=?1 ORDER BY system_from"#
+    }
+    if op == "believed" {
+        return r#"WITH visible AS (SELECT v.*,row_number() OVER (PARTITION BY memory_id ORDER BY system_from DESC,version_id DESC) AS seq FROM memory_versions v WHERE system_from<=?1 AND (system_to IS NULL OR system_to='' OR system_to>?1)) SELECT json_object('memory_id',v.memory_id,'content',v.content,'kind',coalesce(m.kind,''),'state',v.state,'confidence',v.confidence,'since',v.system_from,'until',coalesce(v.system_to,'')) FROM visible v LEFT JOIN memories m ON m.id=v.memory_id WHERE seq=1 ORDER BY v.system_from,v.memory_id LIMIT 50"#
+    }
+    if op == "learned" {
+        return r#"SELECT json_object('memory_id',memory_id,'content',content,'system_from',system_from) FROM (SELECT DISTINCT memory_id,content,system_from FROM memory_versions WHERE system_from>json_extract(?1,'$[0]') AND system_from<=json_extract(?1,'$[1]') ORDER BY system_from LIMIT 100)"#
+    }
+    if op == "retired" {
+        return r#"SELECT json_object('memory_id',memory_id,'content',content,'system_to',system_to) FROM (SELECT DISTINCT memory_id,content,system_to FROM memory_versions WHERE system_to>json_extract(?1,'$[0]') AND system_to<=json_extract(?1,'$[1]') ORDER BY system_to LIMIT 100)"#
+    }
+    ""
+}
+
+fn view_instant(arg: str) -> str {
+    if arg.len() == 10 && arg.byte(4) == 45 && arg.byte(7) == 45 { return "${arg}T00:00:00+00:00" }
+    arg.clone()
+}
+
+// CortexStore.stats: split objects to respect older SQLite argument limits.
+fn stats_query() -> str {
+    let sql = ""
+    sql.push(r#"WITH totals AS (SELECT (SELECT COUNT(*) FROM memories) memories, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM edges) edges, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM edge_evidence) edge_evidence, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memories WHERE context_mode='context_dependent') context_dependent_memories, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memories WHERE context_mode='standalone') standalone_memories, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM episodes) episodes, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM access_log) accesses, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM usage_records WHERE outcome='pending') pending_usage, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memories WHERE dirty=1) dirty_memories, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM tool_executions) tool_executions, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM tool_stats) tool_strategies, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM tool_workflows) tool_workflows, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM recall_runs) recall_runs, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_traces) memory_traces, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_trace_events) memory_trace_events, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_write_decisions) memory_write_decisions, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_creation_proposals) memory_creation_proposals, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_creation_proposals WHERE status IN ('pending','needs_context')) pending_memory_creation_proposals, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_context_outcomes) memory_context_outcomes, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_context_terms) memory_context_terms, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM recall_budget_observations WHERE outcome<>'pending') budget_observations, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM metacognitive_predictions) metacognitive_predictions, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM metacognitive_predictions  WHERE outcome IN ('helpful','validated','harmful','corrected')) metacognitive_labels, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM task_outcome_labels WHERE active=1) task_outcome_labels, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM evaluation_cases WHERE active=1) evaluation_cases, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM evaluation_runs WHERE status='completed') evaluation_runs, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM tool_guidance_exposures) tool_guidance_exposures, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM benchmark_runs WHERE status='completed') benchmark_runs, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM pruning_regret) pruning_regrets, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM consolidation_runs WHERE dry_run=0) consolidations, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM sleep_runs) sleep_runs, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM sleep_proposals WHERE status='proposed') sleep_proposals, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM agent_task_observations) agent_tasks, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM controlled_experiments WHERE status='active') active_experiments, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM sleep_trials) sleep_trials, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM summary_candidates WHERE status='proposed') summary_candidates, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM prospective_items WHERE status='open') prospective_open, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM reconsolidation_events) reconsolidation_events, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM document_sources WHERE status='active') documents, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM document_chunks WHERE active=1) document_chunks, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_presentations) memory_presentations, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_refinery_proposals) refinery_proposals, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_recall_sets) recall_sets, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_recall_memberships WHERE revoked_at IS NULL) recall_memberships, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_neighborhoods) neighborhoods, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_neighborhood_evaluations) neighborhood_evaluations, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_neighborhood_decision_events) neighborhood_decision_events, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_experience_events) memory_experience_events, "#)
+    sql.push(r#"(SELECT COUNT(*) FROM memory_recall_memberships rm  JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id  WHERE rs.status='active' AND rm.revoked_at IS NULL  AND rm.eligibility='primary') active_recallable_memories) "#)
+    sql.push(r#"SELECT json_patch(json_object('memories',memories,'edges',edges,'edge_evidence',edge_evidence,'context_dependent_memories',context_dependent_memories,'standalone_memories',standalone_memories,'episodes',episodes,'accesses',accesses,'pending_usage',pending_usage,'dirty_memories',dirty_memories,'tool_executions',tool_executions,'tool_strategies',tool_strategies,'tool_workflows',tool_workflows,'recall_runs',recall_runs,'memory_traces',memory_traces,'memory_trace_events',memory_trace_events,'memory_write_decisions',memory_write_decisions,'memory_creation_proposals',memory_creation_proposals,'pending_memory_creation_proposals',pending_memory_creation_proposals,'memory_context_outcomes',memory_context_outcomes,'memory_context_terms',memory_context_terms,'budget_observations',budget_observations,'metacognitive_predictions',metacognitive_predictions,'metacognitive_labels',metacognitive_labels,'task_outcome_labels',task_outcome_labels,'evaluation_cases',evaluation_cases,'evaluation_runs',evaluation_runs,'tool_guidance_exposures',tool_guidance_exposures,'benchmark_runs',benchmark_runs,'pruning_regrets',pruning_regrets,'consolidations',consolidations,'sleep_runs',sleep_runs,'sleep_proposals',sleep_proposals,'agent_tasks',agent_tasks,'active_experiments',active_experiments,'sleep_trials',sleep_trials,'summary_candidates',summary_candidates,'prospective_open',prospective_open,'reconsolidation_events',reconsolidation_events,'documents',documents,'document_chunks',document_chunks,'memory_presentations',memory_presentations,'refinery_proposals',refinery_proposals,'recall_sets',recall_sets,'recall_memberships',recall_memberships,'neighborhoods',neighborhoods,'neighborhood_evaluations',neighborhood_evaluations,'neighborhood_decision_events',neighborhood_decision_events,'memory_experience_events',memory_experience_events,'active_recallable_memories',active_recallable_memories),json_object('states',(SELECT json_group_object(k,n) FROM (SELECT state AS k,count(*) AS n FROM memories GROUP BY state)),'kinds',(SELECT json_group_object(k,n) FROM (SELECT kind AS k,count(*) AS n FROM memories GROUP BY kind)),'roles',(SELECT json_group_object(k,n) FROM (SELECT record_role AS k,count(*) AS n FROM memories GROUP BY record_role)),'schema_version',34,'db_path',json_extract(?1,'$[0]'),'db_bytes',json_extract(?1,'$[1]'))) FROM totals"#)
+    sql
+}

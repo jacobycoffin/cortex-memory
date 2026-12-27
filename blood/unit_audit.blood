@@ -1,0 +1,45 @@
+namespace cortex
+
+// Compare inert operator templates. Only accept the pinned bytes; never write
+// a unit, contact a service manager, infer a home or execute a rendered line.
+priv fn template_pin(name:str) -> str {
+    match name {
+        "cortex-auto-judge.service.in" => "68432c125351fb3557fbc32771ef4087f3692f3111629d8e899f9bd97ef5ab54",
+        "cortex-dashboard.service.in" => "0b0a7957f2828e398113453c11b6638098ef32e92869a2a9d29ea9607c98a804",
+        "cortex-serve.service.in" => "6c47e67e4f2fafb779d3e5f8b1e24d706bf6f30ffc15ae7144724c756781f263",
+        "cortex-sleep.service.in" => "d24bdacde07acdce6d50bb784e94f74769b80b7ebc04e26b6fb0d5a16f0694aa",
+        "cortex-vault-index.service.in" => "30b8453dac7600f3395ac180b8c38718c2d5cd86de9e90b956864492f84aca25",
+        "cortex-auto-judge.timer" => "6e0643ccf2b13492203ec50161a39d79b49a3f2e9982ba0d07e7220c7fba5a8a",
+        "cortex-sleep.timer" => "3e51dd6882ab424a2649ec03f44bb0ac5d6361606218fa55fc96826a16bb8184",
+        "cortex-vault-index.timer" => "fcb2d06a08c5603af3c2ffc45a1995e404643761d2fbfe79d20ca3cbab7d3192",
+        _ => ""
+    }
+}
+
+@derive(std.Json)
+struct UnitAudit { name:str, template:str, home:str, binary:str, port:u64, vault:str, settings:str }
+
+fn unit_audit(raw:str) -> str needs { SQLite,CueRegex } {
+    if raw.len()>16384 { return "" }
+    let data=try { std.json.decode<UnitAudit>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let expected=template_pin(data.name)
+    if expected.is_empty() || hex_digest(std.bytes.of_str(data.template),64)!=expected { return "" }
+    if data.port==0 || data.port>65535 { return "" }
+    for path in [data.home.clone(),data.binary.clone(),data.vault.clone(),data.settings.clone()] {
+        if cue(path,r#"^/[a-z0-9_./+-]+$"#)!=1 || credential(path) || path.contains("/../") || path.ends_with("/..") || path.ends_with("/") { return "" }
+    }
+    let rendered=data.template.replace("@@HERMES_HOME@@",data.home).replace("@@PYTHON_BIN@@",data.binary).replace("@@BIN@@",data.binary).replace("@@PORT@@","${data.port}").replace("@@AUTO_JUDGE_ENV@@",data.settings).replace("@@VAULT_PATH@@",data.vault)
+    if rendered.contains("@@") { return "" }
+    let digest=hex_digest(std.bytes.of_str(rendered),64)
+    if digest.is_empty() { return "" }
+    let info="{\"sha256\":\"$digest\",\"bytes\":${rendered.len()},\"directives\":["
+    let first=true
+    for line in rendered.split("\n") {
+        if line.starts_with("OnCalendar=") || line.starts_with("OnBootSec=") || line.starts_with("OnUnitActiveSec=") || line.starts_with("RandomizedDelaySec=") || line.starts_with("Persistent=") || line.starts_with("AccuracySec=") || line.starts_with("Unit=") || line.starts_with("Type=") || line.starts_with("PrivateTmp=") || line.starts_with("ProtectSystem=") || line.starts_with("NoNewPrivileges=") {
+            if !first { info.push(",") }
+            info.push(std.json.encode(line)); first=false
+        }
+    }
+    info.push("]}")
+    info
+}

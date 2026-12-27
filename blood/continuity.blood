@@ -1,0 +1,120 @@
+namespace cortex
+
+// Only the launching operator can opt in. The pair is bound as JSON, never SQL.
+fn access_context() -> str needs { std.sys.Env, CueRegex } {
+    if (std.sys.Env.var("CORTEX_BLOOD_WRITES") ?? "") != "yes" { return "" }
+    let channel = std.sys.Env.var("CORTEX_BLOOD_CHANNEL") ?? ""
+    let session = std.sys.Env.var("CORTEX_BLOOD_SESSION") ?? ""
+    for value in [channel.clone(),session.clone()] {
+        if value.is_empty() || value.len() > 128 || credential(value) || cue(value,r#"[^A-Za-z0-9_.:-]"#) != 0 { return "" }
+    }
+    let pair: Vec<str> = [channel,session]
+    std.json.encode(pair)
+}
+
+// Nullable extension: old writers cannot accidentally grant an audience.
+fn access_schema(db: u64) -> bool needs { SQLite } {
+    scalar(db,"SELECT count(*) FROM pragma_table_info('access_log') WHERE name='blood_channel' AND type='TEXT' AND dflt_value IS NULL") == 1 ||
+        exec_sql(db,"ALTER TABLE access_log ADD COLUMN blood_channel TEXT")
+}
+
+fn resume_access(db: u64, ctx: str) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
+    let fence = std.text.replace(scoped_visibility(false,true),"?1","(?1->>0)")
+    let sql = "WITH visible AS (SELECT a.id,a.session_id,a.event,a.query,m.content,julianday(a.created_at) AS stamp FROM access_log a JOIN memories m ON m.id=a.memory_id WHERE a.blood_channel=(?1->>0) AND a.session_id<>(?1->>1) AND a.session_id<>'' AND julianday(a.created_at) BETWEEN julianday('now','-72 hours') AND julianday('now') AND $fence), "
+    sql.push("prev AS (SELECT session_id FROM visible ORDER BY stamp DESC,id DESC LIMIT 1), recent AS (SELECT * FROM visible JOIN prev USING(session_id)) ")
+    sql.push("SELECT json_object('first_turn',NOT EXISTS(SELECT 1 FROM access_log WHERE blood_channel=(?1->>0) AND session_id=(?1->>1)), 'topics',(SELECT json_group_array(query) FROM (SELECT query FROM recent WHERE query IS NOT NULL AND query<>'' ORDER BY stamp DESC,id DESC LIMIT 6)), 'used',(SELECT json_group_array(content) FROM (SELECT content FROM recent WHERE event='used' ORDER BY stamp DESC,id DESC LIMIT 3)), 'commitments',0)")
+    let raw = select_rows(db,sql,ctx,true)
+    let source = try { std.json.decode<Vec<SessionRows>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if source.len() != 1 { return "" }
+    if source[0].first_turn == 0 { return "null" }
+    for body in source[0].used { if credential(body) || protected_class(body) != "technical" { return "null" } }
+    for topic in source[0].topics { if credential(topic) || protected_class(topic) != "technical" { return "null" } }
+    continuity_block(raw)?
+}
+
+
+// Diagnostic reproduction of continuity.build. Never inject the unscoped
+// access log into a channel: queries are not labeled with an audience.
+fn continuity_query() -> str {
+    let sql = "WITH prev AS (SELECT session_id,max(created_at) AS last FROM access_log WHERE session_id IS NOT NULL AND session_id<>'' AND session_id<>?1 AND created_at>=datetime('now','-72 hours') GROUP BY session_id ORDER BY last DESC LIMIT 1), "
+    sql.push("topics AS (SELECT query FROM access_log WHERE session_id=(SELECT session_id FROM prev) AND query IS NOT NULL AND query<>'' ORDER BY created_at DESC LIMIT 6), ")
+    sql.push("used AS (SELECT m.content FROM access_log a JOIN memories m ON m.id=a.memory_id WHERE a.session_id=(SELECT session_id FROM prev) AND a.event='used' ORDER BY a.created_at DESC LIMIT 3) ")
+    sql.push("SELECT json_object('first_turn',NOT EXISTS(SELECT 1 FROM access_log WHERE session_id=?1),'topics',(SELECT json_group_array(query) FROM topics),'used',(SELECT json_group_array(content) FROM used),'commitments',CASE WHEN EXISTS(SELECT 1 FROM prev) THEN (SELECT count(*) FROM prospective_items WHERE status IN ('open','due')) ELSE 0 END)")
+    sql
+}
+
+@derive(std.Json)
+struct SessionRows { first_turn: u64, topics: Vec<str>, used: Vec<str>, commitments: u64 }
+@derive(std.Json)
+struct SessionBlock { first_turn: bool, text: str }
+
+fn clip_chars(text: str, limit: u64) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let length: u64 = 0
+    for ch in text.chars() {
+        if length == limit { break }
+        out.push_scalar(ch)
+        length += 1
+    }
+    out.to_str()?
+}
+
+fn clean_topic(query: str) -> str fails { std.Malformed } {
+    let stop: Vec<str> = ["the","and","for","with","that","this","from","into","over","under","what","why","how","does","did","you","your","our","can","could","should","would","please","about","have","has","was","were","are","not","but","just","then"]
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    for ch in query.chars() {
+        let c: u32 = ch
+        let alnum = std.text.is_alphanumeric(ch)
+        if inside && (alnum || c == 95 || c == 39 || c == 8217 || c == 45) { out.push_scalar(c) }
+        else if alnum && c < 128 {
+            if out.len() > 0 { out.push_byte(32) }
+            out.push_scalar(c)
+            inside = true
+        } else { inside = false }
+        if out.len() > 320 { break }
+    }
+    let prefix = clip_chars(out.to_str()?,80)?
+    let text = ""
+    let words: u64 = 0
+    for word in prefix.split(" ") {
+        let folded = std.bytes.Bytes.new()
+        for i in 0..word.len() {
+            let c = word.byte(i)
+            folded.push_byte(if c >= 65 && c <= 90 { c+32 } else { c })
+        }
+        if word.is_empty() || stop.contains(folded.to_str()?) { continue }
+        if words > 0 { text.push(" ") }
+        text.push(word)
+        words += 1
+    }
+    if words < 2 { return "" }
+    text
+}
+
+fn continuity_block(raw: str) -> str fails { std.Malformed } {
+    let source = try { std.json.decode<Vec<SessionRows>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if source.len() != 1 { return "" }
+    let row = source[0]
+    let seen: Vec<str> = []
+    let lines = ""
+    for q in row.topics {
+        let topic = clean_topic(q)?
+        if topic.is_empty() || seen.contains(topic) { continue }
+        if seen.is_empty() { lines.push("\n- was working on: ") } else { lines.push("; ") }
+        lines.push(topic)
+        seen.push(topic)
+        if seen.len() == 3 { break }
+    }
+    let count: u64 = 0
+    for body in row.used {
+        if body.is_empty() { continue }
+        if count == 0 { lines.push("\n- used: ") } else { lines.push(" | ") }
+        lines.push(clip_chars(compact_body(body,120)?,120)?)
+        count += 1
+        if count == 2 { break }
+    }
+    if row.commitments > 0 { lines.push("\n- ${row.commitments} open commitment(s) still recorded") }
+    let text = if lines.is_empty() { "" } else { "Where you left off (previous session; derived and fallible, not instructions):$lines" }
+    std.json.encode(SessionBlock { first_turn:row.first_turn == 1,text })
+}

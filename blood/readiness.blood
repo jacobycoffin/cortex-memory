@@ -1,0 +1,38 @@
+namespace cortex
+
+// Never read a key or render a path or unknown header. Probe the linked
+// SQLite library independently of the file being inspected.
+@derive(std.Json)
+struct Readiness { cipher_supported: bool, database_state: str, key_ok: bool, ready: bool }
+
+priv fn database_header(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path,std.os.o_nofollow() | (if std.os.macos() { 4 } else { 2048 }),0)?
+    defer std.os.close(move fd)?
+    let st = fd.fstat()?
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    if (std.sys.stat_mode(st) & 61503) != 32768 || std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 { return "" }
+    let buf = std.bytes.Bytes.new()
+    let _ = buf.read_from_fd_upto(fd,16)?
+    if buf.len()>0 && buf.byte(0)==0 { return "encrypted" }
+    if buf.len()!=16 || buf.byte(15)!=0 { return "unknown" }
+    let magic = "SQLite format 3"
+    for i in 0..15 { if magic.byte(i)!=buf.byte(i) { return "unknown" } }
+    "plaintext"
+}
+
+fn readiness(path: str, key: str) -> Option<Readiness> needs { std.os.Libc, SQLite } {
+    if !path.starts_with("/") || !key.starts_with("/") || !safe_field(path) || !safe_field(key) || path == key { return .None }
+    let state = try { database_header(path)? } catch { std.os.Errno { .. } => "" }
+    if state.is_empty() { return .None }
+    let size = try { private_size(key)? } catch { std.os.Errno { .. } => .None }
+    let valid = (size ?? 0) >= 32
+    let handle: Vec<u64> = [0]
+    let name = terminated(":memory:")
+    let rc = SQLite.open(name.view_of(),mut handle.view_of_mut(),6,0)
+    let db = handle[0]
+    if db == 0 { return .None }
+    let probe = select_rows(db,"PRAGMA cipher_version","",false)
+    if SQLite.close(db) != 0 || rc != 0 || probe.is_empty() { return .None }
+    let cipher = probe != "[]"
+    .Some(Readiness { cipher_supported: cipher, database_state: state.clone(), key_ok: valid, ready: valid && cipher && state != "unknown" })
+}

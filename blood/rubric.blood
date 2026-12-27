@@ -1,0 +1,55 @@
+namespace cortex
+
+// Read-only policy preview. The two rubrics have intentionally different
+// vocabularies: how valuable a fact is and how long it lasts are independent.
+@derive(std.Json)
+struct RubricInput { content:str, kind:str, source:str, corroboration:u64 }
+
+priv fn first_markers(text:str, patterns:Vec<str>) -> Vec<str> needs { CueRegex } {
+    let lowered=lower_ascii(text)
+    let hits:Vec<str>=[]
+    for pattern in patterns {
+        let end=if pattern=="port [0-9]+" { "" } else { "([^a-z0-9_]|$$)" }
+        let offsets=spans_for(lowered,"(^|[^a-z0-9_])($pattern)$end")
+        if offsets.len()>=2 { hits.push(cut_text(text,offsets[0],offsets[1])) }
+    }
+    hits
+}
+
+priv fn write_rubric(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let data=try { std.json.decode<RubricInput>(arg)? } catch { std.json.Bad { .. } => return "" }
+    let text=data.content
+    if credential(text) || protected_class(text)!="technical" || credential(data.kind) || !safe_field(data.kind) { return "" }
+    let kind=lower_ascii(data.kind.trim())
+    let stable:Vec<str>=["identity","preference","procedure","procedural","commitment","correction"]
+    let transient:Vec<str>=["episode","episodic","prospective"]
+    let vol="durable"
+    let reason="no volatility marker"
+    let evidence=first_markers(text,["always", "never", "prefers?", "password", "api key", "port [0-9]+", "runs? on", "lives? at", "installed at", "default is", "convention", "requires?"])
+    if !evidence.is_empty() { reason=if stable.contains(kind) { "durable kind and marker" } else { "durable marker" } }
+    else {
+        evidence=first_markers(text,["right now", "at the moment", "today", "tonight", "this (week|morning|afternoon|evening|weekend)", "temporar(y|ily)", "for now", "currently", "on call", "in progress", "until (monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow)", "just (now|finished|started)", "this session"])
+        if !evidence.is_empty() {
+            if stable.contains(kind) { vol="seasonal"; reason="ephemeral marker on a durable kind" }
+            else { vol="ephemeral"; reason="time-bound marker" }
+        } else {
+            evidence=first_markers(text,["school year", "semester", "in (winter|spring|summer|autumn|fall)", "every (summer|winter|spring|fall|autumn|month|year)", "season(al|ally)?", "holiday(s)?", "during the week", "weekends? only", "quarter(ly)?"])
+            if !evidence.is_empty() { vol="seasonal"; reason="recurring marker" }
+            else if stable.contains(kind) { reason="durable kind" }
+            else if transient.contains(kind) || kind=="tool" {
+                vol=if kind=="tool" { "seasonal" } else { "ephemeral" }
+                reason="kind default"; evidence.push(kind.clone())
+            }
+        }
+    }
+    let detail=first_markers(text,["port[[:space:]]*(is[[:space:]]*)?[0-9]+|password|api key|credential|address|path|~/|/root/|https?://"])
+    let temporary=first_markers(text,["right now|today|tonight|this week|temporarily|for now|currently|at the moment"])
+    let hedged=first_markers(text,["maybe|possibly|i think|not sure|probably|might be|i guess"])
+    let fields:Vec<str>=[kind,lower_ascii(data.source),"${data.corroboration}",text.trim(),std.json.encode(detail),std.json.encode(temporary),std.json.encode(hedged),vol,reason,std.json.encode(evidence)]
+    let sql=r#"WITH inputs AS (SELECT ?1->>0 kind,CASE ?1->>0 WHEN 'identity' THEN 95 WHEN 'correction' THEN 86 WHEN 'commitment' THEN 88 WHEN 'decision' THEN 88 WHEN 'preference' THEN 82 WHEN 'prospective' THEN 80 WHEN 'procedure' THEN 75 WHEN 'procedural' THEN 75 WHEN 'semantic' THEN 66 WHEN 'tool' THEN 60 WHEN 'episode' THEN 40 WHEN 'episodic' THEN 40 ELSE 50 END base),
+    modifiers(name,points) AS (VALUES ('user_stated',5*((?1->>1) IN ('user_explicit','user_stated','user_correction'))),('corroborated',min(4,2*cast(?1->>2 AS INTEGER))),('durable_detail',6*((?1->>4)!='[]')),('ephemeral',-5*((?1->>5)!='[]')),('hedged',-8*((?1->>6)!='[]')),('fragment',-5*(length(?1->>3)<20))),
+    total AS (SELECT sum(points) delta FROM modifiers)
+    SELECT json_object('importance',json_object('kind',kind,'importance',min(100,max(5,base+min(16,max(-16,delta))))/100.0,'base',base/100.0,'modifiers',(SELECT json_group_object(name,round(points*0.16/max(16,abs(delta)),4)) FROM modifiers WHERE points!=0)),
+    'volatility',json_object('volatility',?1->>7,'reason',?1->>8,'evidence',json(?1->>9))) FROM inputs,total"#
+    select_rows(db,sql,std.json.encode(fields),true)
+}

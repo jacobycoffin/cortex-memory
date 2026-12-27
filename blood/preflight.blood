@@ -1,0 +1,60 @@
+namespace cortex
+
+// Operator-only neighbour inspection. Return decisions, never neighbouring prose.
+fn dedup_words(text: str) -> Vec<str> needs { CueRegex } {
+    let stop = " a an and are as at be been but by for from had has have in into is it its of on or that the their them then these they this to was were will with "
+    let words: Vec<str> = []
+    let offsets = spans_for(text,r#"()([A-Za-z0-9][A-Za-z0-9_.:/-]*)"#)
+    for i in 0..(offsets.len()/2) {
+        let end = offsets[2*i+1]
+        while end > offsets[2*i] && (text.byte(end-1) == 46 || text.byte(end-1) == 58) { end -= 1 }
+        let token = lower_ascii(cut_text(text,offsets[2*i],end))
+        if !stop.contains(" $token ") && !words.contains(token) { words.push(token) }
+    }
+    words
+}
+
+@derive(std.Json)
+struct DuplicateCheck { action: str, target_id: str, similarity: f64, containment: f64, reason: str }
+
+fn preflight(db: u64, text: str) -> str needs { SQLite, CueRegex } {
+    let verdict = DuplicateCheck {action:"reject",target_id:"",similarity:0.0,containment:0.0,reason:"nothing to write"}
+    if credential(text) { return r#"{"action":"reject","reason":"credential"}"# }
+    if protected_class(text) != "technical" { verdict.reason = "consent required"; return std.json.encode(verdict) }
+    let content = compact_query(text)
+    if content.is_empty() { return std.json.encode(verdict) }
+    let reason = stage_reason(content)
+    if reason != "pending" { verdict.reason = reason; return std.json.encode(verdict) }
+    let words = dedup_words(content)
+    words.sort_by { a,b => match b.len().cmp(a.len()) { .Equal => a.cmp(b), o => o } }
+    let sql = "WITH neighbors AS ("
+    for i in 0..std.num.min(words.len(),3) {
+        if i > 0 { sql.push(" UNION ") }
+        sql.push("SELECT * FROM (SELECT id,content FROM memories WHERE state NOT IN ('tombstoned','deleted') AND content LIKE '%'||(?1->>$i)||'%' ORDER BY created_at DESC LIMIT 200)")
+    }
+    sql.push(") SELECT json_array(id,content) FROM neighbors ORDER BY id")
+    let rows = if words.is_empty() { "[]" } else { select_rows(db,sql,std.json.encode(words),true) }
+    let found = try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return "" }
+    verdict.action = "insert"
+    verdict.reason = ""
+    let top: u64 = 0
+    for item in found {
+        if item[1].len() > 8192 { return "" }
+        let other = dedup_words(item[1])
+        let shared: u64 = 0
+        for token in words.view_of() { if other.contains(token) { shared += 1 } }
+        let union_size = words.len()+other.len()-shared
+        let rounded = (shared*10000+union_size/2)/union_size
+        if rounded < 6000 || rounded <= top { continue }
+        let contained = shared.to_f64()/std.num.min(words.len(),other.len()).to_f64()
+        if rounded < 8500 && contained < 0.8 { continue }
+        if credential(item[0]) { return "" }
+        top = rounded
+        verdict.action = if rounded >= 8500 { "reject" } else { "merge" }
+        verdict.target_id = item[0].clone()
+        verdict.similarity = rounded.to_f64()/10000.0
+        verdict.containment = contained
+        verdict.reason = if rounded >= 8500 { "the same fact verbatim" } else { "a restatement of the same fact" }
+    }
+    std.json.encode(verdict)
+}

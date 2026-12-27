@@ -1,0 +1,50 @@
+namespace cortex
+
+// Preview only, never an instruction to the provider. Python's first matching
+// alternative wins: 'must not' and 'never ever' signal 'must' and 'never'.
+priv fn preference_verdict(label:str,text:str,offsets:Vec<u64>) -> str {
+    let signals:Vec<str>=[]
+    let description=label.clone()
+    for i in 0..(offsets.len()/2) {
+        let signal=cut_text(text,offsets[i*2],offsets[i*2+1])
+        if i<3 {
+            if i==0 { description.push(" (") } else { description.push(", ") }
+            description.push(signal)
+        }
+        signals.push(signal)
+    }
+    if !signals.is_empty() { description.push(")") }
+    if label=="hard" { description.push(": do not deviate; if it cannot be met, say so and ask") }
+    else if label=="firm" { description.push(": deviate only with a stated reason") }
+    else { description.push(": deviate freely, mention that you did") }
+    "[{\"strength\":\"$label\",\"signals\":${std.json.encode(signals)},\"description\":${std.json.encode(description)}}]"
+}
+
+fn preference_check(text:str) -> str needs { CueRegex } {
+    if credential(text) || protected_class(text)!="technical" { return "" }
+    let hard=spans_for(text,r#"()\b(always|never|must|cannot|can't|required|mandatory|no exceptions?|allerg[a-z0-9_]*|intoleran[a-z0-9_]*|budget(ed)? (is|of|at)|max(imum)? (of|spend)|under [$]?[0-9]+|do not (ever|under any)|on no account|absolutely not)\b"#)
+    if !hard.is_empty() { return preference_verdict("hard",text,hard) }
+    let firm_pattern=r#"()\b(prefers?|preferred|rather|please (don't|do not|avoid)|avoid|don't (want|like)|do not (want|like)|hates?|annoy[a-z0-9_]*|strongly|firmly|important to me|make sure|matters?)\b"#
+    let contrast=spans_for(text,r#"()\b(but|except|however|unless)\b"#)
+    if !contrast.is_empty() {
+        let tail=cut_text(text,contrast[1],text.len())
+        let directive=spans_for(tail,firm_pattern)
+        if !directive.is_empty() { return preference_verdict("firm",tail,directive) }
+    }
+    let firm=spans_for(text,firm_pattern)
+    let soft=spans_for(text,r#"()\b(usually|generally|typically|normally|tends? to|often|if (possible|convenient|you can)|when convenient|whenever possible|mildly|slightly|a bit|sometimes|prefer but|nice to have)\b"#)
+    if !soft.is_empty() && (firm.is_empty() || soft[0]<firm[0]) { return preference_verdict("soft",text,soft) }
+    preference_verdict("firm",text,firm)
+}
+
+fn preference_report(db:u64) -> str needs { SQLite } {
+    let table=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='preference_strength'")==0 { "(SELECT NULL strength WHERE 0)" } else { "preference_strength" }
+    select_rows(db,"SELECT json_object('recorded',count(*),'hard',count(*) FILTER(WHERE strength='hard'),'firm',count(*) FILTER(WHERE strength='firm'),'soft',count(*) FILTER(WHERE strength='soft')) FROM $table","",false)
+}
+
+fn revival_summary(db:u64,kind:str,enabled:bool) -> str needs { SQLite,CueRegex } {
+    if cue(kind,r#"^[a-z_]{1,32}$"#)!=1 || credential(kind) { return "" }
+    let sql="WITH revivals AS (SELECT coalesce(m.kind,'') kind,count(*) n FROM lifecycle_events e JOIN memories m ON m.id=e.memory_id WHERE e.to_state='active' AND e.from_state IN ('cold','archived','tombstoned') AND e.created_at>=strftime('%Y-%m-%dT%H:%M:%f','now','-180 days')||'+00:00' GROUP BY coalesce(m.kind,'')), selected AS (SELECT coalesce((SELECT n FROM revivals WHERE kind=lower(?1)),0) amount) "
+    sql.push("SELECT json_object('kind',?1,'revivals',amount,'factor',CASE WHEN $enabled THEN min(3.0,1.0+0.25*amount) ELSE 1.0 END,'window_days',180,'step',0.25,'cap',3.0,'enabled',json('$enabled'),'all',(SELECT json_group_object(kind,n) FROM revivals)) FROM selected WHERE NOT EXISTS(SELECT 1 FROM revivals WHERE kind GLOB '*[^a-z_]*' OR length(kind)>32)")
+    select_rows(db,sql,kind,true)
+}

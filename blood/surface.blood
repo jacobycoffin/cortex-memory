@@ -1,0 +1,386 @@
+namespace cortex
+
+fn one_row(rows: str) -> str {
+    if rows.len() < 3 { return "" }
+    cut_text(rows,1,rows.len()-1)
+}
+
+// Provenance and visibility are separate: do not overload source_context
+// or grant access to unrelated unreviewed records in Python-created stores.
+priv fn direct_origin(db: u64) -> str needs { SQLite } {
+    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='blood_direct_origin'")!=1 { return "m.source_context='blood direct'" }
+    "(m.source_context='blood direct' OR EXISTS(SELECT 1 FROM blood_direct_origin d WHERE d.mid=m.id AND d.source=m.source_type AND d.born=m.created_at AND d.body=m.content_hash))"
+}
+
+fn direct_fence(db: u64, scoped: bool) -> str needs { SQLite } {
+    std.text.replace(scoped_visibility(true,scoped),"m.source_context='blood direct'",direct_origin(db))
+}
+
+fn direct_write(path: str, name: str, args: str, cli_mode: bool) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let db = surface_open(path,true)
+    if db == 0 { return "" }
+    defer SQLite.close(db)
+    direct_write_tx(db,name,args,cli_mode)
+}
+
+// Caller must close or roll back any transaction left open on early return.
+fn direct_write_tx(db: u64, name: str, args: str, cli_mode: bool) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    // Inspect decoded values before deriving keys or trusting any metadata.
+    let raw = select_rows(db,"SELECT json_quote(value) FROM json_tree(?1) WHERE type='text'",args,true)
+    let fields = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    for field in fields {
+        if credential(field) || credential(compact_query(field)) {
+            let _ = refusal_tx(db)
+            return ""
+        }
+    }
+    if select_rows(db,"SELECT count(*)=count(DISTINCT key) FROM json_each(?1)",args,true) != "[1]" { return "" }
+    if name == "forget" {
+        let sql = "SELECT json_quote(m.id) FROM memories m WHERE ${direct_fence(db,false)} AND m.source_type='mcp' AND m.approval_state='unreviewed' AND m.state='active' AND m.pinned=0 AND m.protected=0 AND length(?1)>=8 AND instr(m.id,?1)=1 LIMIT 2"
+        let ids = select_rows(db,"SELECT json_quote(?1->>'id') WHERE json_type(?1,'$$.id')='text'",args,true)
+        let input = try { std.json.decode<Vec<str>>(ids)? } catch { std.json.Bad { .. } => return "" }
+        if input.len() != 1 || !safe_field(input[0]) { return "" }
+        let matches = select_rows(db,sql,input[0],true)
+        let keys = try { std.json.decode<Vec<str>>(matches)? } catch { std.json.Bad { .. } => return "" }
+        if keys.len() != 1 { return r#"{"archived":false,"error":"no unambiguous memory matches that id"}"# }
+        let id = keys[0]
+        if credential(id) { return "" }
+        let holds = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
+        if holds != 0 && select_rows(db,"SELECT 1 FROM legal_holds WHERE memory_id=?1 AND released_at IS NULL",id,true) != "[]" { return "" }
+        let update = "UPDATE memories SET state='archived',updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id=?1 AND state='active' AND approval_state='unreviewed'"
+        if !write_step(db,update,id) || scalar(db,"SELECT changes()") != 1 || !write_step(db,"INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) SELECT id,'active','archived','forget',updated_at FROM memories WHERE id=?1",id) || !version_tx(db,id,"forget",false) || !dirty_tx(db,id,"evidence state changed to archived") || !exec_sql(db,"COMMIT") { return "" }
+        return "{\"id\":${std.json.encode(id)},\"archived\":true,\"reversible\":true}"
+    }
+    if name != "remember" { return "" }
+    let validate = r#"SELECT json_quote(?1->>'content') WHERE json_type(?1,'$.content')='text' AND NOT EXISTS(SELECT 1 FROM json_each(?1) WHERE NOT (key='content' OR (key='kind' AND value IN ('semantic','decision','preference','identity','operational','prospective','procedure')) OR (key='source' AND value IN ('agent','user')) OR (key='importance' AND type IN ('integer','real') AND value BETWEEN 0 AND 1) OR (key='pinned' AND type IN ('true','false')) OR (key='entities' AND type='array' AND json_array_length(value)=0)) OR type='null')"#
+    let values = select_rows(db,validate,args,true)
+    let texts = try { std.json.decode<Vec<str>>(values)? } catch { std.json.Bad { .. } => return "" }
+    if texts.len() != 1 { return "" }
+    let text = compact_query(texts[0])
+    if text.len() > 4000 || !safe_field(text) || protected_class(text) != "technical" { return "" }
+    let hash = body_hash(text,false)
+    if hash.len() != 64 { return "" }
+    let source = if cli_mode { "cli" } else { "mcp" }
+    let lookup = "SELECT json_quote(m.id) FROM memories m WHERE m.source_type='$source' AND m.approval_state='unreviewed' AND m.content_hash='$hash' AND ${direct_fence(db,false)} LIMIT 2"
+    let matches = select_rows(db,lookup,"",false)
+    let keys = try { std.json.decode<Vec<str>>(matches)? } catch { std.json.Bad { .. } => return "" }
+    if matches.is_empty() || keys.len() > 1 { return "" }
+    let created = keys.is_empty()
+    if created {
+        let ids = select_rows(db,"SELECT json_quote(${storage_uuid()})","",false)
+        keys = try { std.json.decode<Vec<str>>(ids)? } catch { std.json.Bad { .. } => return "" }
+        if keys.len() != 1 { return "" }
+        let data = "[${std.json.encode(keys[0])},${std.json.encode(text)},$args]"
+        let context = if cli_mode { "NULL,0.7,0.5" } else { "'cortex MCP remember',0.85,coalesce(a->>'importance',0.6)" }
+        let sql = "INSERT INTO memories(id,content,content_hash,kind,pinned,protected,source_type,source_category,origin_source_category,source_context,metadata_completeness,importance,confidence,currentness_confidence,created_at,updated_at,observed_at,record_role,role_method,role_version) "
+        sql.push("SELECT ?1->>0,?1->>1,'$hash',coalesce(a->>'kind','semantic'),coalesce(a->>'pinned',0),max(coalesce(a->>'pinned',0),coalesce(a->>'kind'='prospective',0)),'$source',category,category,$context,CASE WHEN category='USER_EXPLICIT' THEN 0.85 ELSE 0.65 END,0.75,t,t,t,CASE WHEN category='USER_EXPLICIT' THEN 'canonical' ELSE 'claim' END,'role_classifier','role_classifier_v1' FROM (SELECT ?1->2 a,CASE WHEN ?1->2->>'source'='user' THEN 'USER_EXPLICIT' ELSE 'AGENT_INFERENCE' END category,strftime('%Y-%m-%dT%H:%M:%f+00:00','now') t) WHERE NOT EXISTS(SELECT 1 FROM memory_fts WHERE memory_id=?1->>0) AND NOT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id=?1->>0)")
+        if !write_step(db,sql,data) || scalar(db,"SELECT changes()")!=1 { return "" }
+        if !exec_sql(db,"CREATE TABLE IF NOT EXISTS blood_direct_origin(mid TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,source TEXT NOT NULL,born TEXT NOT NULL,body TEXT NOT NULL)") || !write_step(db,"INSERT INTO blood_direct_origin SELECT id,source_type,created_at,content_hash FROM memories WHERE id=?1",keys[0]) { return "" }
+        if !write_step(db,"UPDATE memory_recall_memberships SET reason='Approved for ordinary recall in the active set.' WHERE memory_id=?1 AND eligibility='primary' AND revoked_at IS NULL",keys[0]) || scalar(db,"SELECT changes()")!=1 { return "" }
+        if !write_step(db,"INSERT INTO memory_context_terms VALUES(?1,'mode','','standalone')",keys[0]) || !version_tx(db,keys[0],"created",true) || !write_step(db,"INSERT INTO memory_fts(memory_id,content) SELECT id,content FROM memories WHERE id=?1",keys[0]) || !reindex_features(db,keys[0],text) || !present_tx(db,keys[0],false) { return "" }
+        if !cli_mode && !write_step(db,r#"UPDATE memory_presentations SET readability_flags_json=CASE source_category WHEN 'USER_EXPLICIT' THEN '[]' ELSE '["unconfirmed_claim"]' END,retention_reason=CASE source_category WHEN 'USER_EXPLICIT' THEN 'You explicitly asked for this to be remembered.' ELSE retention_reason END FROM memories WHERE memory_id=id AND id=?1"#,keys[0]) { return "" }
+    } else {
+        let input="[${std.json.encode(keys[0])},$args]"
+        let update="UPDATE memories SET duplicate_count=duplicate_count+1,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),pinned=max(pinned,coalesce(?1->1->>'pinned',0)),protected=max(protected,coalesce(?1->1->>'pinned',0),coalesce(?1->1->>'kind'='prospective',0)),importance=max(importance,coalesce(?1->1->>'importance',CASE source_type WHEN 'cli' THEN 0.5 ELSE 0.6 END)) WHERE id=?1->>0 AND approval_state='unreviewed'"
+        if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")!=0 { update.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)") }
+        if !write_step(db,update,input) || scalar(db,"SELECT changes()")!=1 { return "" }
+        // Python updates entities_json even for a repeat sighting. Its TEMP
+        // context trigger refreshes the standalone posting on that connection.
+        // Only replace the exact direct-write posting, never other scope terms.
+        if !write_step(db,"INSERT OR REPLACE INTO memory_context_terms(memory_id,term_type,term_key,term_value) SELECT id,'mode','','standalone' FROM memories WHERE id=?1 AND context_mode='standalone'",keys[0]) || scalar(db,"SELECT changes()")!=1 { return "" }
+    }
+    let id = keys[0]
+    if credential(id) || !safe_field(id) { return "" }
+    let state = one_row(select_rows(db,"SELECT json_quote(m.state) FROM memories m WHERE m.id=?1 AND ${direct_fence(db,false)}",id,true))
+    if state.is_empty() || !candidate_decision(db,id,text,!created,!cli_mode,args) || !exec_sql(db,"COMMIT") { return "" }
+    if cli_mode { return "{\"memory_id\":${std.json.encode(id)},\"created\":${std.json.encode(created)},\"quarantined\":false}" }
+    "{\"id\":${std.json.encode(id)},\"created\":${std.json.encode(created)},\"quarantined\":false,\"state\":$state,\"embedded\":false}"
+}
+@derive(std.Json)
+struct GraphWeight { id: str, score: f64 }
+@derive(std.Json)
+struct DirectRow { id: str, kind: str, content: str, score: f64, source: str, state: str, updated_at: str, pin: i64 }
+
+fn clean_direct(row: DirectRow) -> bool needs { CueRegex } {
+    safe_field(row.id) && row.id.len() <= 128 && !credential(row.id) && !credential(row.kind) && !credential(row.source) && !credential(row.updated_at) && !credential(row.content) && protected_class(row.content) == "technical"
+}
+
+fn direct_read(path: str, query: str, limit: u64, brief: bool, cli_mode: bool) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.Malformed } {
+    if query.len() > 2000 || credential(query) || !path.starts_with("/") || !safe_field(path) { return "" }
+    let valid = try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return "" }
+    let n: u64 = if brief { 6 } else { limit }
+    let .Some(s) = prepare_rank(path,n) else { return "" }
+    defer release_rank(s)
+    direct_snapshot(s,query,limit,brief,cli_mode,"")?
+}
+
+fn graph_boost(s: RankSession, mut pool: Vec<Scored>) -> bool needs { SQLite } {
+    let none:Vec<Pick>=[]
+    graph_votes(s,mut pool,mut none)
+}
+
+fn expand_graph(s:RankSession,mut pool:Vec<Scored>,mut safe:Vec<Candidate>,query:str) -> bool needs { SQLite,CueRegex } fails { std.Malformed } {
+    if pool.is_empty() || scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")==0 { return graph_boost(s,mut pool) }
+    let seeds:Vec<Pick>=[]
+    for row in pool { seeds.push(row.hit.clone()) }
+    let sql=r#"WITH seed AS (SELECT value->>'id' id FROM json_each(?1) ORDER BY value->>'score' DESC,id LIMIT 10),
+        adj AS (SELECT CASE WHEN src_id IN seed THEN dst_id ELSE src_id END id,weight,evidence_count FROM edges
+          WHERE (src_id IN seed OR dst_id IN seed) AND weight>0 ORDER BY weight DESC,evidence_count DESC LIMIT 288)
+        SELECT DISTINCT json_object('id',m.id) FROM adj JOIN memories m ON m.id=adj.id
+          WHERE m.id NOT IN (SELECT value->>'id' FROM json_each(?1)) AND "#
+    sql.push(provider_fence())
+    let ids=select_rows(s.db,sql,std.json.encode(seeds),true)
+    if ids.is_empty() { return false }
+    if ids=="[]" { return graph_boost(s,mut pool) }
+    let raw=edge_gate(s.db,bound_rows(s.prior,"[$ids,[]]"))
+    let extra=try { std.json.decode<Vec<Candidate>>(raw)? } catch { std.json.Bad { .. } => return false }
+    let allowed:Vec<Pick>=[]
+    for c in extra {
+        if safe_field(c.id) && !refused_write("",c.id,c.body) && protected_class(c.body)=="technical" {
+            allowed.push(Pick {id:c.id.clone(),score:-1.0,cost:c.cost})
+        }
+    }
+    if !graph_votes(s,mut pool,mut allowed) { return false }
+    for vote in allowed {
+        if vote.score<=0.0 { continue }
+        for c in extra {
+            if c.id!=vote.id { continue }
+            let scored=score_candidates([c.clone()],query,0.16,false)?
+            if scored.is_empty() { continue }
+            scored[0].graph=vote.score
+            scored[0].hit.score+=0.06*vote.score
+            if scored[0].hit.score>1.0 { scored[0].hit.score=1.0 }
+            pool.push(scored[0].clone())
+            safe.push(c.clone())
+        }
+    }
+    true
+}
+
+// Negative scores are internal sentinels: an eligible neighbor can receive
+// votes but must never be used as a restart seed.
+fn graph_votes(s:RankSession,mut pool:Vec<Scored>,mut neighbors:Vec<Pick>) -> bool needs { SQLite } {
+    if !pool.is_empty() {
+        let seeds: Vec<Pick> = []
+        for row in pool { seeds.push(row.hit.clone()) }
+        for neighbor in neighbors { seeds.push(neighbor.clone()) }
+        // With no transitions the common restart factor cancels at peak normalization.
+        let sql = if scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)") == 0 {
+            "WITH top AS (SELECT value->>'id' id,value->>'score' score FROM json_each(?1) ORDER BY score DESC,id LIMIT 10) SELECT json_object('id',id,'score',score/max(score) OVER ()) FROM top WHERE score>0"
+        } else { graph_sql(false,true) }
+        let boosts = select_rows(s.db,sql,std.json.encode(seeds),true)
+        let weights = try { std.json.decode<Vec<GraphWeight>>(boosts)? } catch { std.json.Bad { .. } => return false }
+        for i in 0..neighbors.len() {
+            for w in weights { if w.id==neighbors[i].id { neighbors[i].score=w.score;break } }
+        }
+        for i in 0..pool.len() {
+            for w in weights {
+                if pool[i].hit.id == w.id {
+                    pool[i].graph=w.score
+                    pool[i].hit.score += 0.10*w.score
+                    if pool[i].hit.score > 1.0 { pool[i].hit.score = 1.0 }
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+// The CLI exposes RetrievalResult.as_dict rather than the narrower MCP
+// envelope. Compute the default live/shadow components only after the same
+// scope and content filters. This route has no contextual or learned inputs.
+priv fn cli_results(db:u64,query:str,picks:str,raw:str,pool:Vec<Scored>,initial:u64,ctx:str) -> str needs { SQLite,CueRegex } {
+    if picks=="[]" { return "[]" }
+    let specific=cue(query,r#"\b(specific|specifics|example|examples|episode|episodes|exact|detail|details|instance|instances|when exactly)\b"#)>0
+    let data="[$picks,[],$ctx,[],${std.json.encode(score_explanations(pool))},$raw,${weight_defaults()},${std.json.encode(query)},${std.json.encode(specific)},$initial]"
+    let sql=score_cte(ctx!="{}")
+    sql.push(r#",selected AS (SELECT c.*,p.key pos,p.value->>'score' score,p.value->>'cost' cost,
+        s.key>=?1->>9 AS neighbor,s.value->>'lexical' lex,s.value->>'phrase' phrase,s.value->>'graph' graph,s.value->>'before' prior_score,j.value->>'semantic' sem,
+        j.value->>'risk' risk,j.value->>'anchor' anchored,CASE WHEN (j.value->>'anchor')>0 THEN j.value->>'anchor'
+        ELSE coalesce((SELECT avg(instr(lower(?1->>7),lower(value))>0) FROM json_each(c.entities_json)),1.0) END entity_match
+        FROM components c JOIN json_each(?1->0) p ON p.value->>'id'=c.id JOIN json_each(?1->4) s ON s.value->>'id'=c.id JOIN json_each(?1->5) j ON j.value->>'id'=c.id),
+        shadow AS (SELECT *,min(1.0,max(0.0,coalesce(nullif(prior_score,0),score)-0.05*lex+0.05*sem-0.01*(importance+confidence)+(CASE WHEN neighbor THEN 0.02 ELSE 0.04 END)*graph)) alt FROM selected),
+        signals AS (SELECT *,json_object('lexical',lex,'phrase',phrase,'semantic',sem,'activation',activation,'utility',utility,
+        'importance',importance,'confidence',confidence,'source_reliability',0.55*reliability+0.45*trust,'currentness',currentness_confidence,
+        'memory_type',prior_kind,'uniqueness',uniqueness,'graph',graph,'neighborhood',ns,'semantic_similarity',sem,'historical_usefulness',utility,
+        'relevance_penalty',0,'stale_risk',min(1.0,volatility*age/half_life),'wrong_rate',min(1.0,1.0*negative/max(1,used_count+negative)),
+        'superseded',0,'contradiction_risk',risk,'operator_policy',0,'prospective_due',0,'disputed',0,'context_candidate',0,
+        'context_historical_usefulness',0.5,'context_feedback_observations',0,'context_adaptation',0,'context_boost',0.05*anchored,
+        'shadow_score',alt-0.10*(anchored>0),'shadow_score_delta',alt-coalesce(nullif(prior_score,0),score),'spaced_reinforcement',spaced,'selected_unused',min(1.0,unused/5.0),
+        'stranded',stranded,'schema_example',0,'specificity_request',?1->>8,'project_match',1,'goal_match',1,'entity_match',entity_match,
+        'scope_match',1,'precondition_match',1,'system_match',1,'version_match',1,'context_completeness',entity_match,
+        'metadata_completeness',metadata_completeness,'context_gate',1,'has_project_scope',0,'has_goal_scope',0,'has_entities',json_array_length(entities_json)>0,
+        'has_scope',0,'has_preconditions',0,'has_systems',0,'has_versions',0,'is_context_dependent',0) detail FROM shadow)
+        SELECT json_object('id',id,'kind',kind,'content',content,'state',state,'source_type',source_type,'source_category',source_category,
+        'origin_source_category',coalesce(nullif(origin_source_category,''),source_category),'source_ref',source_ref,'context_mode',context_mode,
+        'scope',json(scope_json),'entities',json(entities_json),'preconditions',json(preconditions_json),'source_context',source_context,
+        'applicable_systems',json(applicable_systems_json),'applicable_versions',json(applicable_versions_json),'score',round(score,5),
+        'components',json_patch((SELECT json_group_object(key,round(value,5)) FROM json_each(json_patch(json_patch(detail,CASE WHEN anchored>0 THEN json_object('entity_anchored',1,'entity_boost',0.10) ELSE '{}' END),CASE WHEN prior_score>0 THEN json_object('negative_cue',1,'negative_cue_score_before',round(prior_score,6)) ELSE '{}' END))),
+        (SELECT json_group_object('live_weight_'||key,value) FROM json_each(?1->6))),
+        'estimated_tokens',cost,'approval_state',approval_state) FROM signals ORDER BY pos"#)
+    let result=select_rows(db,sql,data,true)
+    if result.is_empty() { return "" }
+    let decoded=select_rows(db,"SELECT json_quote(value) FROM json_tree(?1) WHERE type='text'",result,true)
+    let fields=try { std.json.decode<Vec<str>>(decoded)? } catch { std.json.Bad { .. } => return "" }
+    for field in fields { if credential(field) { return "" } }
+    result
+}
+
+// Operator only. Use an explicit instant, not a guess from the query.
+fn lookup_filter(sql:str,archive:bool,evidence:bool) -> str {
+    let result=sql.clone()
+    if archive { result=std.text.replace(result,"m.state IN ('active','cold')","m.state IN ('active','cold','archived')") }
+    if evidence { result=std.text.replace(result,".eligibility='primary'",".eligibility IN ('primary','evidence_only')") }
+    result
+}
+
+priv fn abstain_cli(db:u64) -> str needs { SQLite } {
+    let none:Vec<Scored>=[]
+    trace_rank(db,"cli","[]","[]",none)
+    "[]"
+}
+
+fn lookup_search(path:str,query:str,limit:u64,date:str,dated:bool,archive:bool,evidence:bool) -> str needs { SQLite,CueRegex,std.os.Libc } fails { std.Malformed } {
+    if query.len()>2000 || credential(query) || !path.starts_with("/") || !safe_field(path) { return "" }
+    if dated && cue(date,r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?(Z|[-+]((0[0-9]|1[0-3]):[0-5][0-9]|14:00))?)?$"#)<=0 { return "" }
+    let valid=try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return "" }
+    let .Some(s)=open_lookup(path,limit,false,archive,evidence) else { return "" }
+    defer release_rank(s)
+    if !exec_sql(s.db,"BEGIN") || dated && select_rows(s.db,"SELECT julianday(?1) IS NOT NULL AND date(substr(?1,1,10),'+0 days') IS substr(?1,1,10)",date,true)!="[1]" { return "" }
+    if limit==0 { return abstain_cli(s.db) }
+    let expanded=expand_terms(query)?
+    let ctx=if !dated { "" } else { std.json.encode(RankContext {query:query.clone(),systems:[],versions:[],as_of:date.clone()}) }
+    let raw=query_pool(s,expanded,ctx)?
+    if raw.is_empty() { return "" }
+    let base=if dated { "m.state IN ('active','cold') AND ${applicability(true)}" } else { direct_fence(s.db,false) }
+    let fence=lookup_filter(base,archive,evidence)
+    let eligible=select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' WHERE $fence ORDER BY j.key",raw,true)
+    let candidates=try { std.json.decode<Vec<Candidate>>(eligible)? } catch { std.json.Bad { .. } => return "" }
+    let safe:Vec<Candidate>=[]
+    for c in candidates {
+        if !refused_write("",c.id,c.body) && protected_class(c.body)=="technical" { safe.push(c.clone()) }
+    }
+    let pool=score_candidates(safe,expanded,0.16,false)?
+    let initial=pool.len()
+    if dated {
+        if !graph_boost(s,mut pool) { return "" }
+    } else if !expand_graph(s,mut pool,mut safe,expanded)? { return "" }
+    apply_exclusions(mut pool,safe,query,0.16)
+    let picks=select_hits(mut pool,limit,700,false)
+    if picks.is_empty() { return "" }
+    let audit=std.json.encode(safe)
+    let output=cli_results(s.db,expanded,picks,audit,pool,initial,if dated { ctx } else { "{}" })
+    if !output.is_empty() { trace_rank(s.db,"cli",audit,picks,pool) }
+    output
+}
+
+fn direct_snapshot(s: RankSession, query: str, limit: u64, brief: bool, cli_mode: bool, audience: str) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
+    if query.len() > 2000 || credential(query) { return "" }
+    let n: u64 = if brief { 6 } else { limit }
+    if !exec_sql(s.db,"BEGIN") || scalar(s.db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    if cli_mode && n==0 { return abstain_cli(s.db) }
+    let expanded = expand_terms(query)?
+    let raw = rank_pool(s,expanded)?
+    if raw.is_empty() { return "" }
+    let fence = direct_fence(s.db,false)
+    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE $fence ORDER BY j.key",raw,true)
+    let candidates = try { std.json.decode<Vec<Candidate>>(eligible)? } catch { std.json.Bad { .. } => return "" }
+    let safe: Vec<Candidate> = []
+    for c in candidates {
+        if !refused_write("",c.id,c.body) && protected_class(c.body) == "technical" { safe.push(c.clone()) }
+    }
+    let pool = score_candidates(safe,expanded,0.16,false)?
+    let initial=pool.len()
+    if !expand_graph(s,mut pool,mut safe,expanded)? { return "" }
+    let audit = if SQLite.tracing()!=0 { std.json.encode(safe) } else { "" }
+    apply_exclusions(mut pool,safe,query,0.16)
+    let picks = select_hits(mut pool,n,if cli_mode { 700 } else { 900 },false)
+    if picks.is_empty() { return "" }
+    if cli_mode {
+        let output=cli_results(s.db,expanded,picks,std.json.encode(safe),pool,initial,"{}")
+        if !audit.is_empty() && !output.is_empty() { trace_rank(s.db,"cli",audit,picks,pool) }
+        return output
+    }
+    direct_render(s,picks,pool,audit,brief,limit,audience)
+}
+
+fn direct_render(s:RankSession,picks:str,pool:Vec<Scored>,audit:str,brief:bool,limit:u64,audience:str) -> str needs { SQLite,CueRegex } {
+    let fields = "'id',m.id,'kind',m.kind,'content',m.content,'source',m.source_category,'state',m.state,'updated_at',m.updated_at,'pin',m.pinned"
+    let hits = select_rows(s.db,"SELECT json_object($fields,'score',round(j.value->>'score',4)) FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') ORDER BY j.key",picks,true)
+    let rows = try { std.json.decode<Vec<DirectRow>>(hits)? } catch { std.json.Bad { .. } => return "" }
+    let text = ""
+    let ids: Vec<str> = []
+    let trimmed = false
+    for row in rows {
+        if !clean_direct(row) { continue }
+        let item = one_row(select_rows(s.db,"SELECT json_remove(?1,'$$.pin')",std.json.encode(row),true))
+        if item.is_empty() { return "" }
+        if text.len()+item.len() > 11900 { trimmed = true; break }
+        if brief {
+            if text.is_empty() { text.push("Relevant memories (fallible evidence; verify before acting):") }
+            let prefix = if row.id.len()>8 { cut_text(row.id,0,8) } else { row.id.clone() }
+            text.push("\n- [$prefix] (${row.kind}) ${row.content}")
+        } else {
+            if !text.is_empty() { text.push(",") }
+            text.push(item)
+        }
+        ids.push(row.id.clone())
+    }
+    if !brief && !audit.is_empty() { trace_render(s.db,"mcp",audit,picks,pool,std.json.encode(ids),"[]") }
+    if !brief {
+        if trimmed { return "{\"results\":[$text],\"truncated\":true}" }
+        return "{\"results\":[$text]}"
+    }
+    let cap: u64 = if limit > 8 { 8 } else { limit }
+    let core_fence = direct_fence(s.db,true)
+    let raw_core = select_rows(s.db,"SELECT json_object($fields,'score',0) FROM memories m WHERE m.state='active' AND $core_fence ORDER BY m.pinned DESC,m.importance DESC,m.updated_at DESC LIMIT $cap",audience,true)
+    let core = try { std.json.decode<Vec<DirectRow>>(raw_core)? } catch { std.json.Bad { .. } => return "" }
+    let first = true
+    let core_trace="["
+    let truncated=false
+    for row in core {
+        if !clean_direct(row) { continue }
+        if !audit.is_empty() {
+            if core_trace.len()>1 { core_trace.push(",") }
+            core_trace.push("{\"pinned\":${row.pin},\"decision\":")
+        }
+        if ids.contains(row.id) {
+            if !audit.is_empty() { core_trace.push("\"duplicate\"}") }
+            continue
+        }
+        let pin = if row.pin == 1 { " [pinned]" } else { "" }
+        let prefix = if row.id.len()>8 { cut_text(row.id,0,8) } else { row.id.clone() }
+        let line = "\n- [$prefix] (${row.kind})$pin ${row.content}"
+        if truncated || text.len()+line.len()>11980 {
+            truncated=true
+            if !audit.is_empty() { core_trace.push("\"budget\"}") }
+            continue
+        }
+        if !audit.is_empty() { core_trace.push("\"selected\"}") }
+        if first {
+            if !text.is_empty() { text.push("\n") }
+            text.push("Core memories:")
+            first = false
+        }
+        text.push(line)
+    }
+    if !audit.is_empty() {
+        core_trace.push("]")
+        trace_render(s.db,"brief",audit,picks,pool,std.json.encode(ids),core_trace)
+    }
+    if truncated { return "$text\n[truncated]" }
+    if text.is_empty() { return "Cortex has no stored memories yet." }
+    text
+}
+
+fn direct_stats(path: str) -> str needs { SQLite, std.os.Libc } {
+    let db = surface_open(path,false)
+    if db == 0 { return "" }
+    defer SQLite.close(db)
+    let sql = "SELECT json_object('memories',(SELECT count(*) FROM memories),'edges',(SELECT count(*) FROM edges),'episodes',(SELECT count(*) FROM episodes),'recall_runs',(SELECT count(*) FROM recall_runs),'pending_memory_creation_proposals',(SELECT count(*) FROM memory_creation_proposals WHERE status='pending'),'states',(SELECT json_group_object(k,n) FROM (SELECT state k,count(*) n FROM memories GROUP BY state)),'semantic_recall',json('false'),'preload',json('false'))"
+    one_row(select_rows(db,sql,"",false))
+}

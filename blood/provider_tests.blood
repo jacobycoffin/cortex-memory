@@ -1,0 +1,38 @@
+namespace cortex
+
+test "only registered provider with explicit absolute store" {
+    assert registry("cortex","/fiction.db").is_some()
+    assert registry("other","/fiction.db").is_none()
+    assert registry("cortex","relative.db").is_none()
+}
+
+test "feedback is bounded and uncertainty is not negative evidence" {
+    provide { CueRegex } {
+        let p = Provider {name:"cortex",path:"/fiction.db",initialized:true,listed:["abcd1234-1234","cdef1234-1234"],bodies:[],reader:.None,writer:0,resumed:false}
+        assert receipt_index(p,"M:ABCD1234 wrong") == 0
+        assert receipt_index(p,"M:abcd1234 M:cdef1234 wrong") == 3
+        assert receipt_index(p,"M:00000000 wrong") == 3
+        assert receipt_index(p,"M:abcd1234 M:00000000 wrong") == 3
+        assert receipt_outcome("M:abcd1234 wrong context") == "irrelevant"
+        assert receipt_outcome("M:abcd1234 wrong?").is_empty()
+        clear_turn(mut p)
+        assert receipt_index(p,"M:abcd1234 wrong") == 3
+    }
+}
+
+test "compound facts and review flags" {
+    provide { CueRegex, SQLite } {
+        assert extract_turn("My timezone is Eastern and I prefer green apples and the server runs locally.","user").len() == 3
+        assert extract_turn("I want you to run this today.","user").is_empty()
+        assert stage_reason("Tool execution observation: ready") == "transient_status"
+        assert stage_reason("TBD") == "placeholder_content"
+        assert stage_reason("```let x = 1```") == "reference"
+    }
+}
+
+test "social cognition abstains" {
+    provide { CueRegex } {
+        let .Some(plan) = recall_plan("hello") else { assert false; return }
+        assert !plan.needs_memory && plan.limit == 0
+    }
+}

@@ -1,0 +1,62 @@
+namespace cortex
+
+// Counts only. A pin outranks a timer, not a missing or archived record.
+fn core_plan(db:u64,at:str) -> str needs { SQLite,CueRegex } {
+    if !expiry_instant(db,at) { return "" }
+    let present=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='core_members'")
+    if present<0 { return "" }
+    let members=if present==1 { "SELECT memory_id,promoted_at,last_confirmed_at FROM core_members" } else { "SELECT NULL memory_id,NULL promoted_at,NULL last_confirmed_at WHERE 0" }
+    let sql="WITH members AS ($members), "
+    sql.push(r#"pending AS (SELECT CASE WHEN pinned=1 THEN 'pin' WHEN used_count>=3 THEN 'use' ELSE 'confirmation' END code
+        FROM memories m LEFT JOIN members c ON m.id=c.memory_id WHERE m.state='active' AND c.memory_id IS NULL
+        AND (m.pinned=1 OR m.used_count>=3 OR m.confirmed_count>=2)),
+        active AS (SELECT state,pinned,max(coalesce(c.promoted_at,''),coalesce(c.last_confirmed_at,''),coalesce(m.last_used_at,'')) latest
+        FROM members c LEFT JOIN memories m ON m.id=c.memory_id),
+        stale AS (SELECT CASE WHEN state IS NULL THEN 'memory no longer exists'
+            WHEN state IN ('archived','forgotten','quarantined') THEN 'memory is '||state
+            WHEN coalesce(pinned,0)!=0 THEN NULL
+            WHEN latest!='' AND latest<strftime('%Y-%m-%dT%H:%M:%S+00:00',?1,'-90 days') THEN 'quiet' END code FROM active)
+        SELECT json_object('members',(SELECT count(*) FROM members),
+         'candidates',(SELECT json_group_object(code,n) FROM (SELECT code,count(*) n FROM pending GROUP BY code)),
+         'stale',(SELECT json_group_object(code,n) FROM (SELECT code,count(*) n FROM stale WHERE code IS NOT NULL GROUP BY code)))"#)
+    select_rows(db,sql,at,true)
+}
+
+fn core_history_counts(db:u64,arg:str) -> str needs { SQLite } {
+    let cap=std.num.parse_u64(arg) ?? return ""
+    if cap>500 { return "" }
+    let limit=std.num.max(1,cap)
+    let present=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='core_snapshots'")
+    if present<0 { return "" }
+    if present==0 { return "[]" }
+    // Never trust historical snapshot eligibility. No lines, ids or hashes.
+    let sql="SELECT json_array(cast(chars AS INTEGER),json_array_length(memory_ids_json)) FROM core_snapshots ORDER BY id DESC LIMIT $limit"
+    select_rows(db,sql,"",false)
+}
+
+fn core_dedupe(arg:str) -> str needs { CueRegex } {
+    let fields=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if fields.is_empty() || credential(fields[0]) || protected_class(fields[0])!="technical" { return "" }
+    if fields.len()==1 { return std.json.encode(fields) }
+    for i in 1..fields.len() { if !safe_field(fields[i]) || credential(fields[i]) { return "" } }
+    let kept=""
+    let initial=true
+    let lines=fields[0].replace("\r\n","\n").replace("\r","\n").split("\n")
+    for i in 0..lines.len() {
+        let line=lines[i]
+        if i+1==lines.len() && line.is_empty() { break }
+        let drop=false
+        let parts=line.split("[M:")
+        if parts.len()>1 {
+            let short=clip_chars(parts[1],8) ?? return ""
+            for k in 1..fields.len() { if fields[k].starts_with(short) { drop=true; break } }
+        }
+        if !drop {
+            if !initial { kept.push("\n") }
+            kept.push(line); initial=false
+        }
+    }
+    if credential(kept) || protected_class(kept)!="technical" { return "" }
+    let values:Vec<str>=[kept]
+    std.json.encode(values)
+}

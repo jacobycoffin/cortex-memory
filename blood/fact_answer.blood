@@ -1,0 +1,64 @@
+namespace cortex
+
+// Stored disagreements are not query exclusions. Retain both sides and
+// never classify silence, expired rows or a missing polarity table as denial.
+priv fn fact_terms(text:str,strip_negation:bool) -> Vec<str> needs { CueRegex } {
+    let s=lower_ascii(text)
+    if strip_negation {
+        let parts=negators(s)
+        let clean=""
+        let start:u64=0
+        for i in 0..(parts.len()/2) {
+            clean.push(cut_text(s,start,parts[2*i])); clean.push(" "); start=parts[2*i+1]
+        }
+        clean.push(cut_text(s,start,s.len())); s=clean
+    }
+    let ignored=" a an and are as at be been but by for from had has have i if in into is it its of on or the their them then there these they this to was we were what when where which who why will with you your "
+    let terms:Vec<str>=[]
+    let offsets=spans_for(s,r#"()([a-z0-9][a-z0-9._/-]*)"#)
+    for i in 0..(offsets.len()/2) {
+        let word=cut_text(s,offsets[2*i],offsets[2*i+1])
+        if word.len()<3 || ignored.contains(" $word ") { continue }
+        while word.ends_with(".") { word=cut_text(word,0,word.len()-1) }
+        for suffix in ["ing","ed","es","s"] {
+            if word.len()>suffix.len()+2 && word.ends_with(suffix) { word=cut_text(word,0,word.len()-suffix.len()); break }
+        }
+        if !terms.contains(word) { terms.push(word.clone()) }
+    }
+    terms
+}
+
+priv fn negators(text:str) -> Vec<u64> needs { CueRegex } {
+    spans_for(text,r#"(^|[^a-z0-9_])(no longer|not anymore|does not|doesn't|do not|don't|did not|didn't|is not|isn't|are not|aren't|was not|wasn't|were not|weren't|will not|won't|cannot|can't|never|stopped|disabled|removed|not)([^a-z0-9_]|$)"#)
+}
+
+priv fn fact_negative(text:str) -> bool needs { CueRegex } {
+    !text.trim().ends_with("?") && !negators(lower_ascii(text)).is_empty()
+}
+
+fn fact_answer(db:u64,text:str,constraints:bool) -> str needs { SQLite,CueRegex } {
+    if !safe_field(text) || credential(text) || protected_class(text)!="technical" { return "" }
+    let table=if constraints { "constraints" } else { "memory_polarity" }
+    let field=if constraints { "p.constraint_kind" } else { "p.polarity" }
+    let cap=if constraints { "ORDER BY m.importance DESC,m.created_at DESC LIMIT 200" } else { "LIMIT 50" }
+    let sql="SELECT json_array(m.id,m.content,$field) FROM $table p JOIN memories m ON m.id=p.memory_id WHERE ${provider_fence()} $cap"
+    let raw=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='$table'")==0 { "[]" } else { select_rows(db,sql,"",false) }
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let negative=!constraints && fact_negative(text)
+    let terms=fact_terms(text,negative)
+    let support:Vec<str>=[]
+    let deny:Vec<str>=[]
+    for row in rows {
+        if row[1].len()>8192 || refused_write("",row[0],row[1]) || protected_class(row[1])!="technical" { continue }
+        let other=fact_terms(row[1],!constraints && fact_negative(row[1]))
+        let shared=common(terms,other)
+        if shared==0 { continue }
+        if constraints { support.push(row[0].clone()); continue }
+        if row[2]!="negative" && row[2]!="affirmative" { continue }
+        if 5*shared<3*(terms.len()+other.len()-shared) { continue }
+        if (row[2]=="negative")==negative { support.push(row[0].clone()) } else { deny.push(row[0].clone()) }
+    }
+    if constraints { return std.json.encode(support) }
+    let verdict=if deny.is_empty() { if support.is_empty() { "unknown" } else { "affirmative" } } else if support.is_empty() { "negative" } else { "both" }
+    "{\"support\":${std.json.encode(support)},\"deny\":${std.json.encode(deny)},\"verdict\":\"$verdict\"}"
+}

@@ -1,0 +1,59 @@
+namespace cortex
+
+// Explicit synthetic evidence only. A project score cannot grant access.
+@derive(std.Json)
+struct ProjectInput { content:str, query:str, cwd:str, messages:Vec<str>, candidates:Vec<str> }
+
+priv fn project_paths(text:str) -> Vec<str> needs { CueRegex } {
+    let found:Vec<str>=[]
+    for pattern in [r#"()(([A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+[.][A-Za-z0-9]{1,6})"#,r#"()(([A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)"#] {
+        let spans=spans_for(text,pattern)
+        for i in 0..(spans.len()/2) { found.push(cut_text(text,spans[2*i],spans[2*i+1])) }
+        if !found.is_empty() { break }
+    }
+    found
+}
+
+priv fn project_match(text:str,name:str,alias:str) -> bool fails { std.Malformed } {
+    let padded=" ${entity_phrase(text)?} "
+    padded.contains(" $name ") || padded.contains(" $alias ")
+}
+
+fn project_preview(db:u64,arg:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let input=try { std.json.decode<ProjectInput>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if input.candidates.len()>200 || input.messages.len()>100 || credential(arg) { return "" }
+    let files=project_paths(input.content)
+    let scores:Vec<Vec<str>>=[]
+    let names:Vec<str>=[]
+    for raw in input.candidates {
+        let name=entity_phrase(raw)?
+        if name.is_empty() || names.contains(name) { continue }
+        if credential(raw) || name.len()>128 { return "" }
+        names.push(name.clone())
+        let alias=""
+        for part in name.split(" ") {
+            if part.len()>=4 && part.len()>alias.len() { alias=part.clone() }
+        }
+        if alias.is_empty() { alias=name.clone() }
+        let key=std.text.replace(name," ","-")
+        let short=std.text.replace(alias," ","-")
+        let score:u64=0
+        if project_match(input.query,name,alias)? { score+=8 }
+        if project_match(input.cwd,name,alias)? { score+=12 }
+        let path_hit=false
+        let strict=false
+        for path in files {
+            if project_match(path,name,alias)? { path_hit=true }
+            if cue(lower_ascii(path),"(^|[^a-z0-9-])($key|$short)([^a-z0-9-]|$$)")>0 { strict=true }
+        }
+        if path_hit { score+=6 }
+        for message in input.messages { if project_match(message,name,alias)? { score+=3 } }
+        scores.push([key,"$score",if strict { "1" } else { "0" }])
+    }
+    let sql=r#"WITH rows AS (SELECT value->>0 name,cast(value->>1 AS INT)/4.0 score,value->>2='1' strong FROM json_each(?1) ORDER BY name),
+        winners AS (SELECT name FROM rows WHERE score>0 AND score=(SELECT max(score) FROM rows))
+        SELECT json_object('project',(SELECT CASE WHEN count(*)=1 THEN min(name) END FROM winners),
+        'strict',(SELECT CASE WHEN count(*)=1 THEN min(name) END FROM rows WHERE strong),
+        'scores',(SELECT json_group_object(name,score) FROM rows))"#
+    select_rows(db,sql,std.json.encode(scores),true)
+}

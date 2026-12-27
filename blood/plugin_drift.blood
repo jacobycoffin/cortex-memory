@@ -1,0 +1,148 @@
+namespace cortex
+
+// Offline deploy_check.classify over supplied snapshot trees, newest first.
+// Read contents only via the private directory walker; no discovery or copies.
+priv fn module_hash(s:ModuleSnapshot,name:str) -> str {
+    for i in 0..s.names.len() { if s.names[i]==name { return s.hashes[i].clone() } }
+    ""
+}
+
+fn module_history(args:Vec<str>) -> str needs { SQLite,CueRegex } {
+    if args.len()<3 || args.len()>67 || args.len()%2==0 { return "" }
+    let .Some(head)=module_snapshot(args[1]) else { return "" }
+    let .Some(candidate)=module_snapshot(args[2]) else { return "" }
+    if head.missing || candidate.missing || head.names.is_empty() { return "" }
+    let history:Vec<ModuleSnapshot>=[]
+    let labels:Vec<str>=[]
+    let i:u64=3
+    while i<args.len() {
+        if cue(args[i],r#"^[a-z0-9_-]{1,64}$"#)!=1 || labels.contains(args[i]) || credential(args[i]) { return "" }
+        let .Some(snapshot)=module_snapshot(args[i+1]) else { return "" }
+        if snapshot.missing { return "" }
+        history.push(snapshot); labels.push(args[i].clone()); i+=2
+    }
+    let current:Vec<str>=[]
+    let divergent:Vec<str>=[]
+    let extra:Vec<str>=[]
+    let behind="["
+    for index in 0..candidate.names.len() {
+        let name=candidate.names[index]
+        let target=module_hash(head,name)
+        if target.is_empty() { extra.push(name.clone()); continue }
+        if target==candidate.hashes[index] { current.push(name.clone()); continue }
+        let found=false
+        for j in 0..history.len() {
+            if module_hash(history[j],name)==candidate.hashes[index] {
+                if behind.len()>1 { behind.push(",") }
+                behind.push("[${std.json.encode(name)},${std.json.encode(labels[j])},$j]")
+                found=true; break
+            }
+        }
+        if !found { divergent.push(name.clone()) }
+    }
+    behind.push("]")
+    "{\"at_head\":${std.json.encode(current)},\"behind\":$behind,\"divergent\":${std.json.encode(divergent)},\"live_only\":${std.json.encode(extra)}}"
+}
+
+struct ModuleSnapshot { names: Vec<str> = [], hashes: Vec<str> = [], missing: bool = false }
+
+priv fn module_snapshot(path:str) -> Option<ModuleSnapshot> needs { SQLite, CueRegex } {
+    if !path.starts_with("/") || path.ends_with("/") || !safe_field(path) || credential(path) || path.contains("/../") || path.ends_with("/..") { return .None }
+    let dir=terminated(path)
+    let bytes:Vec<u8>=Vec.filled(300000,0)
+    let n=SQLite.modules(dir.view_of(),mut bytes.view_of_mut())
+    if n == -2 { return .Some(ModuleSnapshot { missing:true }) }
+    if n<0 { return .None }
+    let result=ModuleSnapshot {}
+    let part=std.bytes.Bytes.new()
+    for i in 0..n.to_u64() {
+        if bytes[i]!=0 { part.push_byte(bytes[i]); continue }
+        let value=part.to_str() ?? ""
+        if !safe_field(value) { return .None }
+        if result.names.len()==result.hashes.len() {
+            if credential(value) { return .None }
+            result.names.push(value)
+        } else { result.hashes.push(value) }
+        part=std.bytes.Bytes.new()
+    }
+    if result.names.len()!=result.hashes.len() { return .None }
+    .Some(result)
+}
+
+priv fn drift_samples(label:str, names:Vec<str>, count:u64) -> str {
+    if names.is_empty() || count==0 { return "" }
+    let out="\n  $label: "
+    for i in 0..names.len() {
+        if i>=count { break }
+        if i>0 { out.push(", ") }
+        out.push(names[i])
+    }
+    out
+}
+
+fn plugin_drift(args:Vec<str>) -> str needs { SQLite, CueRegex } {
+    let repo=""
+    let deployed=""
+    let limit:u64=400
+    let samples:u64=5
+    let i:u64=1
+    while i+1<args.len() {
+        let v=args[i+1]
+        if args[i]=="--repo" { repo=v.clone() }
+        else if args[i]=="--deployed" { deployed=v.clone() }
+        else if args[i]=="--limit" { limit=std.num.parse_u64(v) ?? return "" }
+        else if args[i]=="--samples" { samples=std.num.parse_u64(v) ?? return "" }
+        else { return "" }
+        i+=2
+    }
+    if i!=args.len() || repo.is_empty() || deployed.is_empty() { return "" }
+    let .Some(right)=module_snapshot(deployed) else { return "" }
+    if right.missing { return "unreadable: $deployed is not a directory" }
+    let .Some(left)=module_snapshot(repo) else { return "" }
+    if left.names.is_empty() { return "unreadable: $repo has no Python modules" }
+    let missing:Vec<str>=[]
+    let differing:Vec<str>=[]
+    let extra:Vec<str>=[]
+    let behind=right.names.is_empty()
+    let ahead=false
+    for j in 0..left.names.len() {
+        let found=false
+        for k in 0..right.names.len() {
+            if left.names[j]!=right.names[k] { continue }
+            found=true
+            if left.hashes[j]!=right.hashes[k] {
+                behind=true
+                if differing.len()<limit { differing.push(left.names[j].clone()) }
+            }
+            break
+        }
+        if !found {
+            behind=true
+            if missing.len()<limit { missing.push(left.names[j].clone()) }
+        }
+    }
+    for name in right.names {
+        let found=false
+        for other in left.names { if name==other { found=true; break } }
+        if !found {
+            ahead=true
+            if extra.len()<limit { extra.push(name.clone()) }
+        }
+    }
+    if !behind && !ahead { return "current: ${right.names.len()} module(s) identical to $repo" }
+    let out=if behind { "behind: " } else { "ahead: " }
+    if !missing.is_empty() { out.push("${missing.len()} missing") }
+    if !differing.is_empty() {
+        if !missing.is_empty() { out.push(", ") }
+        out.push("${differing.len()} differing")
+    }
+    if !extra.is_empty() {
+        if !missing.is_empty() || !differing.is_empty() { out.push(", ") }
+        out.push("${extra.len()} the repo does not have")
+    }
+    out.push(" — deployed ${right.names.len()}, repo ${left.names.len()}")
+    out.push(drift_samples("missing",missing,samples))
+    out.push(drift_samples("differing",differing,samples))
+    out.push(drift_samples("extra",extra,samples))
+    out
+}

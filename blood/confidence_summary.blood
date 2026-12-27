@@ -1,0 +1,31 @@
+namespace cortex
+
+// The phrase ladder uses nearest quartiles with ties to even. The spoken
+// threshold instead limits the proportion strictly below the floor.
+fn confidence_summary(db:u64) -> str needs { SQLite } {
+    let sql=r#"WITH recent AS (SELECT confidence v FROM memories WHERE state<>'archived' ORDER BY created_at DESC LIMIT 2000),
+        ranked AS (SELECT v,row_number() OVER(ORDER BY v)-1 pos,rank() OVER(ORDER BY v)-1 below,count(*) OVER() n FROM recent WHERE v IS NOT NULL),
+        cuts AS (SELECT max(v) FILTER(WHERE pos=(n-1+2)/4-((n-1)%8=2)) lo,
+            max(v) FILTER(WHERE pos=(3*(n-1)+2)/4-((3*(n-1))%8=2)) hi,
+            max(v) FILTER(WHERE 5*below<=n) spoken FROM ranked),
+        bands AS (SELECT CASE WHEN hi-lo>=0.05 THEN lo ELSE 0.60 END low,
+            CASE WHEN hi-lo>=0.05 THEN hi ELSE 0.85 END high,coalesce(spoken,0.8) sure FROM cuts)
+        SELECT json_object('floors',json_array(0.0,low,high,max(0.95,high)),'sure',sure) FROM bands"#
+    select_rows(db,sql,"",false)
+}
+
+// Report ages only. No watch prompt, text or external action is emitted.
+fn refresh_pressure(db:u64,clock:str) -> str needs { SQLite } {
+    let sql=r#"WITH windows(k,days) AS (VALUES('semantic',90),('preference',365),('identity',3650),('procedure',180),('operational',30),('episode',30)),
+        ages AS (SELECT days,created_at,coalesce(used_count,0)+coalesce(retrieved_count,0) uses,
+            max(0,(unixepoch(?1)-coalesce(unixepoch(observed_at),unixepoch(created_at)))/86400) age
+            FROM memories LEFT JOIN windows ON k=kind WHERE state<>'archived'),
+        totals AS (SELECT count(*) examined,count(*) FILTER(WHERE age>days) stale,
+            coalesce(max(round(age*1.0/days*(1+uses),4)) FILTER(WHERE age>days),0.0) highest,
+            round((unixepoch(?1)-unixepoch(max(created_at)))/3600.0,1) hours FROM ages)
+        SELECT json_object('examined',examined,'stale',stale,'max_priority',highest,'age_hours',hours,'fresh',json(CASE WHEN hours>72 THEN 'false' ELSE 'true' END))
+        FROM totals WHERE strftime('%Y-%m-%dT%H:%M:%SZ',?1,'+0 days')=?1"#
+    let out=select_rows(db,sql,clock,true)
+    if out=="[]" { return "" }
+    out
+}

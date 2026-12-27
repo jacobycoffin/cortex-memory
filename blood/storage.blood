@@ -1,0 +1,163 @@
+namespace cortex
+
+// Resolve only the trusted process environment. Never accept a model path
+// from a tool call. An explicitly empty override must not trigger discovery.
+fn local_bge() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("CORTEX_BLOOD_MODEL").is_some() {
+        return std.sys.Env.var_non_empty("CORTEX_BLOOD_MODEL")
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HERMES_HOME") else { return .None }
+    if !home.starts_with("/") || !safe_field(home) { return .None }
+    .Some("$home/models/bge-small-en-v1.5")
+}
+
+fn mutation(op: str) -> bool {
+    let names: Vec<str> = ["remember","correct","archive","restore","link","unlink","feedback"]
+    names.contains(op)
+}
+
+fn safe_field(s: str) -> bool {
+    if s.trim().is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn transaction(fd: std.os.Fd, fresh: bool, write: bool, line: str) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let magic = "CORTEX-BLOOD-LOG-v1\n"
+    if write { std.os.flock(fd,.Exclusive)? } else { std.os.flock(fd,.Shared)? }
+    let st = fd.fstat()?
+    let mode = std.sys.stat_mode(st)
+    let .Some(uid) = std.os.current_euid() else { return "ERROR\n" }
+    if (mode & 61440) != 32768 || (mode & 63) != 0 || std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 || std.sys.stat_size(st) > 33554432 { return "ERROR\n" }
+    let buf = std.bytes.Bytes.new()
+    while buf.read_from_fd_upto(fd,65536)? > 0 {
+        if buf.len() > 33554432 { return "ERROR\n" }
+    }
+    let data = buf.to_str()?
+    let b = empty()
+    if fresh {
+        if !data.is_empty() { return "ERROR\n" }
+    } else {
+        if !data.starts_with(magic) || !data.ends_with("\n") || data.contains("\r") { return "ERROR\n" }
+        let first = true
+        for event in data.lines() {
+            if first { first = false; continue }
+            if event == "REFUSED" { continue }
+            let fields = event.split("\t")
+            if fields.len() != 4 || !mutation(fields[0]) { return "ERROR\n" }
+            for field in fields { if !safe_field(field) { return "ERROR\n" } }
+            if apply(mut b,event)? != "" { return "ERROR\n" }
+        }
+    }
+    if !write && line.starts_with("search\t") && (std.sys.Env.var_bytes("CORTEX_BLOOD_MODEL").is_some() ||
+        (std.sys.Env.var_bytes("HERMES_HOME").is_some() && std.sys.Env.var_bytes("CORTEX_ORT_LIB").is_some())) {
+        let .Some(folder) = local_bge() else { return "ERROR\n" }
+        let fields = line.split("\t")
+        if !semantic_hints(mut b,folder,fields[1],fields[3]) { return "ERROR\n" }
+    }
+    let refused = write && line == "REFUSED"
+    let result = if refused { "" } else { apply(mut b,line)? }
+    if !write { return result }
+    let record = if fresh { "$magic$line\n" } else { "$line\n" }
+    if !result.is_empty() || data.len()+record.len() > 33554432 { return "ERROR\n" }
+    std.os.write_all(fd,std.bytes.of_str(record))?
+    std.os.sync(fd)?
+    if refused { return "REFUSED\n" }
+    "OK\n"
+}
+
+priv fn execute(path: str, op: str, scope: str, id: str, payload: str) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let reads: Vec<str> = ["discover","copies","history","recall","neighbors","search"]
+    let write = mutation(op)
+    let reject = write && refused_write(scope,id,payload)
+    if !reject && write && protected_class(payload) != "technical" { return "ERROR\n" }
+    if !reject && ((!write && !reads.contains(op)) || !safe_field(scope) || !safe_field(id) || !safe_field(payload)) { return "ERROR\n" }
+    let line = if reject { "REFUSED" } else { "$op\t$scope\t$id\t$payload" }
+    let flags: i32 = std.os.o_nofollow() | (if std.os.macos() { 4 } else { 2048 }) | (if write { if std.os.macos() { 10 } else { 1026 } } else { 0 })
+    let fresh = false
+    let fd = try { std.os.open(path,flags,0)? } catch {
+        std.os.Errno { code } => {
+            if code != 2 || (op != "remember" && !reject) { return "ERROR\n" }
+            fresh = true
+            std.os.open(path,flags | (if std.os.macos() { 2560 } else { 192 }),384)?
+        }
+    }
+    defer std.os.close(move fd)?
+    transaction(fd,fresh,write,line)?
+}
+
+fn cli(args: Vec<str>) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc, std.sys.Env } fails { std.os.Errno, std.Malformed } {
+    if args.len() == 2 && (args[0] == "--embed" || args[0] == "--tokenize") {
+        let .Some(folder) = local_bge() else { return "ERROR\n" }
+        let .Some(tok) = Tokenizer.load("$folder/tokenizer.json") else { return "ERROR\n" }
+        if args[0] == "--tokenize" {
+            let ids = bge_ids(tok,args[1])
+            return "${std.json.encode(ids)}\n"
+        }
+        if Ort.load(std.bytes.of_str("$folder/model_optimized.onnx")) != 1 { return "ERROR\n" }
+        let .Some(vec) = embedding(tok,args[1]) else { return "ERROR\n" }
+        return "${std.json.encode(vec)}\n"
+    }
+    if args.len() < 4 || args.len() > 5 { return "ERROR\n" }
+    let long: Vec<str> = ["remember","correct","recall","search","feedback","link","unlink"]
+    if long.contains(args[1]) != (args.len() == 5) { return "ERROR\n" }
+    execute(args[0],args[1],args[2],args[3],if args.len() == 5 { args[4].clone() } else { "-" })?
+}
+fn local_call(op: str, uid: str, payload: str) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc, std.sys.Env } {
+        let .Some(path) = std.sys.Env.var("CORTEX_BLOOD_LOG") else { return "ERROR\n" }
+        let .Some(scope) = std.sys.Env.var("CORTEX_BLOOD_SCOPE") else { return "ERROR\n" }
+        if mutation(op) && (std.sys.Env.var("CORTEX_BLOOD_WRITES") ?? "") != "yes" { return "ERROR\n" }
+        try { execute(path,op,scope,uid,payload)? } catch {
+            std.os.Errno { .. } => "ERROR\n",
+            std.Malformed { .. } => "ERROR\n"
+        }
+}
+
+fn serve_mcp(mut p: Provider) needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    defer close_reader(mut p)
+    defer close_writer(mut p)
+    let writes = (std.sys.Env.var("CORTEX_BLOOD_WRITES") ?? "") == "yes"
+    let frame = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for i in 0..chunk.len() {
+            let c = chunk.byte(i)
+            if c == 10 {
+                let result = rpc_session(mut p,frame.to_str()?,writes,.None)
+                if !result.is_empty() { std.sys.Stdio.write_out("$result\n")? }
+                frame.clear()
+            } else {
+                if frame.len() >= 1048576 { return }
+                frame.push_byte(c)
+            }
+        }
+        chunk.clear()
+    }
+}
+
+// Direct operator projection. Split JSON constructors below SQLite's 127-argument
+// limit, retaining null fields (json_patch would silently delete them).
+fn storage_get(retention: bool) -> str {
+    let sql = "SELECT json_set(json_object("
+    sql.push("'id',id,'kind',kind,'content',content,'content_hash',content_hash,'source_type',source_type,'source_category',source_category,")
+    sql.push("'origin_source_category',origin_source_category,'approval_state',approval_state,'source_ref',source_ref,'session_id',session_id,")
+    sql.push("'context_mode',context_mode,'scope_json',scope_json,'entities_json',entities_json,'preconditions_json',preconditions_json,'source_context',")
+    sql.push("source_context,'applicable_systems_json',applicable_systems_json,'applicable_versions_json',applicable_versions_json,'metadata_completeness',")
+    sql.push("metadata_completeness,'created_at',created_at,'updated_at',updated_at,'observed_at',observed_at,'valid_from',valid_from,'valid_to',valid_to,")
+    sql.push("'subject',subject,'predicate',predicate,'object_value',object_value,'extraction_method',extraction_method,'confidence',confidence,")
+    sql.push("'currentness_confidence',currentness_confidence,'importance',importance,'uniqueness',uniqueness,'volatility',volatility,'trust',trust,")
+    sql.push("'record_role',record_role,'role_method',role_method),'$$.role_version',role_version,'$$.role_reviewed_at',role_reviewed_at,'$$.state',state,")
+    sql.push("'$$.stranded',stranded,'$$.stranded_reason',stranded_reason,'$$.stranded_at',stranded_at,'$$.pinned',pinned,'$$.protected',protected,")
+    sql.push("'$$.dirty',dirty,'$$.dirty_reason',dirty_reason,'$$.supersedes_id',supersedes_id,'$$.quarantine_reason',quarantine_reason,")
+    sql.push("'$$.retrieved_count',retrieved_count,'$$.selected_count',selected_count,'$$.injected_count',injected_count,'$$.used_count',used_count,")
+    sql.push("'$$.success_count',success_count,'$$.confirmed_count',confirmed_count,'$$.validated_count',validated_count,'$$.helpful_count',helpful_count,")
+    sql.push("'$$.harmful_count',harmful_count,'$$.correction_count',correction_count,'$$.false_positive_count',false_positive_count,'$$.duplicate_count',")
+    sql.push("duplicate_count,'$$.last_retrieved_at',last_retrieved_at,'$$.last_injected_at',last_injected_at,'$$.last_used_at',last_used_at,")
+    sql.push("'$$.last_helpful_at',last_helpful_at,'$$.strength',strength,'$$.lability_until',lability_until,'$$.scope',json(scope_json),'$$.entities',")
+    sql.push("json(entities_json),'$$.preconditions',json(preconditions_json),'$$.applicable_systems',json(applicable_systems_json),")
+    if retention { sql.push("'$$.retention_class',retention_class,") }
+    sql.push("'$$.applicable_versions',json(applicable_versions_json)) FROM memories WHERE id=?1")
+    sql
+}

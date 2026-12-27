@@ -1,0 +1,25 @@
+namespace cortex
+
+// Never construct an error from a match. A matcher error also closes the gate.
+fn credential(text: str) -> bool needs { CueRegex } {
+    for i in 0..text.len() { if text.byte(i) == 0 { return true } }
+    if !text.is_empty() {
+        let hard = r#"-----BEGIN [A-Z ]*PRIVATE KEY-----|(AKIA|ASIA)[A-Z0-9]{16}|(sk|rk|pk)-[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9]{36}|github_pat_[a-z0-9_]{22,}|xox[baprs]-[a-z0-9-]{10,}|AIza[a-z0-9_-]{35}|eyJ[a-z0-9_-]{8,}[.][a-z0-9_-]{8,}[.][a-z0-9_-]{8,}|Bearer[[:space:]]+[a-z0-9._~+/=-]{16,}|[a-z]+://[^ /:@]+:[^ /@]+@"#
+        if cue(text,hard) != 0 { return true }
+        // Keep scanning after state-only mentions. Never exempt a whole line.
+        let label = r#"(password|passwd|passphrase|passcode|pin|secret|token|api[_ -]?key|private[_ -]?key|access[_ -]?(key|token))"#
+        if cue(text,"(^|[^a-z0-9])$label[\"']?[[:space:]]*[:=][[:space:]]*[^[:space:],;]") != 0 { return true }
+        let words = compact_query(text).split(" ")
+        for i in 0..words.len() {
+            if i+2 >= words.len() || cue(words[i+1],"^(is|was)$") == 0 { continue }
+            let paired = i > 0 && cue(words[i-1],"^(api|private|access)$") != 0 && cue(words[i],"^key$") != 0
+            if !paired && cue(words[i],"(^|[^a-z0-9])$label$") == 0 { continue }
+            if cue(words[i+2],"^(rotated|changed|updated|reset|expired|leaked|revoked|created|issued|stored|saved|managed|kept|located|required|needed)[.,;]?$" ) != 1 { return true }
+        }
+    }
+    false
+}
+
+fn refused_write(scope: str, uid: str, value: str) -> bool needs { CueRegex } {
+    credential(value) || credential(uid) || credential(scope)
+}

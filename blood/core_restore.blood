@@ -1,0 +1,80 @@
+namespace cortex
+
+@derive(std.Json)
+struct BackupLine { id:str, content:str }
+
+// Parse only canonical v1 exports or an unambiguous list of records. A
+// damaged machine block must not fall back to the less precise short IDs.
+priv fn backup_payload(db:u64,text:str) -> str needs { SQLite,CueRegex } {
+    if text.trim().starts_with("{") { return text.clone() }
+    let parts=text.trim().split("```")
+    if parts.len()!=1 && (parts.len()!=3 || !parts[1].starts_with("json\n") || !parts[2].is_empty()) { return "" }
+    let lines=parts[0].trim().split("\n")
+    let header=lines[0]=="# Core memory backup"
+    if header && (lines.len()<5 || !lines[1].is_empty() ||
+        lines[2]!="Human-readable, and restorable: the JSON block at the end is what `load` reads." || lines[4]!="format_version: 1" || cue(lines[3],"^entries: [0-9]+ of [0-9]+$")!=1) { return "" }
+    let entries:Vec<BackupLine>=[]
+    for i in 0..lines.len() {
+        if header && i<5 { continue }
+        let line=lines[i].trim()
+        if line.is_empty() { continue }
+        if !line.starts_with("- [") || entries.len()>=64 { return "" }
+        let fields=cut_text(line,3,line.len()).split("] ")
+        if fields.len()!=2 { return "" }
+        let body=fields[1].split(" [")
+        if body.len()!=1 && (body.len()!=2 || !body[1].ends_with("]")) { return "" }
+        if body.len()==2 && body[1].split("]").len()!=2 { return "" }
+        entries.push(BackupLine { id:fields[0].clone(), content:body[0].clone() })
+    }
+    if header {
+        let n=entries.len()
+        if lines[3]!="entries: $n of $n" { return "" }
+    } else if entries.is_empty() { return "" }
+    let shown=std.json.encode(entries)
+    if parts.len()==1 { return "{\"format_version\":1,\"entries\":$shown}" }
+    let payload=cut_text(parts[1],5,parts[1].len()).trim()
+    let check=r#"SELECT 1 WHERE json_array_length(?1->0)=json_array_length(?1,'$[1].entries')
+        AND NOT EXISTS(SELECT 1 FROM json_each(?1->0) a JOIN json_each(?1,'$[1].entries') b ON a.key=b.key
+        WHERE a.value->>'id' IS NOT substr(b.value->>'id',1,8) OR a.value->>'content' IS NOT b.value->>'content')"#
+    if select_rows(db,check,"[$shown,$payload]",true)!="[1]" { return "" }
+    payload
+}
+
+// Validate the v1 payload. Return counts, not an action
+// token: the operator cannot turn a stale match into a pin or promotion.
+fn core_restore_plan(db:u64,input:str) -> str needs { SQLite,CueRegex } {
+    if input.is_empty() || credential(input) { return "" }
+    let raw=backup_payload(db,input)
+    if raw.is_empty() || credential(raw) { return "" }
+    let valid=select_rows(db,r#"SELECT 1 WHERE json_valid(?1) AND json_type(?1)='object'
+        AND (SELECT count(*) FROM json_each(?1))=2 AND json_type(?1,'$.format_version')='integer'
+        AND ?1->>'format_version'=1 AND json_type(?1,'$.entries')='array'
+        AND json_array_length(?1,'$.entries')<=64 AND NOT EXISTS(
+        SELECT 1 FROM json_each(?1,'$.entries') e WHERE e.type!='object'
+        OR json_type(e.value,'$.content') IS NOT 'text' OR json_type(e.value,'$.id') IS NOT 'text'
+        OR coalesce(json_type(e.value,'$.pinned'),'false') NOT IN ('true','false')
+        OR EXISTS(SELECT 1 FROM json_each(e.value) GROUP BY key HAVING count(*)>1))"#,raw,true)
+    if valid!="[1]" { return "" }
+    let items=select_rows(db,r#"SELECT json_array(value->>'id',value->>'content') FROM json_each(?1,'$.entries')"#,raw,true)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(items)? } catch { std.json.Bad { .. } => return "" }
+    let normalized:Vec<Vec<str>>=[]
+    for row in rows {
+        if row.len()!=2 || cue(row[0],"^[a-zA-Z0-9_-]{1,128}$")!=1 || cue(row[1],"^[ -~]{1,2048}$")!=1 || credential(row[1]) || protected_class(row[1])!="technical" { return "" }
+        let text=compact_query(row[1])
+        if text.is_empty() { return "" }
+        normalized.push([row[0].clone(),lower_ascii(text)])
+    }
+    let fence=provider_fence()
+    let sql=r#"WITH entries AS (SELECT key pos,value->>0 uid,value->>1 body FROM json_each(?1->0)),
+        usable AS (SELECT m.id,lower(m.content) body FROM memories m WHERE m.state='active'
+        AND m.protected=0 AND m.stranded=0 AND m.quarantine_reason IS NULL AND "#
+    sql.push(fence)
+    // A full ID with changed text cannot silently authorize a different row.
+    sql.push(r#"), candidates AS (SELECT e.pos,u.id FROM entries e JOIN usable u ON u.body=e.body
+        WHERE u.id=e.uid OR length(e.uid)<=8 OR NOT EXISTS(SELECT 1 FROM usable v WHERE v.id=e.uid)),
+        matches AS (SELECT pos,min(id) id FROM candidates GROUP BY pos HAVING count(*)=1)
+        SELECT json_object('matched',count(*),'missing',(SELECT count(*) FROM entries)-count(*),
+        'would_pin',count(DISTINCT CASE WHEN json_extract(?1->1,'$.entries['||pos||'].pinned') IS 1 THEN id END)) FROM matches"#)
+    let data="[${std.json.encode(normalized)},$raw]"
+    select_rows(db,sql,data,true)
+}

@@ -1,0 +1,140 @@
+namespace cortex
+
+// Noninteractive one-shot terminal views. No profile or path discovery.
+priv fn grid_dot(level:u64,ascii:bool) -> str {
+    let glyphs:Vec<str>=if ascii { [".",":","+","*","#"] } else { ["·","░","▒","▓","█"] }
+    glyphs[level].clone()
+}
+
+priv fn dream_bar(count:i64,denom:i64,ascii:bool) -> str {
+    let width:u64=0
+    let level:u64=0
+    if count>0 && denom>=0 {
+        let scale=if count>denom { count } else { denom }
+        width=std.num.max(1,((40*count+scale)/(2*scale)).to_u64())
+        level=pulse_level(count,scale).to_u64()
+    }
+    let out=""
+    for i in 0..20 { out.push(grid_dot(if i<width { level } else { 0 },ascii)) }
+    out
+}
+
+@derive(std.Json)
+struct DreamRow { id:str,mode:str,status:str,hms:str,scanned:i64,changes:i64,links:i64,edges:i64,episodes:i64,demoted:i64,added:i64,reinforced:i64,faded:i64 }
+
+priv fn dream_frame(db:u64,id:str,ascii:bool) -> str needs { SQLite,CueRegex } {
+    let sql=r#"SELECT json_object('id',run_id,'mode',mode,'status',status,'hms',coalesce(substr(started_at,12,8),''),
+        'scanned',episodes_scanned,'changes',applied_changes,'links',association_proposals,'edges',edge_decay_proposals,
+        'episodes',(SELECT count(*) FROM sleep_episode_state WHERE last_run_id=r.run_id),
+        'demoted',(SELECT count(*) FROM sleep_state_changes c WHERE c.run_id=r.run_id AND prior_state='active' AND next_state='cold' AND reversed_at IS NULL),
+        'added',(SELECT count(*) FROM sleep_proposals p WHERE p.run_id=r.run_id AND kind='association'),
+        'reinforced',(SELECT count(*) FROM sleep_proposals p WHERE p.run_id=r.run_id AND kind='association_reinforcement'),
+        'faded',(SELECT count(*) FROM sleep_proposals p WHERE p.run_id=r.run_id AND kind='edge_downscale'))
+        FROM sleep_runs r WHERE ?1='' OR r.run_id=?1 ORDER BY started_at DESC LIMIT 1"#
+    let rows=try { std.json.decode<Vec<DreamRow>>(select_rows(db,sql,id,true))? } catch { std.json.Bad { .. } => return "" }
+    if rows.is_empty() { return "no dream has run yet\n" }
+    let d=rows[0]
+    for field in [d.id.clone(),d.mode.clone(),d.status.clone()] {
+        if cue(field,r#"^[a-z0-9_-]{1,128}$"#)!=1 || credential(field) { return "" }
+    }
+    let out="dream  run ${d.id}  ${d.mode}"
+    if cue(d.hms,r#"^[0-9]{2}:[0-9]{2}:[0-9]{2}$"#)==1 { out.push("  started ${d.hms}") }
+    let running=d.status=="running"
+    let total=if running { "n/a" } else { "${d.scanned}" }
+    let arrow=if ascii { "->" } else { "→" }
+    let sep=if ascii { " - " } else { " · " }
+    let links=d.added+d.reinforced
+    let a=dream_bar(d.episodes,if running { -1 } else { d.scanned },ascii)
+    let b=dream_bar(d.demoted,d.demoted,ascii)
+    let c=dream_bar(links,if running { links } else { d.links },ascii)
+    let e=dream_bar(d.faded,if running { d.faded } else { d.edges },ascii)
+    out.push("\nepisodes  $a ${d.episodes}/$total\ndemoted   $b ${d.demoted}  active $arrow cold\n")
+    out.push("linked    $c ${d.added} new associations, ${d.reinforced} reinforced\nedges     $e ${d.faded} decay proposals\n")
+    let suffix="${sep}run ${d.id}"
+    if running { out.push("running ${d.id}") }
+    else if d.mode=="shadow" { out.push("shadow only${sep}no changes applied$suffix") }
+    else if d.mode=="apply" && d.status=="completed" {
+        out.push("${d.changes} changes applied")
+        if d.changes>0 { out.push("${sep}undo: cortex-memory sleep-undo ${d.id}") } else { out.push(suffix) }
+    } else if d.status=="failed" { out.push("dream failed$suffix") }
+    else if d.status=="reverted" || d.status=="revert_partial" { out.push("undone$suffix") }
+    else { out.push("${d.status}$suffix") }
+    out.push("\n")
+    out
+}
+
+priv fn terminal_pulse(db:u64,cols:u64,rows:u64,ascii:bool) -> str needs { SQLite,CueRegex } {
+    let levels=try { std.json.decode<Vec<u64>>(pulse_buckets(db,cols*rows))? } catch { std.json.Bad { .. } => return "" }
+    if levels.len()!=cols*rows { return "" }
+    let now=scalar(db,"SELECT unixepoch('now')")
+    if now<0 { return "" }
+    let status=pulse_body_sql(now.to_i64(),"[]")
+    let details=select_rows(db,"SELECT json_array(last->>'state',coalesce(substr(last->>'at',12,5),'')) FROM (SELECT value->'status'->'last_dream' last FROM json_each(?1))",select_rows(db,status,"",false),true)
+    let data=try { std.json.decode<Vec<Vec<str>>>(details)? } catch { std.json.Bad { .. } => return "" }
+    if data.len()!=1 || data[0].len()!=2 { return "" }
+    let word=data[0][0].clone()
+    if word!="running" && word!="not run yet" && cue(data[0][1],r#"^[0-9]{2}:[0-9]{2}$"#)==1 { word.push(" ${data[0][1]}") }
+    let memories=scalar(db,"SELECT count(*) FROM memories")
+    if memories<0 { return "" }
+    let counts:Vec<u64>=Vec.filled(60,0)
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_runs'")==1 {
+        let sql="WITH times AS (SELECT unixepoch(created_at)/60-($now/60)+59 n FROM recall_runs) SELECT json_array(n,count(*)) FROM times WHERE n BETWEEN 0 AND 59 GROUP BY n"
+        let parts=try { std.json.decode<Vec<Vec<u64>>>(select_rows(db,sql,"",false))? } catch { std.json.Bad { .. } => return "" }
+        for part in parts { counts[part[0]]=part[1] }
+    }
+    let peak:u64=0
+    for v in counts.view_of() { if v>peak { peak=v } }
+    let dots:Vec<str>=if ascii { [".",":","-","~","=","+","*","#"] } else { ["▁","▂","▃","▄","▅","▆","▇","█"] }
+    let out="cortex  $memories mem  "
+    for n in counts.view_of() { out.push(dots[std.num.min(7u64,8u64*n/std.num.max(1u64,peak))]) }
+    let rate="n/a"
+    if peak>0 {
+        // Format the binary rate at one decimal, including midpoint ties.
+        let rate_value=counts[59].to_f64()/60.0
+        let tenths=(rate_value*10.0).round_ties_even().to_u64()
+        rate="${tenths/10}.${tenths%10}/s"
+    }
+    out.push(" $rate  last dream $word  ok\n")
+    for i in 0..levels.len() {
+        out.push(grid_dot(levels[i],ascii))
+        if (i+1)%cols==0 { out.push("\n") }
+    }
+    out
+}
+
+fn terminal_frame(args:Vec<str>) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    if args.len()<4 || (args[2]!="pulse" && args[2]!="dream") { return "" }
+    let pulse=args[2]=="pulse"
+    let once=false
+    let ascii=false
+    let id=""
+    let cols:u64=40
+    let rows:u64=6
+    let i:u64=3
+    while i<args.len() {
+        let key=args[i].clone()
+        i+=1
+        if key=="--ascii" { ascii=true; continue }
+        if key=="--once" { once=true; continue }
+        let value=""
+        let parts=key.split("=")
+        if parts.len()==2 {
+            key=parts[0].clone(); value=parts[1].clone()
+        } else {
+            if i>=args.len() || parts.len()!=1 { return "" }
+            value=args[i].clone(); i+=1
+        }
+        if !pulse && key=="--run-id" && !value.is_empty() && !credential(value) { id=value.clone(); continue }
+        if !pulse { return "" }
+        let dim=std.num.parse_u64(value) ?? return ""
+        if dim<1 || dim>400 { return "" }
+        if key=="--cols" { cols=dim } else if key=="--rows" { rows=dim } else { return "" }
+    }
+    if !once { return "" }
+    let db=surface_open(args[1],false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if pulse { return terminal_pulse(db,cols,rows,ascii) }
+    dream_frame(db,id,ascii)
+}

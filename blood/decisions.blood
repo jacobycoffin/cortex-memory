@@ -1,0 +1,157 @@
+namespace cortex
+
+// Trusted operator only. Never reinterpret an applied negative label as
+// feedback without undoing its effects. Unsupported undo fails atomically.
+fn decision_cli(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let op=args[2]
+    let feedback=op=="schema-feedback" || op=="reconsolidation-feedback"
+    let approve=op=="apply-weight-proposal"
+    let rollback=op=="rollback-weights"
+    let reset=op=="reset-weights"
+    if args.len()<4 || !safe_field(args[3]) || credential(args[3]) { return "" }
+    let id=if reset { compact_query(args[3]) } else { args[3].clone() }
+    if reset && id.len()>80 { return "" }
+    let label=""
+    let i:u64=4
+    if feedback {
+        if args.len()<5 || (args[4]!="correct" && args[4]!="wrong") { return "" }
+        label=args[4].clone()
+        i+=1
+    }
+    let confirmed=false
+    let note=if reset { "factory reset from CLI" } else { "" }
+    let option=if feedback || rollback { "--reason" } else { "--note" }
+    while i<args.len() {
+        if approve && args[i]=="--confirm-large-change" { confirmed=true }
+        else if args[i]==option && i+1<args.len() {
+            i+=1
+            note=compact_query(args[i])
+            if note.len()>600 || credential(note) || (!note.is_empty() && !safe_field(note)) { return "" }
+        } else { return "" }
+        i+=1
+    }
+    if rollback && note.is_empty() { return "" }
+    let db=surface_open(args[1],true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let input="[${std.json.encode(id)},${std.json.encode(note)},${std.json.encode(label)}]"
+    let result=""
+    if feedback {
+        let schema=op=="schema-feedback"
+        let table=if schema { "schema_formation_proposals" } else { "adaptive_reconsolidation_proposals" }
+        let query="UPDATE $table SET feedback_label=?1->>2,feedback_reason=?1->>1,feedback_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),status=CASE WHEN status='proposed' AND (?1->>2)='wrong' THEN 'rejected' ELSE status END WHERE proposal_id=(?1->>0) AND NOT (status='applied' AND (?1->>2)='wrong')"
+        if !write_step(db,query,input) || scalar(db,"SELECT changes()")!=1 { return "" }
+        let sql=report_sql(if schema { "schema-proposals" } else { "reconsolidation-proposals" })
+        let report=one_row(select_rows(db,sql,"",false))
+        if report.is_empty() { return "" }
+        let summary=one_row(select_rows(db,"SELECT json_extract(?1,'$$.feedback')",report,true))
+        if summary.is_empty() { return "" }
+        result="{\"proposal_id\":${std.json.encode(args[3])},\"label\":\"${args[4]}\",\"automatically_undone\":false,\"feedback\":$summary}"
+    } else if op=="reject-weight-proposal" {
+        if !write_step(db,"UPDATE scoring_weight_proposals SET status='rejected',decided_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),decided_by='cortex-operator:cli',decision_note=?1->>1 WHERE proposal_id=(?1->>0) AND status='proposed'",input) || scalar(db,"SELECT changes()")!=1 { return "" }
+        result="{\"proposal_id\":${std.json.encode(args[3])},\"status\":\"rejected\"}"
+    } else if approve || rollback || reset { result=weight_change(db,op,input,confirmed) }
+    if result.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    result
+}
+
+fn weight_defaults() -> str { r#"{"lexical":0.2,"phrase":0.06,"semantic":0.06,"activation":0.09,"utility":0.11,"importance":0.06,"confidence":0.05,"source_reliability":0.06,"currentness":0.06,"memory_type":0.03,"uniqueness":0.02,"graph":0.06,"neighborhood":0.04}"# }
+
+// Despite its name this command is not read-only. Return the pre-change
+// snapshot and commit all qualifying reversions together, or none.
+fn weight_monitor(path:str) -> str needs { SQLite, std.os.Libc } {
+    let db=surface_open(path,true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let snapshot=one_row(select_rows(db,r#"WITH runs AS (SELECT * FROM scoring_weight_runs ORDER BY started_at DESC LIMIT 100),
+        proposals AS (SELECT * FROM scoring_weight_proposals ORDER BY created_at DESC LIMIT 100),
+        profiles AS MATERIALIZED (SELECT status,json_object('history_id',history_id,'proposal_id',proposal_id,'task_type',task_type,'policy_version',policy_version,'status',status,'precision_at_activation',precision_at_activation,'activation_sample_count',activation_sample_count,'activated_at',activated_at,'deactivated_at',deactivated_at,'actor',actor,'note',note,'weights',json(weights_json)) item FROM scoring_weight_history ORDER BY activated_at DESC LIMIT 100)
+        SELECT json_object('policy_version','adaptive_scoring_weights_v1','default_mode','shadow','factory_defaults',json(?1),
+            'bounds',json_object('floor',0.02,'ceiling',0.30,'explicit_delta',0.05),
+            'runs',(SELECT json_group_array(json_object('run_id',run_id,'mode',mode,'status',status,'model',model,'lookback_days',lookback_days,'task_type_count',task_type_count,'proposal_count',proposal_count,'error',error,'started_at',started_at,'completed_at',completed_at,'usage',json(usage_json))) FROM runs),
+            'proposals',(SELECT json_group_array(json_object('proposal_id',proposal_id,'run_id',run_id,'task_type',task_type,'baseline_version',baseline_version,'confidence',confidence,'reason',reason,'max_deviation',max_deviation,'baseline_precision',baseline_precision,'status',status,'created_at',created_at,'decided_at',decided_at,'decided_by',decided_by,'decision_note',decision_note,'rolled_back_at',rolled_back_at,'rollback_reason',rollback_reason,'baseline_weights',json(baseline_weights_json),'proposed_weights',json(proposed_weights_json),
+                'evidence',json(evidence_json),'explicit_confirmation_required',json(iif(explicit_confirmation_required,'true','false')))) FROM proposals),
+            'history',(SELECT json_group_array(json(item)) FROM profiles),'active_profiles',(SELECT json_group_array(json(item)) FROM profiles WHERE status='active'),
+            'claim_boundary','A staged weight proposal has no retrieval effect. Only an explicit approval creates a live task profile, and post-activation precision can trigger rollback.')"#,weight_defaults(),true))
+    if snapshot.is_empty() { return "" }
+    let raw=select_rows(db,r#"WITH traces AS MATERIALIZED (SELECT * FROM memory_traces ORDER BY created_at DESC LIMIT 50000),
+        evidence AS (SELECT h.proposal_id,p.baseline_precision,
+            (SELECT coalesce(i.value->>'influenced',0) FROM json_each(t.influence_json) i WHERE (i.value->>'memory_id')=(c.value->>'memory_id') ORDER BY i.key DESC LIMIT 1) used
+            FROM scoring_weight_history h JOIN scoring_weight_proposals p ON p.proposal_id=h.proposal_id
+            JOIN traces t ON coalesce(nullif(t.task_type,''),'general')=h.task_type AND t.created_at>=h.activated_at
+            JOIN json_each(t.candidate_memories_json) c WHERE h.status='active' AND p.status='approved' AND p.baseline_precision IS NOT NULL
+            AND (c.value->>'selected') AND (c.value->>'memory_id')<>''),
+        rates AS (SELECT proposal_id,baseline_precision,avg(used) precision FROM evidence GROUP BY proposal_id HAVING count(used)>=10)
+        SELECT json_quote(json_array(proposal_id,printf('automatic rollback: precision %.3f fell below baseline %.3f',precision,baseline_precision),'' )||'') FROM rates
+        WHERE precision+0.02<baseline_precision"#,"",false)
+    let changes=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let result=cut_text(snapshot,0,snapshot.len()-1)
+    result.push(",\"auto_reverted\":[")
+    for i in 0..changes.len() {
+        let item=weight_change(db,"auto-revert",changes[i],false)
+        if item.is_empty() { return "" }
+        if i>0 { result.push(",") }
+        result.push(item)
+    }
+    if !exec_sql(db,"COMMIT") { return "" }
+    result.push("]}")
+    result
+}
+
+// Validate, supersede, and install under the caller's immediate transaction.
+// The same task-specific baseline wins over __all__ as in active_scoring_weights.
+priv fn weight_change(db:u64, op:str, input:str, confirmed:bool) -> str needs { SQLite } {
+    let reset=op=="reset-weights"
+    let rollback=op=="rollback-weights" || op=="auto-revert"
+    let auto=op=="auto-revert"
+    let defaults=weight_defaults()
+    let actor=if auto { "cortex-weight-monitor" } else { "cortex-operator:cli" }
+    let params=one_row(select_rows(db,"SELECT json_insert(?1,'$$[3]',${storage_uuid()},'$$[4]',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),'$$[5]',json('$defaults'),'$$[6]',${std.json.encode(confirmed)})",input,true))
+    if params.is_empty() { return "" }
+    if !reset && !rollback {
+        let validate=r#"WITH proposed AS (SELECT * FROM scoring_weight_proposals WHERE proposal_id=(?1->>0) AND status='proposed'
+            AND (explicit_confirmation_required=0 OR (?1->>6)=1)),
+        active AS (SELECT coalesce((SELECT weights_json FROM scoring_weight_history WHERE status='active'
+            AND task_type IN ((SELECT task_type FROM proposed),'__all__') ORDER BY task_type='__all__',activated_at DESC LIMIT 1),?1->5) weights),
+        expected AS (SELECT key FROM json_each(?1->5)),
+        baseline AS (SELECT j.* FROM proposed,json_each(baseline_weights_json) j),
+        changes AS (SELECT j.* FROM proposed,json_each(proposed_weights_json) j),
+        current AS (SELECT j.* FROM active,json_each(weights) j)
+        SELECT 1 FROM proposed WHERE (SELECT count(*) FROM changes)=(SELECT count(*) FROM expected)
+            AND (SELECT count(*) FROM baseline)=(SELECT count(*) FROM expected)
+            AND (SELECT count(*) FROM current)=(SELECT count(*) FROM expected)
+            AND NOT EXISTS(SELECT 1 FROM expected LEFT JOIN baseline b USING(key) LEFT JOIN changes c USING(key) LEFT JOIN current a USING(key)
+                WHERE b.value IS NULL OR c.value IS NULL OR a.value IS NULL OR b.type NOT IN ('integer','real') OR c.type NOT IN ('integer','real')
+                OR a.type NOT IN ('integer','real') OR c.value NOT BETWEEN .02 AND .30 OR abs(b.value-a.value)>.000001)"#
+        if select_rows(db,validate,params,true)!="[1]" { return "" }
+    }
+    let change=if rollback {
+        "UPDATE scoring_weight_history SET status='rolled_back',deactivated_at=?1->>4 WHERE status='active' AND proposal_id=(?1->>0)"
+    } else if reset {
+        "UPDATE scoring_weight_history SET status='superseded',deactivated_at=?1->>4 WHERE status='active' AND task_type=(?1->>0)"
+    } else {
+        "UPDATE scoring_weight_history SET status='superseded',deactivated_at=?1->>4 WHERE status='active' AND task_type=(SELECT task_type FROM scoring_weight_proposals WHERE proposal_id=(?1->>0))"
+    }
+    if !write_step(db,change,params) || (rollback && scalar(db,"SELECT changes()")!=1) { return "" }
+    let insert="INSERT INTO scoring_weight_history(history_id,proposal_id,task_type,policy_version,weights_json,status,precision_at_activation,activation_sample_count,activated_at,actor,note) "
+    if reset {
+        insert.push("SELECT ?1->>3,NULL,?1->>0,'retrieval_live_v2:factory_reset',?1->5,'active',NULL,0,?1->>4,'$actor',?1->>1")
+    } else if rollback {
+        insert.push("SELECT ?1->>3,NULL,task_type,'adaptive_rollback:'||substr(proposal_id,1,12),json(baseline_weights_json),'active',NULL,0,?1->>4,'$actor',?1->>1 FROM scoring_weight_proposals WHERE proposal_id=(?1->>0) AND status='approved'")
+    } else {
+        insert.push("SELECT ?1->>3,proposal_id,task_type,'adaptive_weights:'||substr(proposal_id,1,12),json(proposed_weights_json),'active',baseline_precision,coalesce(evidence_json->>'resolved',0),?1->>4,'$actor',?1->>1 FROM scoring_weight_proposals WHERE proposal_id=(?1->>0) AND status='proposed'")
+    }
+    if !write_step(db,insert,params) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if reset { return one_row(select_rows(db,"SELECT json_object('task_type',?1->>0,'status','factory_reset','history_id',?1->>3)",params,true)) }
+    let status=if auto { "auto_reverted" } else { "rolled_back" }
+    let update=if rollback {
+        "UPDATE scoring_weight_proposals SET status='$status',rolled_back_at=?1->>4,rollback_reason=?1->>1 WHERE proposal_id=(?1->>0) AND status='approved'"
+    } else {
+        "UPDATE scoring_weight_proposals SET status='approved',decided_at=?1->>4,decided_by='$actor',decision_note=?1->>1 WHERE proposal_id=(?1->>0) AND status='proposed'"
+    }
+    if !write_step(db,update,params) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if rollback { return one_row(select_rows(db,"SELECT json_object('proposal_id',?1->>0,'status','$status','restored_history_id',?1->>3)",params,true)) }
+    one_row(select_rows(db,"SELECT json_object('proposal_id',proposal_id,'status','approved','task_type',task_type,'policy_version',policy_version,'history_id',history_id) FROM scoring_weight_history WHERE history_id=(?1->>3)",params,true))
+}

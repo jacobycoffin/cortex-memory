@@ -1,0 +1,97 @@
+namespace cortex
+
+// The calling statement supplies pool(uid); never credit injection as use.
+fn experience_cte() -> str {
+    let sql = ""
+    sql.push(r#"events AS (SELECT memory_id, "#)
+    sql.push(r#"count(DISTINCT task_id) FILTER (WHERE event_type='memory_used') AS used_tasks, "#)
+    sql.push(r#"count(DISTINCT session_id) FILTER (WHERE event_type='memory_used') AS used_sessions, "#)
+    sql.push(r#"count(DISTINCT event_day) FILTER (WHERE event_type='memory_used') AS used_days, "#)
+    sql.push(r#"count(DISTINCT task_id) FILTER (WHERE event_type='outcome_labeled' AND outcome IN ('helpful','validated')) AS positive_tasks, "#)
+    sql.push(r#"count(DISTINCT event_day) FILTER (WHERE event_type='outcome_labeled' AND outcome IN ('helpful','validated')) AS positive_days, "#)
+    sql.push(r#"count(*) FILTER (WHERE event_type='outcome_labeled' AND outcome IN ('harmful','corrected')) AS negative_outcomes, "#)
+    sql.push(r#"max(0,count(*) FILTER (WHERE event_type='memory_selected')-count(*) FILTER (WHERE event_type='memory_used')) AS selected_unused "#)
+    sql.push(r#"FROM memory_experience_events WHERE memory_id IN (SELECT uid FROM pool) GROUP BY memory_id), "#)
+    sql.push(r#"experience AS (SELECT *,max(used_tasks,used_sessions) AS independent_contexts, "#)
+    sql.push(r#"round(min(1.0,0.28*ln(1.0+max(positive_tasks,min(used_tasks,2))) "#)
+    sql.push(r#"+0.22*min(3,max(positive_days,min(used_days,2)))/3.0 "#)
+    sql.push(r#"+0.18*min(3,max(used_tasks,used_sessions))/3.0),6) AS spaced_reinforcement FROM events) "#)
+    sql
+}
+
+fn experience_query() -> str {
+    let sql = "WITH pool(uid) AS (SELECT ?1), "
+    sql.push(experience_cte())
+    sql.push(" SELECT json_object('spaced_reinforcement',spaced_reinforcement,'used_tasks',used_tasks,'used_days',used_days,'positive_tasks',positive_tasks,'positive_days',positive_days,'independent_contexts',independent_contexts,'selected_unused',selected_unused,'negative_outcomes',negative_outcomes) FROM experience")
+    sql
+}
+
+fn retention_inputs() -> str {
+    let sql = ""
+    sql.push(r#",inputs AS (SELECT m.*,coalesce(spaced_reinforcement,0) AS spaced,coalesce(selected_unused,0) AS unused, "#)
+    sql.push(r#"min(2,used_count) AS used,success_count+confirmed_count+validated_count+helpful_count AS positive, "#)
+    sql.push(r#"harmful_count+false_positive_count AS harmful, "#)
+    sql.push(r#"julianday('now')-julianday(coalesce(last_helpful_at,last_used_at,updated_at)) AS age "#)
+    sql.push(r#"FROM pool JOIN memories m ON m.id=pool.uid LEFT JOIN experience x ON x.memory_id=m.id), "#)
+    sql.push(r#"scores AS (SELECT *,max(0.0,min(1.0,0.24*importance+0.18*confidence*trust+0.12*currentness_confidence+0.15*uniqueness "#)
+    sql.push(r#"+0.22*max(0.0,min(1.0,(positive+1.0)/(used+2.0)-harmful/max(3.0,used+2.0))) "#)
+    sql.push(r#"+0.05*min(1.0,ln(1.0+used+positive)/ln(12.0))+0.10*spaced-0.08*min(1.0,unused/5.0) "#)
+    sql.push(r#"-min(0.12,0.03*duplicate_count))) AS retention, "#)
+    sql.push(r#"(positive=0 AND (lower(source_type) IN ('tool_execution','tool_outcome_aggregation','tool_workflow_aggregation') "#)
+    sql.push(r#"OR lower(extraction_method) IN ('tool_outcome_observer_v1','tool_outcome_aggregator_v1','tool_workflow_aggregator_v1'))) AS telemetry FROM inputs), "#)
+    sql
+}
+
+// Preview only. No mutations, including maintenance_log.
+fn retention_query(holds: bool) -> str { retention_windows(holds,90,180) }
+
+priv fn retention_windows(holds:bool,cold:u64,archive:u64) -> str {
+    let sql = ""
+    sql.push(r#"WITH pool AS (SELECT id AS uid FROM memories WHERE pinned=0 AND protected=0 AND state IN ('active','cold') "#)
+    sql.push(r#"AND importance<0.85 AND kind NOT IN ('identity','preference','prospective') "#)
+    if holds { sql.push(" AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.memory_id=memories.id AND h.released_at IS NULL)") }
+    sql.push("), ")
+    sql.push(experience_cte())
+    sql.push(retention_inputs())
+    sql.push(r#"assessment AS (SELECT *,CASE WHEN telemetry THEN 'archived' "#)
+    sql.push("WHEN state='active' AND age>=$cold*(0.55+retention) AND retention<0.78 THEN 'cold' ")
+    sql.push("WHEN state='cold' AND age>=$archive*(0.65+retention) AND retention<0.58 THEN 'archived' ")
+    sql.push(r#"ELSE 'keep' END AS action FROM scores) "#)
+    sql.push(r#"SELECT json_object('id',id,'action',action,'score',CASE WHEN telemetry THEN 0.0 ELSE round(retention,6) END, "#)
+    sql.push(r#"'reason',CASE WHEN telemetry THEN 'Legacy tool-call telemetry is already preserved in the tool execution/statistics ledger; archive the duplicate recallable memory without deleting its history.' "#)
+    sql.push(r#"WHEN action='cold' THEN 'Low retention evidence plus age make this memory eligible to cool; recency alone is not enough.' "#)
+    sql.push(r#"WHEN action='archived' THEN 'The memory was already cold and still has low usefulness evidence after the archive window.' END) "#)
+    sql.push(r#"FROM assessment ORDER BY id "#)
+    sql
+}
+
+// Unlike the read-only retention diagnostic, Python logs even dry runs.
+fn maintenance(path:str,apply:bool) -> str needs { SQLite, std.os.Libc } {
+    let db=surface_open(path,true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
+    let out=maintenance_tx(db,apply)
+    if out.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    out
+}
+
+fn maintenance_tx(db:u64,apply:bool) -> str needs { SQLite } { maintenance_windows(db,apply,90,180) }
+
+fn maintenance_windows(db:u64,apply:bool,cold:u64,archive:u64) -> str needs { SQLite } {
+    if scalar(db,"SELECT count(*) FROM policy_versions WHERE domain='retention' AND status='active'")!=0 { return "" }
+    let rows=select_rows(db,retention_windows(scalar(db,"SELECT count(*) FROM guarded")>0,cold,archive),"",false)
+    if rows.is_empty() || !exec_sql(db,"CREATE TEMP TABLE scores(id TEXT PRIMARY KEY,action TEXT,score REAL,reason TEXT)") { return "" }
+    if !write_step(db,"INSERT INTO scores SELECT value->>'id',value->>'action',value->>'score',value->>'reason' FROM json_each(?1) WHERE value->>'action'<>'keep'",rows) { return "" }
+    if !exec_sql(db,"INSERT INTO moves SELECT id,state,action,reason FROM scores JOIN memories USING(id) ORDER BY memories.rowid") { return "" }
+    let out=one_row(select_rows(db,r#"SELECT json_object('dry_run',json(?1),
+        'candidates',json_object('cold',count(*) FILTER(WHERE target='cold'),'archived',count(*) FILTER(WHERE target='archived')),
+        'memory_ids',json_object('cold',json_group_array(id) FILTER(WHERE target='cold'),'archived',json_group_array(id) FILTER(WHERE target='archived')),
+        'retention_scores',json_group_object(id,score),'reasons',json_group_object(id,why)) FROM (SELECT * FROM moves JOIN scores USING(id) ORDER BY moves.rowid)"#,std.json.encode(!apply),true))
+    if out.is_empty() { return "" }
+    if apply {
+        if !life_apply(db) || !exec_sql(db,"UPDATE lifecycle_events SET retention_score=(SELECT score FROM scores WHERE id=memory_id) WHERE created_at=(SELECT stamp FROM clock) AND event_id IN (SELECT max(event_id) FROM lifecycle_events WHERE memory_id IN (SELECT id FROM moves) GROUP BY memory_id)") || scalar(db,"SELECT changes()")!=scalar(db,"SELECT count(*) FROM moves") { return "" }
+    }
+    if !write_step(db,"INSERT INTO maintenance_log(action,details,dry_run,created_at) SELECT 'lifecycle',?1->'candidates',?1->>'dry_run',stamp FROM clock",out) || scalar(db,"SELECT changes()")!=1 { return "" }
+    out
+}

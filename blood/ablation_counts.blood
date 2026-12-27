@@ -1,0 +1,31 @@
+namespace cortex
+
+// Rows are stripped of text by the caller. Slot 0 names a fixed workload;
+// the remaining fields hold observations, not predictions from this reader.
+fn ablation_counts(db:u64,op:str,arg:str) -> str needs { SQLite } {
+    let sql=""
+    if op=="preparation-counts" {
+        sql=r#"WITH rows AS (SELECT value->>0 label,value->>1 tokens,value->>2 empty,value->>3 available
+            FROM json_each(?1) WHERE type='array' AND json_array_length(value)=4 AND value->>0 IN ('memory','deep','no_memory','procedural')
+            AND json_type(value,'$[1]')='integer' AND value->>1 BETWEEN 0 AND 100000000 AND json_type(value,'$[2]') IN ('true','false')
+            AND json_type(value,'$[3]') IN ('true','false')),
+            groups AS (SELECT label,json_object('queries',count(*),'context_tokens_total_approx',sum(tokens),'zero_context_rate',round(avg(empty),6)) stats FROM rows GROUP BY label)
+            SELECT json_object('queries',count(*),'context_tokens_total_approx',sum(tokens),'zero_context_rate',round(avg(empty),6),
+            'labeled_answer_context_recall',coalesce(round(avg(available) FILTER(WHERE label='memory'),6),0.0),
+            'by_task_class',(SELECT json_group_object(label,json(stats)) FROM groups)) FROM rows
+            HAVING count(*)>0 AND count(*)=json_array_length(?1)"#
+    } else {
+        sql=r#"WITH rows AS (SELECT value->>0 needed,value->>1 hit,value->>2 rendered,value->>3 selected,value->>4 tokens
+            FROM json_each(?1) WHERE type='array' AND json_array_length(value)=5 AND json_type(value,'$[0]') IN ('true','false')
+            AND json_type(value,'$[1]') IN ('true','false') AND json_type(value,'$[2]') IN ('true','false')
+            AND json_type(value,'$[3]')='integer' AND value->>3 BETWEEN 0 AND 100000 AND json_type(value,'$[4]')='integer' AND value->>4 BETWEEN 0 AND 100000000)
+            SELECT json_object('cases',count(*),'retrieval_hit_at_3',round(avg(hit) FILTER(WHERE needed),4),
+            'rendered_evidence_hit_rate',round(avg(rendered) FILTER(WHERE needed),4),
+            'false_positive_rate',round(avg(selected>0) FILTER(WHERE NOT needed),4),
+            'mean_selected_per_recall',round(avg(selected),3),'mean_rendered_tokens',round(avg(tokens),1)) FROM rows
+            HAVING count(*)>0 AND count(*)=json_array_length(?1)"#
+    }
+    let result=select_rows(db,sql,arg,true)
+    if result=="[]" { return "" }
+    result
+}

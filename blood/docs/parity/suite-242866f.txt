@@ -1,0 +1,132 @@
+blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)
+ok: built cortex.main -> cortex-bin
+ok listed=0 picked=62 executed=62 passed=62 failed=0 skipped=0 refused=0
+PASS: 427 production files across 15 subsystems at d084c8c95; 51 parity tests; 397 tracked non-production files explicitly excluded
+  cli-api             10 files  baseline=partial
+  provider-hermes     14 files  baseline=absent
+  storage             17 files  baseline=partial
+  retrieval           46 files  baseline=partial
+  admission           40 files  baseline=absent
+  cognition           46 files  baseline=minimal
+  relations-entities  30 files  baseline=partial
+  lifecycle           48 files  baseline=partial
+  sync-federation      9 files  baseline=absent
+  viewer              30 files  baseline=absent
+  observability       20 files  baseline=partial
+  evaluation          43 files  baseline=absent
+  security-privacy    14 files  baseline=absent
+  operations          22 files  baseline=absent
+  rust-service        38 files  baseline=absent
+pass test_adaptive.py
+pass test_log.py
+pass test_native_mcp.py
+pass test_rank.py
+pass test_storage.py
+pass verify.py
+pass tokenizer_diff.py
+pass integration.py
+pass tests/parity/adapter_config.py
+pass tests/parity/admission.py
+pass tests/parity/anchoring_cli.py
+pass tests/parity/arg_matrix.py
+pass tests/parity/audience.py
+pass tests/parity/audit.py
+pass tests/parity/batch.py
+pass tests/parity/belief.py
+pass tests/parity/bge.py
+pass tests/parity/bootstrap.py
+pass tests/parity/builtin_event.py
+pass tests/parity/cli_flags.py
+pass tests/parity/cli_remember.py
+pass tests/parity/commands.py
+pass tests/parity/confirmation.py
+pass tests/parity/consent.py
+pass tests/parity/console.py
+pass tests/parity/context_rank.py
+pass tests/parity/context_tags.py
+pass tests/parity/continuity.py
+pass tests/parity/contracts.py
+pass tests/parity/crud.py
+pass tests/parity/dashboard_cli.py
+pass tests/parity/decisions.py
+pass tests/parity/direct_graph.py
+pass tests/parity/entity.py
+pass tests/parity/entity_merge.py
+pass tests/parity/entity_rank.py
+pass tests/parity/erase.py
+pass tests/parity/erasure_oracle.py
+pass tests/parity/fact_answer.py
+pass tests/parity/fact_chain.py
+pass tests/parity/federation.py
+pass tests/parity/floor.py
+pass tests/parity/frozen.py
+pass tests/parity/graph.py
+pass tests/parity/headless.py
+pass tests/parity/history_rank.py
+pass tests/parity/hybrid.py
+pass tests/parity/inventory.py
+pass tests/parity/lab.py
+pass tests/parity/lexical.py
+pass tests/parity/lifecycle.py
+pass tests/parity/limits.py
+pass tests/parity/lookup_cli.py
+pass tests/parity/mechanics.py
+pass tests/parity/migrate.py
+pass tests/parity/model_rank.py
+pass tests/parity/monitor.py
+pass tests/parity/negative_cues.py
+pass tests/parity/offline.py
+pass tests/parity/package_ops.py
+pass tests/parity/paired.py
+pass tests/parity/paired_hits.py
+pass tests/parity/password_reset.py
+pass tests/parity/planner.py
+pass tests/parity/plugin_drift.py
+pass tests/parity/policy.py
+pass tests/parity/preamble.py
+pass tests/parity/preflight.py
+pass tests/parity/procedure_report.py
+pass tests/parity/project_preview.py
+pass tests/parity/prompt.py
+pass tests/parity/proposal_cli.py
+pass tests/parity/provider.py
+pass tests/parity/provider_boundary.py
+pass tests/parity/pruning.py
+pass tests/parity/pruning_cli.py
+pass tests/parity/pulse.py
+pass tests/parity/quota.py
+pass tests/parity/rank_bench.py
+pass tests/parity/reader.py
+pass tests/parity/readiness.py
+pass tests/parity/refusal.py
+pass tests/parity/remember_batch.py
+pass tests/parity/request_inventory.py
+pass tests/parity/retention.py
+pass tests/parity/review_cli.py
+pass tests/parity/review_share.py
+pass tests/parity/rubric.py
+pass tests/parity/scale.py
+pass tests/parity/schema.py
+pass tests/parity/security_oracle.py
+pass tests/parity/selection.py
+pass tests/parity/session_rewrite.py
+pass tests/parity/sleep_cycle.py
+pass tests/parity/slo_check.py
+pass tests/parity/snapshot.py
+pass tests/parity/storage_reports.py
+pass tests/parity/surface_inventory.py
+pass tests/parity/surfaces.py
+pass tests/parity/trace_stream.py
+pass tests/parity/transactions.py
+pass tests/parity/trial.py
+pass tests/parity/upgrade.py
+pass tests/parity/vault_flags.py
+pass tests/parity/vault_storage.py
+pass tests/parity/viewer.py
+pass tests/parity/views.py
+pass tests/parity/write_db.py
+Observed zero exits on both arms: 58 of 58 ; no paired zero exit: []
+Flags without paired zero exits: {}
+b7d14413fcb39b0244af5263de6145bef490c18ca27b384b5d91d6313ed53640  cli_evidence.json
+aa7231f0120ed55ebaddcf4bc4a887356d5d0d6697c8e0d39e8ba0d6144dbbc9  cortex-bin
+108 scripts passed, 0 failed

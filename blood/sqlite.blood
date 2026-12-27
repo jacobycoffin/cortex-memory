@@ -1,0 +1,66 @@
+namespace cortex
+
+// SQLITE_OPEN_NOFOLLOW is 0x01000000; 0x02000000 only enables extended codes.
+const DB_READ: i32 = 16777217
+const DB_WRITE: i32 = 16777218
+
+// All supported native targets have 64-bit pointers. Keep handles local.
+extern service SQLite {
+    fn tracing() -> i32 = "cortex_trace_enabled";
+    fn trace_line(line: [u8]) -> i32 = "cortex_trace_line";
+    fn micros() -> u64 = "cortex_monotonic_us";
+    fn digest(input: [u8], mut out: [u8]) -> i32 = "cortex_digest";
+    fn model_digest(path:[u8],expected:u64,mut out:[u8]) -> i32 = "cortex_model_digest";
+    fn entropy(mut out:[u8]) -> i32 = "cortex_entropy";
+    fn derive(password:[u8],salt:[u8],mut out:[u8]) -> i32 = "cortex_derive";
+    fn private_read(path:[u8],mut out:[u8]) -> i32 = "cortex_private_read";
+    fn auth_swap(path:[u8],prior:[u8],data:[u8]) -> i32 = "cortex_auth_swap";
+    fn sources(path: [u8], mut out: [u8]) -> i32 = "cortex_sources";
+    fn modules(path: [u8], mut out: [u8]) -> i32 = "cortex_modules";
+    fn notes(path: [u8], mut out: [u8]) -> i32 = "cortex_notes";
+    fn bind(stmt: u64, value: [u8]) -> i32 = "cortex_bind";
+    fn size(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes";
+    fn vector(stmt:u64, mut out:[f32]) -> i32 = "cortex_vector";
+    fn copy(stmt: u64, mut out: [u8]) -> i32 = "cortex_copy";
+    fn open(@ptr path: [u8], @ptr mut db: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn exec(db: u64, @ptr sql: [u8], cb: u64, ctx: u64, err: u64) -> i32 = "sqlite3_exec";
+    fn prepare(db: u64, @ptr sql: [u8], size: i32, @ptr mut stmt: [u64], tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn autocommit(db: u64) -> i32 = "sqlite3_get_autocommit";
+    fn same_file(db: u64) -> i32 = "cortex_same_file";
+    fn clear_bindings(stmt: u64) -> i32 = "sqlite3_clear_bindings";
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn integer(stmt: u64, col: i32) -> i32 = "sqlite3_column_int";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn backup_init(dst: u64, dst_name: std.ffi.CStr, src: u64, src_name: std.ffi.CStr) -> u64 = "sqlite3_backup_init";
+    fn backup_step(job: u64, pages: i32) -> i32 = "sqlite3_backup_step";
+    fn backup_finish(job: u64) -> i32 = "sqlite3_backup_finish";
+    fn close(db: u64) -> i32 = "sqlite3_close";
+}
+
+fn terminated(s: str) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str_range(s,0,s.len())
+    buf.push_byte(0)
+    buf
+}
+
+fn init_store(path: str) -> bool needs { std.os.Libc, SQLite } fails { std.os.Errno } {
+    if !path.starts_with("/") || !safe_field(path) { return false }
+    // Reserve a new owner-only file. Never run fresh DDL against an existing path.
+    let flags: i32 = std.os.o_nofollow() | (if std.os.macos() { 2562 } else { 194 })
+    let fd = std.os.open(path,flags,384)?
+    std.os.close(move fd)?
+    let handle: Vec<u64> = [0]
+    let name = terminated(path)
+    // SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, without CREATE or URI.
+    let rc = SQLite.open(name.view_of(),mut handle.view_of_mut(),DB_WRITE,0)
+    let db = handle[0]
+    if db == 0 { return false }
+    let ok = false
+    if rc == 0 {
+        let script = terminated("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;${fresh_schema()}COMMIT;")
+        ok = SQLite.exec(db,script.view_of(),0,0,0) == 0
+    }
+    SQLite.close(db) == 0 && ok
+}

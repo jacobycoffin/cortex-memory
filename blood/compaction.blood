@@ -1,0 +1,23 @@
+namespace cortex
+
+// Read-only reference estimate. A derivative row with two retired foreign keys
+// contributes twice by design. This must never serve as a deletion manifest.
+fn compaction_plan(db:u64,history:bool) -> str needs { SQLite,CueRegex } {
+    let retired="SELECT id FROM memories WHERE state IN ('archived','tombstoned','suppressed')"
+    let query="SELECT DISTINCT json_array(t.name,f.[from]) FROM pragma_table_list t JOIN pragma_foreign_key_list(t.name) f WHERE t.schema='main' AND t.type='table' AND f.[table]='memories' AND t.name NOT IN ('memories','lifecycle_events','memory_versions','deletions','prune_receipts','rtbf_certificates','legal_holds','suppressions','triage_batches','triage_kept','forget_previews','core_members','prospective_items','memory_recall_memberships','memory_context_terms','memory_neighborhood_memberships','edges','edge_evidence','memory_dependencies')"
+    if !history { query.push(" AND t.name NOT IN ('access_log','usage_records','access_history')") }
+    query.push(" ORDER BY t.name,f.[from] LIMIT 257")
+    let raw=select_rows(db,query,"",false)
+    let columns=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if columns.len()>256 { return "" }
+    let sql="WITH retired AS ($retired),hits(name,n,total) AS (SELECT '',0,0 WHERE 0"
+    for row in columns {
+        if row.len()!=2 { return "" }
+        for identifier in row.view_of() {
+            if cue(identifier,r#"^[a-z_][a-z_0-9]{0,79}$"#)!=1 || credential(identifier) { return "" }
+        }
+        sql.push(" UNION ALL SELECT '${row[0]}',count(*) FILTER(WHERE \"${row[1]}\" IN retired),count(*) FROM main.\"${row[0]}\"")
+    }
+    sql.push("), totals AS (SELECT name,sum(n) n,max(total) total FROM hits GROUP BY name HAVING sum(n)>0), sizes AS (SELECT name,sum(pgsize) bytes FROM dbstat GROUP BY name) SELECT json_object('retired',(SELECT count(*) FROM retired),'counts',json_group_object(t.name,t.n),'bytes',coalesce(sum(cast(s.bytes*(1.0*t.n/t.total) AS INTEGER)),0),'rows',coalesce(sum(t.n),0)) FROM totals t LEFT JOIN sizes s ON t.name=s.name")
+    select_rows(db,sql,"",false)
+}

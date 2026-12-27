@@ -1,0 +1,798 @@
+namespace cortex
+
+struct Memory { key: str, id: str, text: str, active: bool, trust: u64 = 3, links: Vec<u64> = [], blocked: Vec<u64> = [], touched: u64 = 0 }
+struct Brain { rows: Vec<Memory>, latest: Map<str,u64>, index: Map<str,Vec<u64>>, hints: Map<u64,u64>, clocks: Map<str,u64> }
+fn empty() -> Brain { Brain { rows: [], latest: Map.new(), index: Map.new(), hints: Map.new(), clocks: Map.new() } }
+
+// Exact terms, ASCII case folding. Preserve UTF-8 bytes outside ASCII.
+fn terms(text: str) -> Vec<str> fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 65 && c <= 90 { buf.push_byte(c + 32) }
+        else if c >= 128 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { buf.push_byte(c) }
+        else { buf.push_byte(32) }
+    }
+    let result: Vec<str> = []
+    let folded = buf.to_str()?
+    for word in move folded.split(" ") {
+        if !word.is_empty() && !result.contains(word) { result.push(word) }
+    }
+    result
+}
+
+fn recall(b: Brain, scope: str, query: str) -> str needs { SQLite } fails { std.Malformed } {
+    let scores = Map.new<u64,u64>()
+    let best: u64 = 0
+    let winner: u64 = 0
+    for term in terms(query)? {
+        let .Some(ids) = b.index.get_view("$scope\t$term") else { continue }
+        for i in ids.view_of() {
+            if !b.rows[i].active { continue }
+            let score = (scores.lookup(i) ?? 0) + 1
+            scores.insert(i,score)
+            if score > best || (score == best && i > winner) { best = score; winner = i }
+        }
+    }
+    if trace_enabled() {
+        let slots:Vec<str> = []
+        for i in scores.keys_view() {
+            let decision = if i==winner { "selected" } else { "lower_rank" }
+            let score = scores.lookup(i) ?? 0
+            slots.push("{\"slot\":${slots.len()},\"components\":{\"words\":$score},\"score\":$score,\"decision\":\"$decision\",\"reason\":\"$decision\"}")
+        }
+        emit_slots("event_recall",slots)
+    }
+    if best == 0 { return "MISS\n" }
+    "HIT\t${b.rows[winner].id}\t$best\t${b.rows[winner].text}\n"
+}
+
+// Derived edges never become stored facts. Bound the posting fanout, ignore
+// volatile high-frequency words and honor explicit unlink on this revision.
+fn filler(term: str) -> bool {
+    let words: Vec<str> = ["a","an","the","do","does","did","is","are","was","were","be","been","has","have","had","of","by","to","from","and","or","in","on","for","at","as","with","into","it","its","i","you","we","they","that","this","which","what","who","whose","how","when","where","why","can","could","would","should","will","s"]
+    words.contains(term)
+}
+
+fn associations(b: Brain, scope: str, i: u64) -> Vec<u64> fails { std.Malformed } {
+    let counts = Map.new<u64,u64>()
+    let stop: Vec<str> = ["that","from","with","will","this","they","their","have","were","about","would","should","when","there","than","into","only","must","your","been","before","after","need","does","what"]
+    for term in terms(b.rows[i].text)? {
+        if term.len() < 4 || filler(term) || stop.contains(term) { continue }
+        let .Some(ids) = b.index.get_view("$scope\t$term") else { continue }
+        if ids.len() > 32 { continue }
+        for j in ids.view_of() {
+            if j == i || !b.rows[j].active || b.rows[i].text == b.rows[j].text { continue }
+            if b.rows[i].blocked.contains(j) || b.rows[i].links.contains(j) { continue }
+            counts.insert(j,(counts.lookup(j) ?? 0)+1)
+        }
+    }
+    let out: Vec<u64> = []
+    for j in counts.keys_view() {
+        if (counts.lookup(j) ?? 0) >= 2 { out.push(j) }
+    }
+    out
+}
+
+// Fade only positive boosts. Do not silently forgive a negative signal.
+fn level(b: Brain, scope: str, i: u64) -> u64 {
+    let n = b.rows[i].trust
+    if n <= 3 { return n }
+    let age = (b.clocks.lookup(scope) ?? 0) - b.rows[i].touched
+    n - std.num.min(n-3,age/8)
+}
+
+struct Hit { i: u64, score: u64, words: u64, semantic: u64, via: str }
+
+fn search(b: Brain, scope: str, query: str) -> str needs { SQLite } fails { std.Malformed } {
+    let counts = Map.new<u64,u64>()
+    for term in terms(query)? {
+        if filler(term) { continue }
+        let .Some(ids) = b.index.get_view("$scope\t$term") else { continue }
+        for i in ids.view_of() {
+            if b.rows[i].active { counts.insert(i,(counts.lookup(i) ?? 0) + 1) }
+        }
+    }
+    for i in b.hints.keys_view() {
+        if b.rows[i].active && b.rows[i].key.starts_with("$scope\t") && !counts.contains(i) { counts.insert(i,0) }
+    }
+    let hits: Vec<Hit> = []
+    let related = Map.new<u64,u64>()
+    for i in counts.keys_view() {
+        let words = counts.lookup(i) ?? 0
+        let semantic = b.hints.lookup(i) ?? 0
+        let score = words * 100 + semantic + level(b,scope,i) * 10
+        hits.push(Hit { i, score, words, semantic, via: "" })
+        for j in b.rows[i].links {
+            if b.rows[j].active && !counts.contains(j) && !related.contains(j) { related.insert(j,i) }
+        }
+    }
+    for i in counts.keys_view() {
+        for j in associations(b,scope,i)? {
+            if !counts.contains(j) && !related.contains(j) { related.insert(j,i) }
+        }
+    }
+    for i in related.keys_view() {
+        let parent = related.lookup(i) ?? 0
+        hits.push(Hit {i, score: 1 + level(b,scope,i), words:0,semantic:0,via:b.rows[parent].id.clone()})
+    }
+    hits.sort_by { a,c => match c.score.cmp(a.score) { .Equal => c.i.cmp(a.i), o => o } }
+    let out = ""
+    let tracing = trace_enabled()
+    let slots:Vec<str> = []
+    let seen = Set.new<str>()
+    for j in 0..hits.len() {
+        let h = hits[j]
+        let r = b.rows[h.i]
+        if tracing {
+            let reason = if seen.contains(r.text) { "duplicate" } else if seen.len()>=10 { "limit" } else { "selected" }
+            slots.push("{\"slot\":$j,\"components\":{\"words\":${h.words},\"semantic\":${h.semantic},\"level\":${level(b,scope,h.i)}},\"score\":${h.score},\"decision\":\"$reason\",\"reason\":\"$reason\"}")
+            if seen.len()>=10 { continue }
+        }
+        if seen.contains(r.text) { continue }
+        let _ = seen.insert(r.text.clone())
+        out.push("MATCH\t${r.id}\t${h.score}\t${h.words}\t${h.semantic}\t${level(b,scope,h.i)}\t${h.via}\t${r.text}\n")
+        if seen.len() == 10 && !tracing { break }
+    }
+    if tracing { emit_slots("event_search",slots) }
+    if out.is_empty() { return "MISS\n" }
+    out
+}
+
+fn extra(mut b: Brain, f: Vec<str>, key: str) -> str {
+    let .Some(i) = b.latest.lookup(key) else { return "ERROR\n" }
+    if !b.rows[i].active { return "ERROR\n" }
+    if f[0] == "feedback" {
+        let n = level(b,f[1],i)
+        if f[3] == "useful" { b.rows[i].trust = std.num.min(n+1,6) }
+        else if f[3] == "wrong" { if n > 0 { b.rows[i].trust = n-1 } }
+        else if f[3] == "reset" { b.rows[i].trust = 3 }
+        else { return "ERROR\n" }
+        b.rows[i].touched = b.clocks.lookup(f[1]) ?? 0
+        return ""
+    }
+    if f[0] == "hint" {
+        let value = try { std.num.parse_u64(f[3])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if value == 0 || value > 200 { return "ERROR\n" }
+        b.hints.insert(i,value)
+        return ""
+    }
+    if f[0] == "neighbors" {
+        let out = ""
+        for j in b.rows[i].links {
+            if b.rows[j].active { out.push("LINK\t${b.rows[j].id}\t${b.rows[j].text}\n") }
+        }
+        if out.is_empty() { return "MISS\n" }
+        return out
+    }
+    let .Some(j) = b.latest.lookup("${f[1]}\t${f[3]}") else { return "ERROR\n" }
+    if i == j || !b.rows[j].active { return "ERROR\n" }
+    if f[0] == "link" {
+        if !b.rows[i].links.contains(j) { b.rows[i].links.push(j) }
+        if !b.rows[j].links.contains(i) { b.rows[j].links.push(i) }
+        return ""
+    }
+    if f[0] == "unlink" {
+        if !b.rows[i].blocked.contains(j) { b.rows[i].blocked.push(j) }
+        if !b.rows[j].blocked.contains(i) { b.rows[j].blocked.push(i) }
+        let left: Vec<u64> = []
+        let right: Vec<u64> = []
+        for x in b.rows[i].links { if x != j { left.push(x) } }
+        for x in b.rows[j].links { if x != i { right.push(x) } }
+        b.rows[i].links = left
+        b.rows[j].links = right
+        return ""
+    }
+    "ERROR\n"
+}
+
+fn apply(mut b: Brain, line: str) -> str needs { SQLite } fails { std.Malformed } {
+    let f = line.split("\t")
+    if f.len() != 4 || f[1].trim().is_empty() { return "ERROR\n" }
+    if f[0] == "recall" { return recall(b,f[1],f[3])? }
+    if f[2].trim().is_empty() { return "ERROR\n" }
+    let key = "${f[1]}\t${f[2]}"
+    if f[0] == "search" {
+        let out = search(b,f[1],f[3])?
+        b.hints = Map.new()
+        return out
+    }
+    if f[0] == "discover" || f[0] == "copies" {
+        let .Some(i) = b.latest.lookup(key) else { return "ERROR\n" }
+        if !b.rows[i].active { return "ERROR\n" }
+        let out = ""
+        if f[0] == "discover" {
+            for j in associations(b,f[1],i)? { out.push("AUTO\t${b.rows[j].id}\t${b.rows[j].text}\n") }
+        } else {
+            for r in b.rows {
+                if r.active && r.key.starts_with("${f[1]}\t") && r.text == b.rows[i].text { out.push("COPY\t${r.id}\t${r.text}\n") }
+            }
+        }
+        if out.is_empty() { return "MISS\n" }
+        return out
+    }
+    if f[0] == "active" {
+        let out = ""
+        for r in b.rows {
+            if r.active && r.key.starts_with("${f[1]}\t") { out.push("ROW\t${r.id}\t${r.text}\n") }
+        }
+        return out
+    }
+    if f[0] == "history" {
+        let out = ""
+        for r in b.rows {
+            if r.key == key { out.push("REV\t${r.active}\t${r.text}\n") }
+        }
+        if out.is_empty() { return "MISS\n" }
+        return out
+    }
+    if f[0] != "archive" && f[0] != "restore" && f[0] != "remember" && f[0] != "correct" { return extra(mut b,f,key) }
+    let prev = b.latest.lookup(key)
+    if f[0] == "archive" || f[0] == "restore" {
+        let .Some(i) = prev else { return "ERROR\n" }
+        b.rows[i].active = f[0] == "restore"
+        return ""
+    }
+    if f[3].trim().is_empty() || !((f[0] == "remember" && prev.is_none()) || (f[0] == "correct" && prev.is_some())) { return "ERROR\n" }
+    if prev is .Some(i) { b.rows[i].active = false }
+    let n = b.rows.len()
+    for term in terms(f[3])? {
+        let token = "${f[1]}\t$term"
+        let ids = b.index.remove(token) ?? []
+        ids.push(n)
+        b.index.insert(token,ids)
+    }
+    b.latest.insert(key.clone(),n)
+    let clock = (b.clocks.lookup(f[1]) ?? 0)+1
+    b.clocks.insert(f[1].clone(),clock)
+    b.rows.push(Memory {key,touched:clock,id:f[2].clone(),text:f[3].clone(),active:true})
+    ""
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let args = operator_args(std.os.args())
+    // Inspect only a complete help invocation. After --, a help token is data.
+    let start:u64=if args.len()>=2 && args[0]=="--db" { 2 } else { 0 }
+    if args.len()==start+1 || args.len()==start+2 {
+        let last=args[args.len()-1]
+        if last=="--help" || last=="-h" {
+            let topic=if args.len()==start+1 { "" } else { args[start].clone() }
+            let manual=cli_reference(topic)
+            if !manual.is_empty() {
+                std.sys.Stdio.write_out(manual)?
+                std.sys.Stdio.write_out("\nBlood offline subset: reference syntax only. Use --db PATH with a private store; unsupported operations are refused.\n")?
+                return
+            }
+        }
+    }
+    provide { std.os.Libc } { if !operator_syntax(args) { std.os.exit(2) } }
+    if args.len()==4 && args[0]=="--db" && args[2]=="pulse" && args[3]=="--json" {
+        provide { SQLite, std.os.Libc } {
+            let result=pulse_http(args[1],"")
+            if result.is_empty() {
+                std.sys.Stdio.write_out(r#"{"schema_version":1,"status":null,"buckets":null,"note":"unreadable: unavailable private v34 store"}"#)?
+                std.sys.Stdio.write_out("\n")?
+                std.os.exit(3)
+            }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--batch" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            if args.len()!=4 && args.len()!=5 { std.os.exit(1) }
+            let cap: u64 = if args.len()==5 { std.num.parse_u64(args[4]) ?? 0 } else { 700 }
+            let out = batch_command(args[1],args[2],args[3],cap) ?? ""
+            if out.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$out\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="harness-contract" {
+        provide { CueRegex, std.os.Libc } {
+            let out = harness_args(args,1)
+            if out.is_empty() { std.os.exit(2) }
+            std.sys.Stdio.write_out("$out\n")?
+        }
+        return
+    }
+    if args.len() >= 3 && args[0]=="--db" && args[2]=="views" {
+        provide { SQLite, std.os.Libc } {
+            let .Some(out) = saved_cli(args) else { std.os.exit(2); return }
+            std.sys.Stdio.write_out(out)?
+            if out.starts_with("no saved view named") { std.os.exit(1) }
+        }
+        return
+    }
+    if args.len() >= 3 && args[0] == "--db" && ((args[2]=="status" && args.len()==3) || (args[2]=="why" && args.len()==4)) {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let why = args[2]=="why"
+            let out = plain_command(args[1],why,if why { args[3].trim() } else { "" })
+            if out.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$out\n")?
+            if why && !out.starts_with("Memory ") { std.os.exit(1) }
+        }
+        return
+    }
+    if args.len() >= 3 && args[0] == "--db" && args[2] == "dashboard" {
+        provide { Loopback, SQLite, CueRegex, std.os.Libc } {
+            let port: u64 = 8765
+            let review = false
+            let i: u64 = 3
+            while i < args.len() {
+                if args[i] == "--port" && i+1 < args.len() { i += 1; port = std.num.parse_u64(args[i]) ?? 0 }
+                else if args[i] == "--allow-review" { review = true }
+                else if args[i] != "--no-open" { std.os.exit(2) }
+                i += 1
+            }
+            viewer(args[1],port,std.sys.Env.var("CORTEX_VIEW_TOKEN") ?? "",review)?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--anchor" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let result=anchor_preview(args)
+            if result.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$result\n")?
+            if result=="pass some text" { std.os.exit(2) }
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--verify-bge" {
+        provide { std.os.Libc, SQLite } {
+            if args.len()!=2 || !safe_field(args[1]) { std.os.exit(2) }
+            let digest:Vec<u8>=Vec.filled(32,0)
+            let model=terminated("${args[1]}/model_optimized.onnx")
+            let tokens=terminated("${args[1]}/tokenizer.json")
+            if SQLite.model_digest(model.view_of(),66465124,mut digest.view_of_mut())!=1 || digest_hex(digest,64)!="51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431" { std.os.exit(1) }
+            if SQLite.model_digest(tokens.view_of(),711396,mut digest.view_of_mut())!=1 || digest_hex(digest,64)!="d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66" { std.os.exit(1) }
+            std.sys.Stdio.write_out("aa8f8b060edb00e03bfdd08813a2949946c8ba55\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--hint-batch" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len()!=2 { std.os.exit(2) }
+            let data=std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 { if data.len()>1048576 { std.os.exit(2) } }
+            let result=hint_batch(args[1],data.to_str()?)?
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--warm-counts" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len()!=2 { std.os.exit(1) }
+            warm_lines(args[1])?
+        }
+        return
+    }
+    if !args.is_empty() && (args[0]=="--merge-slots" || args[0]=="--policy-grid") {
+        provide { CueRegex,std.os.Libc } {
+            if args.len()!=1 { std.os.exit(2) }
+            let data=std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 { if data.len()>1048576 { std.os.exit(2) } }
+            let result=if args[0]=="--policy-grid" { policy_grid(data.to_str()?) } else { merge_slots(data.to_str()?) }
+            if result.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--paired-reports" {
+        provide { SQLite,std.os.Libc } {
+            if args.len()!=1 { std.os.exit(2) }
+            let data=std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 { if data.len()>1048576 { std.os.exit(2) } }
+            let result=paired_reports(data.to_str()?)
+            if result.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--extraction-check" {
+        provide { SQLite,CueRegex,std.os.Libc } {
+            if args.len()!=1 { std.os.exit(2) }
+            let data=std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 { if data.len()>1048576 { std.os.exit(2) } }
+            let result=extraction_check(data.to_str()?)
+            if result.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$result\n")?
+            if !result.starts_with("{\"failed\":0,") { std.os.exit(1) }
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--slo-check" {
+        provide { SQLite,std.os.Libc } {
+            if args.len()!=1 { std.os.exit(2) }
+            let data=std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 { if data.len()>1048576 { std.os.exit(2) } }
+            let result=slo_check(data.to_str()?)
+            if result.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$result\n")?
+            if !result.ends_with("\"breaches\":[]}") { std.os.exit(1) }
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--adapter-preview" {
+        provide { std.os.Libc, CueRegex } {
+            if args.len()!=1 && (args.len()!=2 || args[1]!="--fallback") { std.os.exit(2) }
+            let data=std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 { if data.len()>65536 { std.os.exit(2) } }
+            let result=adapter_preview(data.to_str()?,args.len()==2)
+            if result.is_empty() { std.os.exit(2) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--module-history" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let report=module_history(args)
+            if report.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$report\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--unit-audit" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            if args.len()!=2 { std.os.exit(2); return }
+            let audit=unit_audit(args[1])
+            if audit.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$audit\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--terminal" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let report=terminal_frame(args)
+            if report.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out(report)?
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--symbol-drift" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let report=symbol_drift(args)
+            if report.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$report\n")?
+            if report.starts_with("DRIFT:") { std.os.exit(1) }
+            if report.starts_with("cannot compare:") { std.os.exit(2) }
+        }
+        return
+    }
+    if !args.is_empty() && args[0]=="--plugin-drift" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let report=plugin_drift(args)
+            if report.is_empty() { std.os.exit(2); return }
+            std.sys.Stdio.write_out("$report\nread-only: nothing was copied, deployed or restarted\n")?
+            if report.starts_with("behind:") || report.starts_with("unreadable:") { std.os.exit(1) }
+        }
+        return
+    }
+    if args.len()==6 && args[0]=="--provider-event" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let .Some(p)=registry(args[1],args[2]) else { std.os.exit(1); return }
+            let result=builtin_event(p.path,args[3],args[4],args[5])
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if args.len()==3 && args[0]=="--model-rank" {
+        provide { SQLite, CueRegex, Ort, std.os.Libc } {
+            let .Some(folder)=local_bge() else { std.os.exit(1); return }
+            let result=model_rank(args[1],folder,args[2],false,false,1,"") ?? ""
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if args.len()==4 && args[0]=="--recall-lab" {
+        provide { SQLite, CueRegex, Ort, std.os.Libc } {
+            if args[2]!="bge" && args[2]!="bge-graph" { std.os.exit(2) }
+            let db=surface_open(args[1],false)
+            if db==0 { std.os.exit(1); return }
+            defer SQLite.close(db)
+            if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { std.os.exit(1) }
+            let output=lab_search(db,std.sys.Env.var("CORTEX_BLOOD_MODEL") ?? "",args[3],args[2]=="bge-graph")?
+            if !exec_sql(db,"ROLLBACK") || output.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$output\n")?
+        }
+        return
+    }
+    if !args.is_empty() && (args[0] == "--queue" || args[0] == "--sync") {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let out = try { if args[0] == "--sync" { federation(args)? } else { offline(args)? } } catch { std.os.Errno { .. } => "" }
+            if out.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$out\n")?
+        }
+        return
+    }
+    if args.len() == 2 && (args[0] == "--choose-model" || args[0] == "--model-gate") {
+        provide { CueRegex, std.os.Libc } {
+            let result = ""
+            if args[0] == "--choose-model" { result = select_model(args[1]) }
+            else {
+                let family = model_class(args[1])
+                let strict = cue(config_value("CORTEX_STRONG_MODELS_STRICT"),"^(1|true|yes|on)$$") != 0
+                let allowed = family == "strong" || (family == "unknown" && !strict)
+                result = "{\"class\":\"$family\",\"may_auto_write\":${std.json.encode(allowed)}}"
+            }
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if args.len()==3 && args[0]=="--ab-coverage" {
+        provide { std.os.Libc } {
+            let report=ab_coverage(args[1],args[2])
+            if report.is_empty() { std.os.exit(2) }
+            std.sys.Stdio.write_out("$report\n")?
+        }
+        return
+    }
+    if args.len() == 3 && args[0] == "--paired-hits" {
+        provide { SQLite, std.os.Libc } {
+            let result = paired_hits(args[1],args[2])
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if args.len() == 4 && (args[0] == "--provider" || args[0] == "--trial-once") {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            let .Some(p) = registry(args[1],args[2]) else { std.os.exit(1); return }
+            if !preload(mut p) { std.os.exit(1) }
+            let out = provider_recall(mut p,args[3],false,args[0] == "--trial-once")?
+            if out.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$out\n")?
+        }
+        return
+    }
+    if args.len() == 3 && args[0] == "--preview-keys" {
+        provide { SQLite, CueRegex, std.os.Libc } {
+            if args[2].len() > 8192 || credential(args[2]) || protected_class(args[2]) != "technical" { std.os.exit(1) }
+            let ids: Vec<str> = []
+            for fact in extract_turn(args[2],args[1]) {
+                ids.push(candidate_key(body_hash(fact.content,false),fact.kind))
+            }
+            std.sys.Stdio.write_out("${std.json.encode(ids)}\n")?
+        }
+        return
+    }
+    if args.len() == 3 && args[0] == "--preview" {
+        provide { SQLite, CueRegex } { std.sys.Stdio.write_out("${preview(args[1],args[2])}\n")? }
+        return
+    }
+    if args.len() >= 3 && args[0] == "--db" && args[2] != "recall" && args[2] != "status" && args[2] != "sleep-status" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args[2]=="auto-judge" || args[2]=="brain-mechanics" {
+                let report=mechanics(args)
+                if report.is_empty() { std.os.exit(2) }
+                if !args.contains("--quiet") { std.sys.Stdio.write_out("$report\n")? }
+                return
+            }
+            if args[2]=="traces" && args.contains("--jsonl") {
+                let .Some(lines)=trace_export(args) else { std.os.exit(2); return }
+                std.sys.Stdio.write_out("$lines\n")?
+                return
+            }
+            if args[2]=="learning-dataset" {
+                let export = experience_export(args)
+                if export.is_none() { std.os.exit(2) }
+                std.sys.Stdio.write_out(export ?? "")?
+                return
+            }
+            let out = try { operator_cli(args)? } catch { std.os.Errno { .. } => "", std.Malformed { .. } => "" }
+            if out.is_empty() { std.os.exit(2) }
+            std.sys.Stdio.write_out("$out\n")?
+        }
+        return
+    }
+    if !args.is_empty() && (args[0] == "--db" || args[0] == "recall") {
+        provide { std.os.Libc, SQLite } {
+            if lexical_cli(args.clone()) { return }
+        }
+    }
+    if !args.is_empty() && args[0] == "--policy" {
+        provide { CueRegex, std.os.Libc } {
+            if args.len() != 5 { std.os.exit(2) }
+            let version = std.num.parse_u64(args[1]) ?? 0
+            if version < 1 || version > 3 || credential(args[2]) { std.os.exit(2) }
+            let decision = sensitive_decision(args[4],args[2],args[3],version)
+            std.sys.Stdio.write_out("${std.json.encode(decision)}\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--encryption-readiness" {
+        provide { std.os.Libc, SQLite } {
+            if args.len() != 3 { std.os.exit(2) }
+            let .Some(check) = readiness(args[1],args[2]) else { std.os.exit(2); return }
+            std.sys.Stdio.write_out("${std.json.encode(check)}\n")?
+            if !check.ready { std.os.exit(1) }
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--erase" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len()!=3 && (args.len()!=6 || args[3]!="--confirm" || args[4].is_empty()) { std.os.exit(1); return }
+            let confirm = if args.len()==6 { args[4].clone() } else { "" }
+            let token = if args.len()==6 { args[5].clone() } else { "" }
+            let receipt = erase_request(args[1],args[2],confirm,token,std.sys.Env.var("CORTEX_RTBF_SALT") ?? "")
+            if receipt.is_empty() { std.os.exit(1); return }
+            std.sys.Stdio.write_out("$receipt\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--lifecycle" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len() != 3 && args.len() != 4 { std.os.exit(1) }
+            let uid = if args.len() == 4 { args[3].clone() } else { "" }
+            let result = try { lifecycle(args[1],args[2],uid)? } catch { std.os.Errno { .. } => "" }
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--write-db" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len() != 5 && (args.len() != 7 || args[5] != "--consent") { std.os.exit(1) }
+            let grant = if args.len() == 7 { args[6].clone() } else { "technical" }
+            let result = try { write_db(args[1],args[2],args[3],args[4],grant)? } catch { std.os.Errno { .. } => "ERROR\n" }
+            if result != "ERROR\n" { std.sys.Stdio.write_out(result)? }
+            if result != "OK\n" { std.os.exit(1) }
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--db" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len() != 4 || args[3] != "--json" || (args[2] != "status" && args[2] != "sleep-status") { std.os.exit(2) }
+            let rows = try { read_db(args[1],args[2],"",10,1000000)? } catch { std.os.Errno { .. } => "", std.Malformed { .. } => "" }
+            if rows.len() < 4 {
+                let note = unreadable_status(args[2] == "sleep-status")
+                std.sys.Stdio.write_out("$note\n")?
+                std.os.exit(3)
+            }
+            let body = std.bytes.Bytes.new()
+            body.push_str_range(rows,1,rows.len()-2)
+            std.sys.Stdio.write_out("${body.to_str()?}\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--planned-rank" {
+        provide { std.os.Libc, CueRegex, SQLite } {
+            if args.len() != 3 { std.os.exit(1) }
+            let .Some(plan) = recall_plan(args[2]) else { std.os.exit(1); return }
+            let rows = "[]"
+            if plan.needs_memory {
+                // A current-only result must not pretend to answer a historical query.
+                if !args[1].starts_with("/") || !safe_field(args[1]) { std.os.exit(1) }
+                let ok = try { private_size(args[1])?.is_some() } catch { std.os.Errno { .. } => false }
+                if !ok { std.os.exit(1) }
+                rows = planned_rows(args[1],args[2],plan)?
+                if rows.is_empty() { std.os.exit(1) }
+            }
+            std.sys.Stdio.write_out("{\"plan\":${std.json.encode(plan)},\"rows\":$rows}\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--plan" {
+        provide { std.os.Libc, CueRegex } {
+            if args.len() != 2 { std.os.exit(1) }
+            let .Some(plan) = recall_plan(args[1]) else { std.os.exit(1); return }
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
+        }
+        return
+    }
+    if !args.is_empty() && (args[0] == "--frozen" || args[0]=="--calibrate-silence") {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len() != 3 { std.os.exit(2) }
+            let data = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut data)? > 0 {
+                if data.len() > 8388608 { std.os.exit(2) }
+            }
+            let result = try { frozen_cases(args[1],args[2],data.to_str()?,args[0]=="--calibrate-silence")? } catch { std.os.Errno { .. } => "", std.Malformed { .. } => "" }
+            if result.is_empty() { std.os.exit(2) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && (args[0] == "--rank-lines" || args[0] == "--hybrid-lines") {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len() != 2 { std.os.exit(1) }
+            rank_lines(args[1],args[0]=="--hybrid-lines")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--read-db" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            let limit: u64 = 10
+            let budget: u64 = 1000000
+            if (args.len() == 4 || args.len() == 6) && (args[2] == "prompt" || args[2] == "floor") {
+                limit = if args[2] == "prompt" { 6 } else { 3 }
+                budget = if args[2] == "prompt" { 1800 } else { 240 }
+                if args.len() == 6 {
+                    limit = std.num.parse_u64(args[4]) ?? 101
+                    budget = std.num.parse_u64(args[5]) ?? 1000001
+                    if limit > 100 || budget > 1000000 { std.os.exit(1) }
+                }
+            } else if args.len() == 6 && (args[2] == "rank" || args[2]=="rank-seeds") {
+                limit = std.num.parse_u64(args[4]) ?? 0
+                budget = std.num.parse_u64(args[5]) ?? 0
+                if limit == 0 || limit > 50 || budget == 0 { std.os.exit(1) }
+            } else if args.len() != 4 { std.os.exit(1) }
+            let result = try { read_db(args[1],args[2],args[3],limit,budget)? } catch { std.os.Errno { .. } => "", std.Malformed { .. } => "" }
+            if result.is_empty() { std.os.exit(1) }
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        return
+    }
+    if !args.is_empty() && (args[0] == "--backup-db" || args[0] == "--restore-db") {
+        provide { std.os.Libc, SQLite } {
+            if args.len() != 3 { std.os.exit(1) }
+            let ok = try { snapshot(args[1],args[2])? } catch { std.os.Errno { .. } => false }
+            if !ok { std.os.exit(1) }
+            std.sys.Stdio.write_out("OK\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--migrate" {
+        provide { std.os.Libc, SQLite, CueRegex } {
+            if args.len() != 5 || args[4] != "--assume-copy" || (args[2] != "apply" && args[2] != "reverse") { std.os.exit(1) }
+            let ok = try { migrate_copy(args[1],args[3],args[2] == "reverse")? } catch { std.os.Errno { .. } => false }
+            if !ok { std.os.exit(1) }
+            std.sys.Stdio.write_out("OK\n")?
+        }
+        return
+    }
+    if args.len() == 2 && args[0] == "--init-db" {
+        provide { std.os.Libc, SQLite } {
+            let ok = try { init_store(args[1])? } catch { std.os.Errno { .. } => false }
+            if !ok { std.os.exit(1) }
+            std.sys.Stdio.write_out("OK\n")?
+        }
+        return
+    }
+    if !args.is_empty() && args[0] == "--mcp" {
+        provide { std.os.Libc, CueRegex, Ort, SQLite } {
+            let p = Provider {name:"",path:"",initialized:false,listed:[],bodies:[],reader:.None,writer:0,resumed:false}
+            let db = std.sys.Env.var("CORTEX_BLOOD_DB") ?? ""
+            if args.len() == 3 && args[1] == "--db" { db = args[2].clone() }
+            if (args.len() == 1 && !db.is_empty()) || args.len() == 3 {
+                if args.len() == 3 && args[1] != "--db" { std.os.exit(1) }
+                let .Some(selected) = registry("cortex",db) else { std.os.exit(1); return }
+                p = selected
+                p.name = "direct"
+            } else if args.len() != 1 {
+                if args.len() != 4 || args[1] != "--provider" { std.os.exit(1) }
+                let .Some(selected) = registry(args[2],args[3]) else { std.os.exit(1); return }
+                p = selected
+            }
+            serve_mcp(mut p)?
+        }
+        return
+    }
+    if !args.is_empty() {
+        provide { std.os.Libc, SQLite, CueRegex, Ort } {
+            let result = try { cli(args)? } catch {
+                std.os.Errno { .. } => "ERROR\n",
+                std.Malformed { .. } => "ERROR\n"
+            }
+            if result == "ERROR\n" { std.os.exit(1) }
+            std.sys.Stdio.write_out(result)?
+            if result == "REFUSED\n" { std.os.exit(1) }
+        }
+        return
+    }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    let b = empty()
+    for line in bytes.to_str()?.lines() {
+        provide { CueRegex, SQLite } {
+            let fields = line.split("\t")
+            if fields.len() == 4 && mutation(fields[0]) && (refused_write(fields[1],fields[2],fields[3]) || protected_class(fields[3]) != "technical") {
+                std.sys.Stdio.write_out("REFUSED\n")?
+            } else if !line.is_empty() { std.sys.Stdio.write_out(apply(mut b,line)?)? }
+        }
+    }
+}

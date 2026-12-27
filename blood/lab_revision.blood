@@ -1,0 +1,239 @@
+namespace cortex
+// Offline recall lab ca1bfce.
+
+priv fn revision_visible(r: Revision, scope: u64, fact: u64, tick: u64) -> bool {
+    r.scope == scope && r.fact == fact && r.since <= tick
+}
+
+priv fn revision_invalid() -> Decision {
+    Decision { id: 0, reason: "invalid" }
+}
+
+pub fn resolve_revision(rows: Vec<Revision>, scope: u64, fact: u64, tick: u64) -> Decision {
+    if scope == 0 || fact == 0 {
+        return Decision { id: 0, reason: "missing" }
+    }
+
+    let n = rows.len()
+
+    for i in 0..n {
+        let r = rows[i]
+        if revision_visible(r, scope, fact, tick) {
+            if r.id == 0 || (r.until != 0 && r.until <= r.since) {
+                return revision_invalid()
+            }
+            for j in 0..n {
+                if j != i {
+                    let q = rows[j]
+                    if revision_visible(q, scope, fact, tick) && q.id == r.id {
+                        return revision_invalid()
+                    }
+                }
+            }
+            if r.replaces != 0 {
+                let target_found = false
+                for j in 0..n {
+                    let q = rows[j]
+                    if revision_visible(q, scope, fact, tick) && q.id == r.replaces && q.since < r.since {
+                        target_found = true
+                    }
+                }
+                if !target_found {
+                    return revision_invalid()
+                }
+            }
+        }
+    }
+
+    let count: u64 = 0
+    let chosen: u64 = 0
+    for i in 0..n {
+        let r = rows[i]
+        if eligible(r, scope, fact, tick) {
+            let superseded = false
+            for j in 0..n {
+                let q = rows[j]
+                if revision_visible(q, scope, fact, tick) && q.replaces == r.id {
+                    superseded = true
+                }
+            }
+            if !superseded {
+                count = count + 1
+                chosen = r.id
+            }
+        }
+    }
+
+    if count == 0 {
+        return Decision { id: 0, reason: "missing" }
+    }
+    if count > 1 {
+        return Decision { id: 0, reason: "conflict" }
+    }
+    Decision { id: chosen, reason: "selected" }
+}
+
+priv fn revision_assert(d: Decision, id: u64, reason: str) {
+    assert d.id == id
+    assert d.reason == reason
+}
+
+test "replacement switches at the successor tick and preserves history" {
+    let rows: Vec<Revision> = [
+        Revision { id:1, scope:2, fact:5, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:2, fact:5, since:20, until:0, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(rows, 2, 5, 19), 1, "selected")
+    revision_assert(resolve_revision(rows, 2, 5, 20), 2, "selected")
+    revision_assert(resolve_revision(rows, 2, 5, 9), 0, "missing")
+}
+
+test "reversed input is order independent" {
+    let rows: Vec<Revision> = [
+        Revision { id:2, scope:2, fact:5, since:20, until:0, revoked:false, replaces:1 },
+        Revision { id:1, scope:2, fact:5, since:10, until:0, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(rows, 2, 5, 19), 1, "selected")
+    revision_assert(resolve_revision(rows, 2, 5, 20), 2, "selected")
+}
+
+test "expired or revoked successor never resurrects the replaced claim" {
+    let expired: Vec<Revision> = [
+        Revision { id:1, scope:2, fact:5, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:2, fact:5, since:20, until:25, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(expired, 2, 5, 20), 2, "selected")
+    revision_assert(resolve_revision(expired, 2, 5, 25), 0, "missing")
+    revision_assert(resolve_revision(expired, 2, 5, 30), 0, "missing")
+
+    let revoked: Vec<Revision> = [
+        Revision { id:1, scope:2, fact:5, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:2, fact:5, since:20, until:0, revoked:true, replaces:1 },
+    ]
+    revision_assert(resolve_revision(revoked, 2, 5, 20), 0, "missing")
+    revision_assert(resolve_revision(revoked, 2, 5, 30), 0, "missing")
+}
+
+test "replacement chain is resolved through the complete visible history" {
+    let rows: Vec<Revision> = [
+        Revision { id:3, scope:2, fact:5, since:20, until:0, revoked:false, replaces:2 },
+        Revision { id:1, scope:2, fact:5, since:5, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:2, fact:5, since:10, until:0, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(rows, 2, 5, 9), 1, "selected")
+    revision_assert(resolve_revision(rows, 2, 5, 10), 2, "selected")
+    revision_assert(resolve_revision(rows, 2, 5, 20), 3, "selected")
+}
+
+test "duplicate visible ids are invalid but duplicates in other scopes are ignored" {
+    let rows: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:1, scope:1, fact:2, since:20, until:0, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(rows, 1, 2, 19), 1, "selected")
+    revision_assert(resolve_revision(rows, 1, 2, 20), 0, "invalid")
+
+    let cross_scope: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:1, scope:9, fact:2, since:10, until:0, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(cross_scope, 1, 2, 10), 1, "selected")
+    revision_assert(resolve_revision(cross_scope, 9, 2, 10), 1, "selected")
+}
+
+test "zero ids and malformed lifetimes are invalid" {
+    let zero: Vec<Revision> = [
+        Revision { id:0, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(zero, 1, 2, 10), 0, "invalid")
+
+    let equal_end: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:10, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(equal_end, 1, 2, 10), 0, "invalid")
+
+    let early_end: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:5, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(early_end, 1, 2, 10), 0, "invalid")
+}
+
+test "replacement references must exist in visible history with strictly earlier since" {
+    let missing: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:99 },
+    ]
+    revision_assert(resolve_revision(missing, 1, 2, 10), 0, "invalid")
+
+    let cross_scope_ref: Vec<Revision> = [
+        Revision { id:1, scope:9, fact:2, since:5, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:1, fact:2, since:20, until:0, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(cross_scope_ref, 1, 2, 20), 0, "invalid")
+
+    let same_since: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:1, fact:2, since:10, until:0, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(same_since, 1, 2, 10), 0, "invalid")
+
+    let later_target: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:20, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:1, fact:2, since:10, until:0, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(later_target, 1, 2, 20), 0, "invalid")
+}
+
+test "replacement in another scope has no effect" {
+    let rows: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:9, fact:2, since:20, until:0, revoked:false, replaces:1 },
+    ]
+    revision_assert(resolve_revision(rows, 1, 2, 20), 1, "selected")
+}
+
+test "future rows are ignored before validation and suppression" {
+    let rows: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:1, fact:2, since:30, until:0, revoked:false, replaces:999 },
+        Revision { id:1, scope:1, fact:2, since:40, until:0, revoked:false, replaces:0 },
+        Revision { id:3, scope:1, fact:2, since:50, until:5, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(rows, 1, 2, 19), 1, "selected")
+    revision_assert(resolve_revision(rows, 1, 2, 30), 0, "invalid")
+    revision_assert(resolve_revision(rows, 1, 2, 40), 0, "invalid")
+    revision_assert(resolve_revision(rows, 1, 2, 50), 0, "invalid")
+}
+
+test "competing claims abstain rather than ranking" {
+    let rows: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:5, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(rows, 1, 2, 10), 0, "conflict")
+    revision_assert(resolve_revision(rows, 1, 2, 4), 0, "missing")
+}
+
+test "empty history and zero query scope or fact are missing" {
+    let rows: Vec<Revision> = []
+    revision_assert(resolve_revision(rows, 1, 2, 10), 0, "missing")
+
+    let populated: Vec<Revision> = [
+        Revision { id:0, scope:0, fact:0, since:5, until:5, revoked:false, replaces:99 },
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+    ]
+    revision_assert(resolve_revision(populated, 0, 2, 10), 0, "missing")
+    revision_assert(resolve_revision(populated, 1, 0, 10), 0, "missing")
+    revision_assert(resolve_revision(populated, 0, 0, 10), 0, "missing")
+}
+
+test "other facts and nonmatching scopes are isolated" {
+    let rows: Vec<Revision> = [
+        Revision { id:1, scope:1, fact:2, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:2, scope:1, fact:2, since:20, until:0, revoked:false, replaces:1 },
+        Revision { id:1, scope:1, fact:3, since:10, until:0, revoked:false, replaces:0 },
+        Revision { id:9, scope:1, fact:3, since:20, until:0, revoked:true, replaces:0 },
+    ]
+    revision_assert(resolve_revision(rows, 1, 2, 20), 2, "selected")
+    revision_assert(resolve_revision(rows, 1, 3, 20), 1, "selected")
+    revision_assert(resolve_revision(rows, 1, 4, 20), 0, "missing")
+}

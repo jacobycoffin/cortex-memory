@@ -1,0 +1,42 @@
+namespace cortex
+
+// Arithmetic on supplied numbers only; no endpoint, file or model discovery.
+fn benchmark_report(db:u64,op:str,arg:str) -> str needs { SQLite } {
+    let query=""
+    if op=="latency-percentiles" {
+        query=r#"WITH sample AS (SELECT value v,row_number() OVER(ORDER BY value) pos,count(*) OVER() n FROM json_each(?1)
+            WHERE type IN ('integer','real') AND value BETWEEN 0 AND 1e100)
+            SELECT json_object('p50_ms',round(avg(v) FILTER(WHERE pos BETWEEN (n+1)/2 AND (n+2)/2),3),
+                'p95_ms',round(max(v) FILTER(WHERE pos=(95*n+99)/100),3)) FROM sample
+            HAVING json_type(?1)='array' AND count(*)>0 AND count(*)=json_array_length(?1)"#
+    } else if op=="cache-reduction" {
+        query=r#"WITH input AS (SELECT ?1->>0 base,?1->>1 after WHERE json_type(?1)='array' AND json_array_length(?1)=2
+            AND json_type(?1,'$[0]') IN ('integer','real') AND json_type(?1,'$[1]') IN ('integer','real'))
+            SELECT json_object('percent',CASE WHEN base>0 THEN round((base-after)*1.0/base*100.0,3) END) FROM input
+            WHERE base BETWEEN 0 AND 1e100 AND after BETWEEN 0 AND 1e100 AND (base=0 OR base>=1e-100)"#
+    } else {
+        query=r#"WITH target AS (SELECT value v FROM json_each(?1,'$.results') WHERE json_type(?1,'$.results')='array'
+            ORDER BY CAST(value->>'corpus_memories' AS INTEGER) DESC,key LIMIT 1),
+            data AS (SELECT coalesce(v->>'corpus_memories',0) corpus,coalesce(v->>'queries',0) queries,
+                min(1.0,max(0.0,coalesce(json_extract(v,'$.cortex.recall_at_k'),0))) recall,
+                min(1.0,max(0.0,coalesce(json_extract(v,'$.cortex.mrr'),0))) mrr,
+                coalesce(json_extract(v,'$.cortex.precision_at_k'),0) prec,
+                coalesce(json_extract(v,'$.default_built_in.answer_coverage_rate'),0) coverage,
+                max(0.0,coalesce(json_extract(v,'$.cortex.query_latency.p50_ms'),0)) p50,
+                max(0.0,coalesce(json_extract(v,'$.cortex.query_latency.p95_ms'),0)) p95,
+                max(0.0,coalesce(json_extract(v,'$.cortex.context_approx_tokens.p50'),0)) tokens FROM target),
+            scores AS (SELECT *,100.0*(0.65*recall+0.35*mrr) quality,100.0*min(1.0,50.0/max(0.001,p95)) speed FROM data)
+            SELECT json_object('corpus_memories',corpus,'queries',queries,'score',round(0.85*quality+0.15*speed,1),
+                'quality_score',round(quality,1),'speed_score',round(speed,1),'recall_at_k',round(recall,6),'mrr',round(mrr,6),
+                'precision_at_k',round(prec,6),'default_coverage',round(coverage,6),'p50_ms',round(p50,3),'p95_ms',round(p95,3),
+                'context_tokens_p50',round(tokens,1),'states',json_array(
+                CASE WHEN round(recall,6)<0.98 THEN 'improve' WHEN round(mrr,6)<0.95 THEN 'watch' ELSE 'healthy' END,
+                CASE WHEN round(p95,3)>50 THEN 'improve' ELSE 'healthy' END,CASE WHEN round(tokens,1)>250 THEN 'watch' ELSE 'healthy' END))
+            FROM scores WHERE typeof(corpus)='integer' AND typeof(queries)='integer' AND prec BETWEEN -1e100 AND 1e100
+            AND coverage BETWEEN -1e100 AND 1e100 AND p50<=1e100 AND p95<=1e100 AND tokens<=1e100
+            AND NOT EXISTS(SELECT 1 FROM target,json_tree(v) WHERE type NOT IN ('object','array','integer','real','null'))"#
+    }
+    let out=select_rows(db,query,arg,true)
+    if out=="[]" { return "" }
+    out
+}

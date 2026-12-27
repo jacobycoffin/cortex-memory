@@ -1,0 +1,72 @@
+namespace cortex
+
+// SQL interpolation below is restricted to the registry and fixed clauses.
+fn exec_sql(db: u64, sql: str) -> bool needs { SQLite } {
+    let buf = terminated(sql)
+    SQLite.exec(db,buf.view_of(),0,0,0) == 0
+}
+
+fn scalar(db: u64, sql: str) -> i32 needs { SQLite } {
+    let buf = terminated(sql)
+    let out: Vec<u64> = [0]
+    if SQLite.prepare(db,buf.view_of(),-1,mut out.view_of_mut(),0) != 0 || out[0] == 0 { return -1 }
+    let stmt = out[0]
+    let value = if SQLite.step(stmt) == 100 { SQLite.integer(stmt,0) } else { -1 }
+    if SQLite.finalize(stmt) != 0 { return -1 }
+    value
+}
+
+priv fn migrate_tx(db: u64, name: str, undo: bool) -> bool needs { SQLite, CueRegex } {
+    if !exec_sql(db,"PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE") { return false }
+    if name == "schema" { return !undo && upgrade_schema(db) }
+    if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return false }
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS schema_migrations ( name TEXT PRIMARY KEY, applied_at TEXT NOT NULL, reversed_at TEXT )") { return false }
+    let applied = scalar(db,"SELECT count(*) FROM schema_migrations WHERE name='$name' AND reversed_at IS NULL AND applied_at IS NOT NULL")
+    if applied < 0 || applied > 1 { return false }
+    if undo && applied != 1 { return false }
+    if !undo && applied == 1 { return exec_sql(db,"COMMIT") }
+    if name == "0001_memory_embeddings_created_index" {
+        let sql = if undo { "DROP INDEX IF EXISTS idx_memory_embeddings_created" } else { "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_created ON memory_embeddings(created_at)" }
+        if !exec_sql(db,sql) { return false }
+    } else if name == "0002_memory_retention_classes" {
+        let sql = if undo {
+            "DROP INDEX IF EXISTS idx_memory_retention_classes_created; DROP TABLE IF EXISTS memory_retention_classes"
+        } else {
+            "CREATE TABLE IF NOT EXISTS memory_retention_classes ( name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')) ); CREATE INDEX IF NOT EXISTS idx_memory_retention_classes_created ON memory_retention_classes(created_at)"
+        }
+        if !exec_sql(db,sql) { return false }
+    } else if name == "0003_memories_retention_class_column" {
+        if undo {
+            if !exec_sql(db,"ALTER TABLE memories DROP COLUMN retention_class") { return false }
+        } else {
+            let present = scalar(db,"SELECT count(*) FROM pragma_table_info('memories') WHERE name='retention_class'")
+            if present < 0 { return false }
+            if present == 0 && !exec_sql(db,"ALTER TABLE memories ADD COLUMN retention_class TEXT") { return false }
+        }
+    } else { return false }
+    let stamp = "strftime('%Y-%m-%dT%H:%M:%S+00:00','now')"
+    let ledger = if undo {
+        "UPDATE schema_migrations SET reversed_at=$stamp WHERE name='$name'"
+    } else {
+        "INSERT INTO schema_migrations(name,applied_at,reversed_at) VALUES('$name',$stamp,NULL) ON CONFLICT(name) DO UPDATE SET applied_at=excluded.applied_at,reversed_at=NULL"
+    }
+    exec_sql(db,ledger) && exec_sql(db,"COMMIT")
+}
+
+fn migrate_copy(path: str, name: str, undo: bool) -> bool needs { std.os.Libc, SQLite, CueRegex } fails { std.os.Errno } {
+    let names: Vec<str> = ["schema","0001_memory_embeddings_created_index","0002_memory_retention_classes","0003_memories_retention_class_column"]
+    if !names.contains(name) || !path.starts_with("/") || !safe_field(path) { return false }
+    let fd = std.os.open(path,std.os.o_nofollow() | (if std.os.macos() { 4 } else { 2048 }),0)?
+    defer std.os.close(move fd)?
+    let st = fd.fstat()?
+    let .Some(uid) = std.os.current_euid() else { return false }
+    if (std.sys.stat_mode(st) & 61503) != 32768 || std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 { return false }
+    let handle: Vec<u64> = [0]
+    let buf = terminated(path)
+    let rc = SQLite.open(buf.view_of(),mut handle.view_of_mut(),DB_WRITE,0)
+    let db = handle[0]
+    if db == 0 { return false }
+    // Closing a connection with no outstanding statements rolls back on failure.
+    let ok = rc == 0 && migrate_tx(db,name,undo)
+    SQLite.close(db) == 0 && ok
+}

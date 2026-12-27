@@ -1,0 +1,47 @@
+namespace cortex
+
+// Trusted operator projection only. The reference aggregates attempts, not
+// independent successful sessions. Never inject these statistics as advice.
+fn workflow_tx(db: u64, uid: str, payload: str) -> str needs { SQLite, CueRegex } {
+    if payload.len() > 32768 || uid.is_empty() || !safe_field(uid) || uid.len()>128 { return "ERROR\n" }
+    let fields = select_rows(db,"SELECT json_quote(value) FROM json_tree(?1) WHERE type='text'",payload,true)
+    let values = try { std.json.decode<Vec<str>>(fields)? } catch { std.json.Bad { .. } => return "ERROR\n" }
+    for value in values {
+        if credential(value) || credential(compact_query(value)) {
+            if refusal_tx(db) { return "REFUSED\n" }
+            return "ERROR\n"
+        }
+    }
+    for value in values { if protected_class(value) != "technical" || !safe_field(value) { return "ERROR\n" } }
+    let check = r#"SELECT json_type(?1)='object' AND count(*)=8 AND count(DISTINCT key)=8 AND min(CASE WHEN key IN ('session_id','task_type','task_fingerprint','workflow_key') THEN type='text' AND length(value) BETWEEN 1 AND 256 WHEN key='task_context' THEN type='text' WHEN key='error_type' THEN type IN ('null','text') WHEN key='success' THEN type IN ('true','false') WHEN key='steps' THEN type='array' AND json_array_length(value) BETWEEN 1 AND 64 ELSE 0 END) FROM json_each(?1)"#
+    if select_rows(db,check,payload,true) != "[1]" { return "ERROR\n" }
+    let steps = r#"SELECT min(s.type='object' AND json_type(s.value,'$.tool') IS 'text' AND length(s.value->>'tool')>0 AND (SELECT count(*)=count(DISTINCT key) AND min(CASE key WHEN 'tool' THEN type='text' WHEN 'success' THEN type IN ('true','false') WHEN 'error_type' THEN type IN ('null','text') WHEN 'argument_keys' THEN type='array' AND NOT EXISTS(SELECT 1 FROM json_each(j.value) WHERE type<>'text') ELSE 0 END) FROM json_each(s.value) j)) FROM json_each(?1,'$.steps') s"#
+    if select_rows(db,steps,payload,true) != "[1]" { return "ERROR\n" }
+    let data = "[${std.json.encode(uid)},$payload]"
+    let insert = r#"INSERT INTO tool_workflows(workflow_id,session_id,task_type,task_fingerprint,task_context,steps_json,workflow_key,success,error_type,created_at) SELECT ?1->>0,w->>'session_id',w->>'task_type',w->>'task_fingerprint',w->>'task_context',w->'steps',w->>'workflow_key',w->>'success',w->>'error_type',strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM (SELECT ?1->1 w) WHERE true ON CONFLICT(workflow_id) DO NOTHING"#
+    if !write_step(db,insert,data) { return "ERROR\n" }
+    if scalar(db,"SELECT changes()") == 1 {
+        let upsert = r#"INSERT INTO tool_workflow_stats(task_type,task_fingerprint,workflow_key,steps_json,success_count,failure_count,distinct_tasks,last_error_type,updated_at) SELECT task_type,task_fingerprint,workflow_key,steps_json,success,1-success,(SELECT count(DISTINCT nullif(t.task_context,'')) FROM tool_workflows t WHERE t.task_type=w.task_type AND t.task_fingerprint=w.task_fingerprint AND t.workflow_key=w.workflow_key),error_type,created_at FROM tool_workflows w WHERE workflow_id=?1 ON CONFLICT(task_type,task_fingerprint,workflow_key) DO UPDATE SET success_count=success_count+excluded.success_count,failure_count=failure_count+excluded.failure_count,steps_json=excluded.steps_json,distinct_tasks=excluded.distinct_tasks,last_error_type=coalesce(excluded.last_error_type,last_error_type),updated_at=excluded.updated_at"#
+        if !write_step(db,upsert,uid) || scalar(db,"SELECT changes()") != 1 { return "ERROR\n" }
+    }
+    if !exec_sql(db,"COMMIT") { return "ERROR\n" }
+    "OK\n"
+}
+
+// The last attempt in stats may have failed. Select steps only from a
+// witnessed win and filter before ranking, not after the top-three cut.
+fn workflow_query(advice: bool) -> str {
+    let sql = "WITH "
+    if advice {
+        sql.push(r#"wins AS MATERIALIZED (SELECT rowid AS seq,task_type,task_fingerprint,workflow_key,trim(session_id) AS sid,lower(trim(task_context)) AS task,steps_json,(SELECT json_group_array(j.value->>'tool') FROM json_each(steps_json) j) AS chain FROM tool_workflows WHERE task_type=?1->>0 AND success=1 AND nullif(trim(session_id),'') IS NOT NULL AND nullif(trim(task_context),'') IS NOT NULL AND json_array_length(steps_json)>0 AND NOT EXISTS(SELECT 1 FROM json_each(steps_json) WHERE json_type(value,'$.tool') IS NOT 'text' OR trim(value->>'tool')='' OR coalesce(json_type(value,'$.success'),'true')!='true')), "#)
+        sql.push(r#"eligible AS (SELECT task_type,task_fingerprint,workflow_key,max(seq) AS latest FROM wins GROUP BY task_type,task_fingerprint,workflow_key,chain HAVING count(DISTINCT sid)>1 AND count(DISTINCT task)>1), "#)
+        sql.push(r#"source AS (SELECT task_type,task_fingerprint,workflow_key,w.steps_json,s.success_count,s.failure_count,s.distinct_tasks,s.last_error_type,s.updated_at FROM tool_workflow_stats s JOIN (SELECT task_type,task_fingerprint,workflow_key,max(latest) seq FROM eligible GROUP BY task_type,task_fingerprint,workflow_key) e USING(task_type,task_fingerprint,workflow_key) JOIN wins w USING(task_type,task_fingerprint,workflow_key,seq)), "#)
+    } else {
+        sql.push("source AS (SELECT * FROM tool_workflow_stats), ")
+    }
+    sql.push(r#"top AS MATERIALIZED (SELECT *,1.0*success_count/max(1,success_count+failure_count) reliability FROM source WHERE task_type=?1->>0 AND success_count+failure_count>=2 AND distinct_tasks>=2 ORDER BY reliability DESC,success_count DESC,failure_count LIMIT 30), "#)
+    sql.push(r#"q AS (SELECT DISTINCT value FROM json_each('['||replace(json_quote(?1->>1),'|','","')||']')), f AS (SELECT DISTINCT workflow_key,task_fingerprint,j.value FROM top,json_each('['||replace(json_quote(task_fingerprint),'|','","')||']') j), "#)
+    sql.push(r#"sim AS (SELECT workflow_key,task_fingerprint,1.0*count(q.value)/(count(*)+(SELECT count(*) FROM q)-count(q.value)) similarity FROM f LEFT JOIN q USING(value) GROUP BY workflow_key,task_fingerprint) "#)
+    sql.push(r#"SELECT json_object('task_type',task_type,'task_fingerprint',task_fingerprint,'workflow_key',workflow_key,'steps_json',steps_json,'success_count',success_count,'failure_count',failure_count,'distinct_tasks',distinct_tasks,'last_error_type',last_error_type,'updated_at',updated_at,'reliability',reliability,'fingerprint_similarity',round(similarity,6)) FROM top JOIN sim USING(workflow_key,task_fingerprint) WHERE similarity>0 OR ?1->>1='general' ORDER BY 0.65*reliability+0.35*similarity DESC,reliability DESC,success_count DESC,failure_count LIMIT 3"#)
+    sql
+}

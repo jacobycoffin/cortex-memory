@@ -1,0 +1,15 @@
+namespace cortex
+
+// Aggregate-only plan; no endpoint, evidence, free text or mutation authority.
+fn edge_fade_summary(db:u64,at:str) -> str needs { SQLite,CueRegex } {
+    if !expiry_instant(db,at) { return "" }
+    let evidence=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='edge_evidence'")==0 { 0 } else { scalar(db,"SELECT count(*) FROM edge_evidence") }
+    if evidence<0 { return "" }
+    let sql=r#"WITH ordered AS (SELECT weight,coalesce(julianday(last_reinforced_at),julianday(created_at)) anchor FROM edges ORDER BY last_reinforced_at ASC LIMIT 200000),
+      ages AS (SELECT weight,max(0.0,julianday(?1)-anchor) idle FROM ordered WHERE anchor IS NOT NULL),
+      factors AS (SELECT *,max(0.25,pow(0.5,idle/120.0)) factor FROM ages),
+      faded AS (SELECT round(weight,4) base,round(weight*factor,4) target,round(idle,1) days FROM factors WHERE factor<0.999)
+      SELECT json_object('edges',(SELECT count(*) FROM edges),'would_fade',count(*),'half_life_days',120.0,'floor_ratio',0.25,"#
+    sql.push("'evidence_rows',$evidence,'steepest_weights',(SELECT json_group_array(json_array(base,target,days)) FROM (SELECT * FROM faded ORDER BY target LIMIT 5))) FROM faded HAVING julianday(?1) IS NOT NULL")
+    select_rows(db,sql,at,true)
+}

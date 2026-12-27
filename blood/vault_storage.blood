@@ -1,0 +1,188 @@
+namespace cortex
+
+// In-memory Markdown import only. No directory discovery or missing-file sweep.
+priv fn heading_key(title: str) -> str {
+    let key = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        if c >= 65 && c <= 90 { c += 32 }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            if gap { key.push_byte(45); gap = false }
+            key.push_byte(c)
+        } else { gap = key.len() > 0 }
+    }
+    if key.len() == 0 || key.len() > 80 { return "" }
+    key.to_str() ?? ""
+}
+
+priv fn document_section(db: u64, path: str, title: str, heading: str, body: str, ordinal: u64, key:str, fence: str) -> bool needs { SQLite } {
+    if key.is_empty() || body.is_empty() || body.len()>8000 { return false }
+    let text = "Vault note: $title Path: $path Section: $heading $body"
+    let hash = body_hash(text,false)
+    let chunk = hex_digest(std.bytes.of_str(text),64)
+    if hash.is_empty() || chunk.is_empty() { return false }
+    let data: Vec<str> = [path.clone(),key.clone(),heading.clone(),text,hash,chunk,title.clone()]
+    let params = std.json.encode(data)
+    let file = "json_extract(?1,'$$[0]')"
+    let section = "json_extract(?1,'$$[1]')"
+    let label = "json_extract(?1,'$$[2]')"
+    let content = "json_extract(?1,'$$[3]')"
+    let digest = "json_extract(?1,'$$[4]')"
+    let source = "json_extract(?1,'$$[6]')"
+    let lookup = "SELECT memory_id FROM document_chunks WHERE source_path=$file AND chunk_key=$section AND active=1"
+    let prior = select_rows(db,"SELECT json_quote(memory_id) FROM document_chunks WHERE source_path=$file AND chunk_key=$section",params,true)
+    let fresh = prior == "[]"
+    let uid = ""
+    let now = "strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    if fresh {
+        let generated = select_rows(db,"SELECT json_quote(${storage_uuid()})","",false)
+        let ids = try { std.json.decode<Vec<str>>(generated)? } catch { std.json.Bad { .. } => return false }
+        if ids.len() != 1 { return false }
+        uid = ids[0].clone()
+        data.push(uid.clone())
+        params = std.json.encode(data)
+        let id = "json_extract(?1,'$$[7]')"
+        let entities = "(SELECT json_group_array(value) FROM (SELECT $label AS value UNION SELECT $source))"
+        let sql = "INSERT INTO memories(id,content,content_hash,source_type,source_category,origin_source_category,source_ref,entities_json,source_context,created_at,updated_at,observed_at,subject,predicate,object_value,extraction_method,confidence,currentness_confidence,importance,uniqueness,volatility,trust,record_role,role_method,role_version) "
+        sql.push("VALUES($id,$content,$digest,'vault_markdown','DOCUMENT_EXTRACTED','DOCUMENT_EXTRACTED','vault:'||$file||'#'||$label,$entities,'Vault document '||$file||' under heading '||$label||'.',$now,$now,$now,'vault:'||$file||'#'||$section,'documents',$label,'obsidian_vault_importer_v1',0.78,0.76,0.56,0.9,0.34,0.78,'reference','ingest_default','role_classifier_v1')")
+        if !write_step(db,sql,params) || !decision_tx(db,uid,data[3],false,true) { return false }
+        if !write_step(db,"UPDATE memory_recall_memberships SET reason=CASE eligibility WHEN 'primary' THEN 'Approved for ordinary recall in the active set.' ELSE 'Approved for explicit lookup evidence only.' END WHERE memory_id=?1",uid) || scalar(db,"SELECT changes()") != 1 { return false }
+        if !write_step(db,"INSERT INTO memory_context_terms SELECT ?1,'mode','','standalone' UNION SELECT ?1,'entity','',lower(value) FROM json_each((SELECT entities_json FROM memories WHERE id=?1))",uid) { return false }
+        if !write_step(db,"INSERT INTO document_chunks(source_path,chunk_key,memory_id,chunk_hash,heading,ordinal,imported_at) VALUES($file,$section,$id,json_extract(?1,'$$[5]'),$label,$ordinal,$now)",params) { return false }
+    } else {
+        let ids = try { std.json.decode<Vec<str>>(prior)? } catch { std.json.Bad { .. } => return false }
+        if ids.len() != 1 { return false }
+        uid = ids[0].clone()
+        let allowed = "id IN ($lookup) AND source_type='vault_markdown' AND object_value=$label AND extraction_method='obsidian_vault_importer_v1' AND state IN ('active','archived') AND protected=0 AND pinned=0$fence"
+        let same = select_rows(db,"SELECT content_hash=$digest FROM memories WHERE $allowed",params,true)
+        if same != "[0]" && same != "[1]" { return false }
+        if !write_step(db,"UPDATE document_chunks SET chunk_hash=json_extract(?1,'$$[5]'),ordinal=$ordinal,imported_at=$now WHERE source_path=$file AND chunk_key=$section AND (chunk_hash<>json_extract(?1,'$$[5]') OR ordinal<>$ordinal)",params) { return false }
+        if same == "[1]" { return true }
+        if !write_step(db,"UPDATE memories SET content=$content,content_hash=$digest,role_method='role_classifier',updated_at=$now,observed_at=$now WHERE $allowed",params) || scalar(db,"SELECT changes()") != 1 { return false }
+        if !write_step(db,"DELETE FROM memory_fts WHERE memory_id=?1",uid) || !dirty_tx(db,uid,"vault source chunk revised") { return false }
+    }
+    let reason = if fresh { "created" } else { "vault chunk revised in place" }
+    version_tx(db,uid,reason,fresh) && write_step(db,"INSERT INTO memory_fts(memory_id,content) SELECT id,content FROM memories WHERE id=?1",uid) && reindex_features(db,uid,data[3]) && present_tx(db,uid,true)
+}
+
+// Split on paragraph boundaries before whitespace normalization. Bound
+// slicing to ASCII until the document hash path supports Unicode folding.
+priv fn vault_parts(body:str, cap:u64) -> Vec<str> {
+    let paragraphs:Vec<str>=[]
+    let current=""
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() { paragraphs.push(current.trim().clone()); current="" }
+        } else {
+            if !current.is_empty() { current.push("\n") }
+            current.push(line)
+        }
+    }
+    if !current.is_empty() { paragraphs.push(current.trim().clone()) }
+    let result:Vec<str>=[]
+    let buf=""
+    for paragraph in paragraphs {
+        if !buf.is_empty() && buf.len()+2+paragraph.len()>cap {
+            result.push(compact_query(buf)); buf=""
+        }
+        if paragraph.len()>cap {
+            let start:u64=0
+            while start<paragraph.len() {
+                result.push(compact_query(cut_text(paragraph,start,std.num.min(paragraph.len(),start+cap))))
+                start+=cap
+            }
+        } else {
+            if !buf.is_empty() { buf.push("\n\n") }
+            buf.push(paragraph)
+        }
+    }
+    if !buf.is_empty() { result.push(compact_query(buf)) }
+    result
+}
+
+priv fn meaningful_fragment(body:str) -> bool needs { CueRegex } {
+    let tokens=spans_for(body,r#"()([A-Za-z0-9][A-Za-z0-9_.:/-]+)"#)
+    let count:u64=0
+    let identifiers:u64=0
+    let stop=" the a an and or to of in for with here notes "
+    for i in 0..(tokens.len()/2) {
+        let word=lower_ascii(cut_text(body,tokens[2*i],tokens[2*i+1]))
+        if word.contains("_") { identifiers+=1 }
+        if !stop.contains(" $word ") { count+=1 }
+    }
+    count>=3 || identifiers>=2
+}
+
+fn document_tx(db: u64, path: str, raw: str, fence: str) -> bool needs { SQLite, CueRegex } {
+    document_import(db,path,raw,fence,false,1600)
+}
+
+fn document_import(db:u64,path:str,raw:str,fence:str,plan:bool,cap:u64) -> bool needs { SQLite, CueRegex } {
+    if cue(path,"^[a-z0-9 _-]+[.]md$") != 1 || protected_class(path) != "technical" || raw.len() > 65536 || !raw.starts_with("# ") || raw.contains("[[") || raw.contains("```") || raw.contains("<!--") { return false }
+    let titles: Vec<str> = []
+    let bodies: Vec<str> = []
+    let keys: Vec<str> = []
+    let body = ""
+    for line in raw.lines() {
+        if line.starts_with("# ") {
+            if !titles.is_empty() { bodies.push(body); body = "" }
+            let heading = compact_query(std.text.replace(line,"# ",""))
+            let key = heading_key(heading)
+            if key.is_empty() || cue(heading,"^[a-z0-9 _-]+$") != 1 || cue(heading,"credential|password|secret|token|private key|setup|procedure|runbook|recovery|troubleshoot|how to") != 0 { return false }
+            keys.push(key)
+            titles.push(heading)
+        } else if line.starts_with("#") { return false }
+        else { body.push(line); body.push("\n") }
+    }
+    bodies.push(body)
+    if titles.is_empty() || titles.len() != bodies.len() { return false }
+    if cap<400 || cap>8000 { return false }
+    for i in 0..raw.len() { if raw.byte(i)>=128 { return false } }
+    let title=titles[0].clone()
+    let headings:Vec<str>=[]
+    let fragments:Vec<str>=[]
+    let chunks:Vec<str>=[]
+    for i in 0..titles.len() {
+        if bodies[i].trim().is_empty() { continue }
+        let occurrence:u64=1
+        for j in 0..i { if keys[i]==keys[j] && !bodies[j].trim().is_empty() { occurrence+=1 } }
+        let parts=vault_parts(bodies[i],cap)
+        for j in 0..parts.len() {
+            if !meaningful_fragment(parts[j]) { continue }
+            let text="Vault note: $title Path: $path Section: ${titles[i]} ${parts[j]}"
+            if credential(text) || protected_class(text)!="technical" { return false }
+            headings.push(titles[i].clone());fragments.push(parts[j].clone())
+            chunks.push("${keys[i]}-$occurrence-p${j+1}")
+        }
+    }
+    if headings.is_empty() { return false }
+    titles=headings; bodies=fragments; keys=chunks
+    let digest = hex_digest(std.bytes.of_str(raw),64)
+    if digest.is_empty() { return false }
+    if plan {
+        if !write_step(db,"INSERT INTO notes VALUES(?1,'$digest')",path) { return false }
+        for i in 0..titles.len() {
+            let text="Vault note: $title Path: $path Section: ${titles[i]} ${bodies[i]}"
+            let chunk=hex_digest(std.bytes.of_str(text),64)
+            if chunk.len()!=64 || body_hash(text,false).is_empty() || credential(text) { return false }
+            if !write_step(db,"INSERT INTO sections VALUES(?1,'${keys[i]}','$chunk')",path) { return false }
+        }
+        return true
+    }
+    let source: Vec<str> = [path.clone(),title.clone(),digest]
+    let input = std.json.encode(source)
+    let now = "strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    let prior = select_rows(db,"SELECT content_hash=json_extract(?1,'$$[2]') FROM document_sources WHERE source_path=json_extract(?1,'$$[0]') AND title=json_extract(?1,'$$[1]') AND status='active'",input,true)
+    if prior == "[1]" { return true }
+    if prior == "[]" {
+        if !write_step(db,"INSERT INTO document_sources(source_path,title,content_hash,modified_at,size_bytes,imported_at,last_seen_at) VALUES(json_extract(?1,'$$[0]'),json_extract(?1,'$$[1]'),json_extract(?1,'$$[2]'),$now,${raw.len()},$now,$now)",input) { return false }
+    } else if prior == "[0]" {
+        if !write_step(db,"UPDATE document_sources SET content_hash=json_extract(?1,'$$[2]'),modified_at=$now,size_bytes=${raw.len()},last_seen_at=$now WHERE source_path=json_extract(?1,'$$[0]')",input) { return false }
+    } else { return false }
+    for i in 0..titles.len() {
+        if !document_section(db,path,title,titles[i],bodies[i],i,keys[i],fence) { return false }
+    }
+    // Missing sections require an explicit lifecycle operation, never delete by omission.
+    select_rows(db,"SELECT count(*) FROM document_chunks WHERE source_path=?1 AND active=1",path,true) == "[${titles.len()}]"
+}

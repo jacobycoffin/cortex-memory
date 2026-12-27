@@ -1,0 +1,39 @@
+namespace cortex
+
+// Replay the two_pass.run contract with real extract_turn as the second reader.
+// No disagreement persistence or memory creation. Summary reads existing rows.
+@derive(std.Json)
+struct PassComparison { accepted:Vec<str>=[],rejected:Vec<str>=[],missed:Vec<str>=[],disagreements:u64=0 }
+
+fn compare_passes(raw:str,role:str) -> str needs { SQLite,CueRegex } {
+    if credential(raw) || protected_class(raw)!="technical" { return "" }
+    let text=compact_query(raw)
+    let cheap:Vec<str>=[]
+    let start:u64=0
+    for end in 0..(text.len()+1) {
+        if end<text.len() && !(end>0 && text.byte(end)==32 && (text.byte(end-1)==33 || text.byte(end-1)==46 || text.byte(end-1)==63)) { continue }
+        let part=cut_text(text,start,end)
+        start=end+1
+        if scalar_count(part)>=12 && !part.ends_with("?") { cheap.push(part) }
+    }
+    let result=PassComparison {}
+    for candidate in cheap.view_of() {
+        if credential(candidate) || protected_class(candidate)!="technical" { return "" }
+        if extract_turn(candidate,role).is_empty() { result.rejected.push(candidate.clone()) }
+        else { result.accepted.push(candidate.clone()) }
+    }
+    for fact in extract_turn(text,role) {
+        if credential(fact.content) || protected_class(fact.content)!="technical" { return "" }
+        if !cheap.contains(fact.content) { result.missed.push(fact.content.clone()) }
+    }
+    result.disagreements=result.rejected.len()+result.missed.len()
+    "[${std.json.encode(result)}]"
+}
+
+fn disagreement_report(db:u64) -> str needs { SQLite } {
+    let present=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='extraction_disagreements' AND type='table'")
+    if present<0 { return "" }
+    let rows=if present==1 { "SELECT kind,resolved_at FROM extraction_disagreements ORDER BY created_at DESC LIMIT 10000" } else { "SELECT NULL kind,NULL resolved_at WHERE 0" }
+    let sql="WITH recent AS ($rows) SELECT json_object('enabled',json('false'),'queued',count(*) FILTER(WHERE coalesce(resolved_at,'')=''),'total',count(*),'over_reach',count(*) FILTER(WHERE kind='over_reach'),'missed',count(*) FILTER(WHERE kind='miss'),'note',CASE WHEN count(*)=0 THEN 'no disagreements recorded yet' ELSE 'over-reach is the cheap pass''s usual failure; misses are rare and worth reading' END) FROM recent"
+    select_rows(db,sql,"",false)
+}

@@ -1,0 +1,15 @@
+namespace cortex
+
+// Input schemas from the pinned public contract; writes are opt-in.
+fn direct_tools(writes: bool) -> str {
+    let out = r#"{"tools":["#
+    out.push(r#"{"name":"memory_search","description":"Search Cortex long-term memory. Call before answering anything that may depend on earlier sessions, user preferences, project decisions, or environment facts. Results are fallible evidence with ids; cite or verify them.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What you need to know, in natural language."},"limit":{"type":"integer","minimum":1,"maximum":25,"default":6},"project":{"type":"string","description":"Optional project name to bias recall."},"include_archived":{"type":"boolean","default":false}},"required":["query"]}}"#)
+    out.push(r#",{"name":"context_brief","description":"Compact briefing from Cortex: pinned/important memories plus memories relevant to the current task. Call once at the start of a session or task.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Optional description of the current task."},"project":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20,"default":8}}}}"#)
+    if writes {
+        out.push(r#",{"name":"remember","description":"Store one durable, self-contained memory (a decision, preference, procedure, or fact that will matter in a future session). Never store secrets, passwords, tokens, or keys; store where they live instead. Set source='user' only when the user explicitly asked you to remember it.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"kind":{"type":"string","enum":["semantic","preference","decision","procedure","identity","prospective","operational"],"default":"semantic"},"source":{"type":"string","enum":["agent","user"],"default":"agent"},"importance":{"type":"number","minimum":0,"maximum":1,"default":0.6},"pinned":{"type":"boolean","default":false},"project":{"type":"string"},"entities":{"type":"array","items":{"type":"string"}}},"required":["content"]}}"#)
+        out.push(r#",{"name":"forget","description":"Archive a memory by id or unambiguous id prefix (reversible; history is kept).","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"reason":{"type":"string"}},"required":["id"]}}"#)
+    }
+    out.push(r#",{"name":"stats","description":"Cortex health: memory counts, database path, whether semantic recall and preload are active.","inputSchema":{"type":"object","properties":{}}}"#)
+    out.push("]}")
+    out
+}

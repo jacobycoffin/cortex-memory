@@ -1,0 +1,28 @@
+namespace cortex
+
+// Frozen evaluation budget check. No access to external paths, no retention
+// of returned IDs or text. The reference uses round(N*p)-1, not (N-1)*p.
+fn slo_check(raw:str) -> str needs { SQLite } {
+    let handle:Vec<u64>=[0]
+    let name=terminated(":memory:")
+    let rc=SQLite.open(name.view_of(),mut handle.view_of_mut(),6,0)
+    let db=handle[0]
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if rc!=0 { return "" }
+    let sql=r#"WITH defaults AS (SELECT '{"retrieval_p50_ms":150.0,"retrieval_p95_ms":250.0,"retrieval_max_ms":900.0,"zero_result_share":0.05}' spec),
+        budget AS (SELECT json_patch(spec,coalesce(?1->'budget','{}')) limits FROM defaults WHERE json_type(?1,'$.cases')='array'
+            AND coalesce(json_type(?1,'$.budget'),'object')='object' AND NOT EXISTS(SELECT 1 FROM json_each(?1->'cases') WHERE type!='object')
+            AND NOT EXISTS(SELECT 1 FROM json_each(?1->'budget') WHERE key NOT IN (SELECT key FROM json_each(spec)) OR type NOT IN ('integer','real') OR value<0 OR value>=1e300)),
+        cases AS (SELECT coalesce(value->>'retrieval_latency_ms',0.0) ms,
+            coalesce((value->>'returned_memories') IN (0,'','[]','{}'),1) empty FROM json_each(?1->'cases')),
+        ranked AS (SELECT *,row_number() OVER(ORDER BY ms) i,count(*) OVER()*0.5 a,count(*) OVER()*0.95 b FROM cases),
+        observed AS (SELECT count(*) n,json_object('retrieval_p50_ms',coalesce(max(ms) FILTER(WHERE i=max(1,round(a)-(a%2=0 AND a-cast(a AS INT)=0.5))),0),
+            'retrieval_p95_ms',coalesce(max(ms) FILTER(WHERE i=max(1,round(b)-(b%2=0 AND b-cast(b AS INT)=0.5))),0),
+            'retrieval_max_ms',coalesce(max(ms),0),'zero_result_share',json(printf('%!.17g',coalesce(avg(empty),0.0)))) data FROM ranked
+            HAVING count(*) FILTER(WHERE typeof(ms) NOT IN ('integer','real') OR ms<0 OR ms>=1e300)=0)
+        SELECT json_object('cases',n,'observed',json(data),'budget',json(limits),'breaches',
+            (SELECT json_group_array(key) FROM json_each(limits) WHERE (data->>key)>value)) FROM observed,budget
+        WHERE NOT EXISTS(SELECT 1 FROM json_tree(?1) WHERE key IS NOT NULL GROUP BY parent,key HAVING count(*)>1)"#
+    one_row(select_rows(db,sql,raw,true))
+}

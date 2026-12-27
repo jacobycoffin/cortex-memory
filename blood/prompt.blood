@@ -1,0 +1,103 @@
+namespace cortex
+
+// Operator compilation mirrors prompt_compiler.collect, NOT a provider filter.
+fn prompt_query(cap: u64) -> str {
+    let filters: Vec<str> = ["pinned=1", "source_category='USER_CORRECTION'", "kind IN ('prospective','operational')", "kind IN ('preference','identity')", "kind='decision'"]
+    let sql = ""
+    for i in 0..filters.len() {
+        if i != 0 { sql.push(" UNION ALL ") }
+        sql.push("SELECT json_object('section',$i,'tag',substr(id,1,8),'body',content) FROM (SELECT id,content FROM memories WHERE valid_to IS NULL AND ")
+        if i != 1 { sql.push("state<>'archived' AND ") }
+        sql.push("${filters[i]} ORDER BY created_at DESC,id LIMIT $cap)")
+    }
+    sql
+}
+
+@derive(std.Json)
+struct PromptRow { section: u64, tag: str, body: str }
+@derive(std.Json)
+struct SectionInfo { name: str, chars: u64, items: u64 }
+@derive(std.Json)
+struct PromptResult { text: str, digest: str, chars: u64, budget: u64, sections: Vec<SectionInfo>, dropped: u64, over_budget: bool }
+
+fn scalar_count(text: str) -> u64 {
+    let n: u64 = 0
+    for ch in text.chars() { n += 1 }
+    n
+}
+
+fn compact_body(text: str, cap: u64) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let space = false
+    let n: u64 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        if is_space(c) || c == 11 || c == 12 || (c >= 28 && c <= 31) || c == 133 {
+            space = n > 0
+            continue
+        }
+        if space { out.push_byte(32); n += 1; space = false }
+        out.push_scalar(c)
+        n += 1
+        if n > cap { break }
+    }
+    out.to_str()?
+}
+
+fn prompt_line(text: str) -> str fails { std.Malformed } {
+    let body = compact_body(text,160)?
+    if scalar_count(body) <= 160 { return body }
+    let prefix = std.bytes.Bytes.new()
+    let k: u64 = 0
+    for ch in body.chars() {
+        k += 1
+        if k == 160 { break }
+        if k != 159 || ch != 32 { prefix.push_scalar(ch) }
+    }
+    prefix.push_str("…")
+    prefix.to_str()?
+}
+
+fn compile_prompt(raw: str, budget: u64) -> str needs { SQLite } fails { std.Malformed } {
+    let rows = try { std.json.decode<Vec<PromptRow>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let keys: Vec<str> = ["pinned","corrections","working","limits","commitments"]
+    let titles: Vec<str> = ["Pinned","Corrections","Working on","Limits","Commitments"]
+    let blocks: Vec<str> = []
+    let sections: Vec<SectionInfo> = []
+    let total: u64 = 0
+    for i in 0..keys.len() {
+        let block = ""
+        let count: u64 = 0
+        for row in rows {
+            if row.section != i { continue }
+            if count == 0 { block.push("${titles[i]}:") }
+            let line = prompt_line(row.body)?
+            block.push("\n  - $line [${row.tag}]")
+            count += 1
+        }
+        let chars = scalar_count(block)
+        if count != 0 { total += chars+2 }
+        blocks.push(block)
+        sections.push(SectionInfo { name:keys[i].clone(),chars,items:count })
+    }
+    // Reference counts the final separator too; omitted sections keep item counts.
+    let dropped: u64 = 0
+    let last = sections.len()
+    while total > budget && last > 2 {
+        last -= 1
+        if sections[last].chars == 0 { continue }
+        total -= sections[last].chars+2
+        dropped += sections[last].items
+        sections[last].chars = 0
+    }
+    let text = ""
+    for i in 0..last {
+        if blocks[i].is_empty() { continue }
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(blocks[i])
+    }
+    let chars = scalar_count(text)
+    let digest = hex_digest(std.bytes.of_str(text),12)
+    if digest.is_empty() { return "" }
+    std.json.encode(PromptResult { text,digest,chars,budget,sections,dropped,over_budget:chars > budget })
+}

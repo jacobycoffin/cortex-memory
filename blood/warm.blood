@@ -1,0 +1,97 @@
+namespace cortex
+
+// Operator-only cache for aggregate diagnostics, never authorization or recall.
+// Input ticks are monotone seconds for deterministic replay. A single reader
+// owns the database handle; only external writes can change its revision.
+@derive(std.Json)
+struct WarmRequest { op:str, query:str, tick:u64 }
+struct WarmEntry { key:str, revision:i32, tick:u64, value:i32, speculative:bool }
+struct WarmState {
+    memo:Option<WarmEntry>, entries:Vec<WarmEntry>, tick:u64,
+    hits:u64, misses:u64, warm_hits:u64, memo_hits:u64, memo_misses:u64,
+}
+
+fn warm_step(db:u64, mut state:WarmState, line:str) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
+    let req=try { std.json.decode<WarmRequest>(line)? } catch { std.json.Bad { .. } => return "" }
+    if req.tick<state.tick || req.query.len()>4096 || credential(req.query) { return "" }
+    state.tick=req.tick
+    let rev=scalar(db,"PRAGMA data_version")
+    if rev<0 { return "" }
+    let value:i32=-1
+    if req.op=="clear" && req.query.is_empty() {
+        state.memo=.None
+        state.entries=[]
+    } else if (req.op=="count" || req.op=="prime") && req.query.is_empty() {
+        if state.memo is .Some(old) {
+            if req.op=="count" && old.revision==rev && req.tick-old.tick<=30 {
+                value=old.value
+                state.memo_hits+=1
+            }
+        }
+        if value<0 {
+            value=scalar(db,"SELECT count(*) FROM memories")
+            if value<0 { return "" }
+            if req.op=="count" { state.memo_misses+=1 }
+            state.memo=.Some(WarmEntry { key:"", revision:rev, tick:req.tick, value, speculative:false })
+        }
+    } else if req.op=="search" || req.op=="warm" {
+        let key=match_expression(req.query)?
+        if key.is_empty() { return "" }
+        let speculative=req.op=="warm"
+        let next:Vec<WarmEntry>=[]
+        let newest=WarmEntry {key:req.query.clone(),revision:rev,tick:req.tick,value,speculative}
+        for e in state.entries {
+            if e.key!=req.query { next.push(e.clone()); continue }
+            if e.revision==rev && req.tick-e.tick<45 {
+                value=e.value
+                if !speculative {
+                    state.hits+=1
+                    if e.speculative { state.warm_hits+=1 }
+                }
+                newest=e.clone()
+            }
+        }
+        if value<0 {
+            if !speculative { state.misses+=1 }
+            let rows=select_rows(db,fts_statement(false,40),key,true)
+            if rows.is_empty() { return "" }
+            let data=try { std.json.decode<Vec<WarmHit>>(rows)? } catch { std.json.Bad { .. } => return "" }
+            value=data.len().to_i32()
+            newest.value=value
+        }
+        // Two entries keep eviction observable on small synthetic fixtures.
+        if next.len()==2 { state.entries=[next[1].clone(),newest] }
+        else { next.push(newest); state.entries=next }
+    } else { return "" }
+    if scalar(db,"PRAGMA data_version")!=rev || SQLite.same_file(db)!=1 { return "" }
+    let keys:i32=if state.memo.is_some() { 1 } else { 0 }
+    "[$value,${state.memo_hits},${state.memo_misses},$keys,${state.hits},${state.misses},${state.warm_hits},${state.entries.len()}]"
+}
+@derive(std.Json)
+struct WarmHit { id:str, fts_rank:f64 }
+
+fn warm_lines(path:str) needs { SQLite, std.os.Libc, std.sys.Stdio, CueRegex } fails { std.sys.IoError, std.Malformed } {
+    let db=surface_open(path,false)
+    if db==0 { std.os.exit(1); return }
+    defer SQLite.close(db)
+    if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { std.os.exit(1) }
+    let state=WarmState {memo:.None,entries:[],tick:0,hits:0,misses:0,warm_hits:0,memo_hits:0,memo_misses:0}
+    let frame=std.bytes.Bytes.new()
+    let chunk=std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for i in 0..chunk.len() {
+            let c=chunk.byte(i)
+            if c==10 {
+                let out=warm_step(db,mut state,frame.to_str()?)?
+                if out.is_empty() { std.os.exit(1) }
+                std.sys.Stdio.write_out("$out\n")?
+                frame.clear()
+            } else {
+                if frame.len()>=8192 { std.os.exit(1) }
+                frame.push_byte(c)
+            }
+        }
+        chunk.clear()
+    }
+    if frame.len()>0 { std.os.exit(1) }
+}

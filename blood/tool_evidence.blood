@@ -1,0 +1,65 @@
+namespace cortex
+
+// These previews neither execute tools nor feed counters back into ranking.
+fn tool_outcome(db:u64,text:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    if credential(text) || protected_class(text)!="technical" { return "" }
+    let sql=r#"SELECT CASE WHEN NOT json_valid(?1) THEN 0 WHEN json_type(?1)!='object' THEN 0
+      WHEN (json_type(?1,'$.exit_code')='integer' AND ?1->>'exit_code'!=0) OR (json_type(?1,'$.returncode')='integer' AND ?1->>'returncode'!=0)
+      OR json_type(?1,'$.success')='false' OR json_type(?1,'$.ok')='false' OR json_type(?1,'$.isError')='true'
+      OR lower(?1->>'status') IN ('error','failed','failure','fatal')
+      OR (json_type(?1,'$.error') IS NOT NULL AND ?1->'error' NOT IN ('null','""','false','0','0.0','[]','{}')) THEN 1
+      WHEN json_type(?1,'$.success')='true' OR json_type(?1,'$.ok')='true' THEN 2 ELSE 0 END"#
+    let state=select_rows(db,sql,text,true)
+    if state!="[0]" && state!="[1]" && state!="[2]" { return "" }
+    let body=lower_ascii(text)
+    let failure=state=="[1]" || (state=="[0]" && cue(clip_chars(body,1200)?,"(^|\n)[[:space:]]*(error|fatal|traceback|exception|failed|failure)[[:space:]]*[:-]|\\b(permission denied|timed? out|unauthorized|forbidden|no such file|connection refused)\\b")>0)
+    let code="tool_error"
+    if body.contains("timeout") || body.contains("timed out") { code="timeout" }
+    else if body.contains("unauthorized") || body.contains("forbidden") || body.contains("permission") { code="authorization" }
+    else if body.contains("not found") || body.contains("no such file") { code="not_found" }
+    else if body.contains("invalid") || body.contains("validation") { code="validation" }
+    else if body.contains("connection") || body.contains("network") || body.contains("dns") { code="connectivity" }
+    let detail=if failure { std.json.encode(code) } else { "null" }
+    "[{\"failed\":$failure,\"error_type\":$detail}]"
+}
+
+fn tool_link_report(db:u64,distinct:bool) -> str needs { SQLite,CueRegex } {
+    let table=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_tool_links'")==0 { "(SELECT NULL tool_name,NULL memory_id,NULL execution_id WHERE 0)" } else { "memory_tool_links" }
+    let sql="WITH links AS (SELECT tool_name,memory_id,execution_id FROM $table), "
+    sql.push(r#"tools AS (SELECT l.tool_name name,count(*) links,count(DISTINCT l.execution_id) calls,sum(coalesce(e.success,0)) succeeded FROM links l LEFT JOIN tool_executions e USING(execution_id) GROUP BY l.tool_name ORDER BY calls DESC LIMIT 10)
+      SELECT json_object('links',count(*),'memories',count(DISTINCT memory_id),'tools',count(DISTINCT tool_name),
+        'by_tool',(SELECT json_group_object(name,json_object('links',links,'calls',calls,'succeeded',succeeded,'success_share',coalesce(round(1.0*succeeded/calls,4),0.0))) FROM tools),
+        'note','a link says the memory was in context, not that it caused the outcome') FROM links
+        HAVING NOT EXISTS(SELECT 1 FROM tools WHERE name GLOB '*[^a-zA-Z0-9_.-]*' OR length(name)>80)"#)
+    // Reference divides a sum over links by a count of executions, so one
+    // successful call with two memories can appear as 200%. Keep the paired
+    // diagnostic but never use it as a probability. Count unique calls here.
+    if distinct {
+        sql=sql.replace("sum(coalesce(e.success,0)) succeeded","count(DISTINCT CASE WHEN e.success=1 THEN l.execution_id END) succeeded")
+    }
+    let result=select_rows(db,sql,"",false)
+    if result=="[]" || credential(result) { return "" }
+    result
+}
+
+fn command_evidence(db:u64,name:str) -> str needs { SQLite,CueRegex } {
+    if credential(name) || cue(name,r#"^[a-z0-9_.+-]{1,80}$"#)!=1 { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='command_arguments'")==0 { return r#"[{"known_good":0,"known_bad":0,"mixed":0}]"# }
+    let sql="WITH attempts AS (SELECT argv,sum(times) FILTER(WHERE outcome='success') wins,sum(times) FILTER(WHERE outcome='failure') losses FROM command_arguments WHERE command=?1 GROUP BY argv) SELECT json_object('known_good',count(*) FILTER(WHERE wins>0 AND losses IS NULL),'known_bad',count(*) FILTER(WHERE losses>0 AND wins IS NULL),'mixed',count(*) FILTER(WHERE wins>0 AND losses>0)) FROM attempts"
+    select_rows(db,sql,name,true)
+}
+
+fn tool_choice(db:u64,task:str) -> str needs { SQLite,CueRegex } {
+    if credential(task) || cue(task,r#"^[a-z0-9_-]{1,64}$"#)!=1 { return "" }
+    let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='procedure_outcomes'")==0 { "SELECT NULL procedure_id,NULL outcome,NULL at WHERE 0" } else { "SELECT procedure_id,outcome,at FROM procedure_outcomes" }
+    let sql="WITH runs AS ($source), "
+    sql.push(r#"recent AS (SELECT procedure_id,max(at) last_at FROM runs GROUP BY procedure_id ORDER BY last_at DESC LIMIT 200),
+      tools AS (SELECT procedure_id,substr(procedure_id,length(?1)+3) tool FROM recent WHERE substr(procedure_id,1,length(?1)+2)=lower(?1)||'::' ORDER BY last_at DESC LIMIT 50),
+      outcomes AS (SELECT tool,outcome,sum(outcome!='success') OVER(PARTITION BY tool ORDER BY at DESC ROWS UNBOUNDED PRECEDING) breaks FROM runs JOIN tools USING(procedure_id)),
+      ranked AS (SELECT tool,count(*) FILTER(WHERE breaks=0 AND outcome='success') streak,count(*) FILTER(WHERE outcome='failure') failures FROM outcomes GROUP BY tool ORDER BY streak DESC,failures,tool),
+      decision AS (SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM ranked) THEN 'no_evidence' WHEN streak<3 THEN 'no_validated_tool' WHEN (SELECT count(*) FROM ranked r WHERE r.streak=b.streak AND r.failures=b.failures)>1 THEN 'tie' ELSE 'preferred' END verdict,b.tool FROM (SELECT 1) LEFT JOIN (SELECT * FROM ranked LIMIT 1) b)
+      SELECT json_object('task_type',lower(?1),'verdict',verdict,'tool',CASE WHEN verdict='preferred' THEN tool ELSE '' END) FROM decision WHERE NOT EXISTS(SELECT 1 FROM tools WHERE tool GLOB '*[^a-zA-Z0-9_.-]*' OR length(tool)>80)"#)
+    let result=select_rows(db,sql,task,true)
+    if result=="[]" || credential(result) { return "" }
+    result
+}

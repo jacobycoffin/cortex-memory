@@ -1,0 +1,441 @@
+namespace cortex
+
+// Static v34 projections. No caller-provided SQL, no inference jobs.
+fn report_sql(op: str) -> str {
+    if op=="neighborhood-report" {
+        return r#"WITH evaluations AS (SELECT * FROM memory_neighborhood_evaluations
+            ORDER BY decision='admitted' DESC,category,display_name LIMIT ?1),
+        events AS (SELECT * FROM memory_neighborhood_decision_events ORDER BY created_at DESC LIMIT ?1)
+        SELECT json_object('minimum_memories',5,'minimum_contexts',2,
+            'evaluations',(SELECT json_group_array(json_object('category',category,'name_key',name_key,'display_name',display_name,'memory_count',memory_count,'context_count',context_count,'decision',decision,'reason',reason,'evaluated_at',evaluated_at)) FROM evaluations),
+            'recent_events',(SELECT json_group_array(json_object('event_id',event_id,'category',category,'name_key',name_key,'display_name',display_name,'prior_decision',prior_decision,'decision',decision,'memory_count',memory_count,'context_count',context_count,'reason',reason,'created_at',created_at)) FROM events),
+            'rule','Names become project or service neighborhoods only after repeated operator-approved canonical memories establish them across independent contexts.')"#
+    }
+    if op=="attention-learning" {
+        return r#"WITH weights AS (SELECT * FROM attention_weights ORDER BY abs(weight_delta) DESC,
+            used_count+ignored_count DESC,last_observed_at DESC LIMIT min(500,cast(?1 AS INTEGER))),
+        recent AS MATERIALIZED (SELECT * FROM attention_observations ORDER BY created_at DESC LIMIT 100),
+        counts AS (SELECT count(*) observation_count,count(*) FILTER(WHERE usage_outcome IN ('used','ignored')) resolved_count,
+            count(*) FILTER(WHERE usage_outcome='used') used_count,count(*) FILTER(WHERE usage_outcome='ignored') ignored_count,
+            count(*) FILTER(WHERE usage_outcome='no_context') no_context_count,count(*) FILTER(WHERE usage_outcome='control') control_count,
+            count(DISTINCT CASE WHEN usage_outcome IN ('used','ignored') THEN substr(coalesce(resolved_at,created_at),1,10) END) observed_days
+            FROM attention_observations)
+        SELECT json_object('policy_version','topic_salience_shadow_v1','mode','shadow',
+            'summary',json_object('observation_count',observation_count,'resolved_count',resolved_count,'used_count',used_count,'ignored_count',ignored_count,'no_context_count',no_context_count,'control_count',control_count,'observed_days',observed_days,
+                'attributed_use_rate',round(1.0*used_count/resolved_count,6),
+                'recent_shadow_changes',(SELECT count(*) FROM recent WHERE live_mode<>shadow_mode OR live_budget<>shadow_budget)),
+            'weights',(SELECT json_group_array(json_object('task_type',task_type,'topic_key',topic_key,'mode',mode,'used_count',used_count,'helpful_count',helpful_count,'ignored_count',ignored_count,'harmful_count',harmful_count,'weight_delta',weight_delta,'last_observed_at',last_observed_at,'updated_at',updated_at,
+                'sample_count',used_count+ignored_count,'effective_delta',round(weight_delta*pow(0.5,max(0,coalesce(julianday('now')-julianday(last_observed_at),0))/30.0),6))) FROM weights),
+            'recent_observations',(SELECT json_group_array(json_object('task_id',task_id,'task_type',task_type,'live_mode',live_mode,'live_budget',live_budget,'shadow_mode',shadow_mode,'shadow_budget',shadow_budget,'policy_version',policy_version,'selected_count',selected_count,'usage_outcome',usage_outcome,'final_outcome',final_outcome,'created_at',created_at,'resolved_at',resolved_at,
+                'topics',json(CASE WHEN json_valid(topics_json) THEN CASE WHEN json_type(topics_json)='array' THEN topics_json ELSE '[]' END ELSE '[]' END))) FROM recent),
+            'promotion_gate',json_object('ready',json(iif(observed_days>=7 AND resolved_count>=50,'true','false')),
+                'checks',json_array(json_object('key','days','label','Resolved observation days','value',observed_days,'target',7,'passed',json(iif(observed_days>=7,'true','false'))),
+                    json_object('key','outcomes','label','Resolved retrieval outcomes','value',resolved_count,'target',50,'passed',json(iif(resolved_count>=50,'true','false'))))),
+            'definitions',json_object('weight_delta','A bounded topic and task-type recommendation from resolved attributed use versus ignored context.',
+                'effective_delta','The weight delta after a 30-day half-life; stale topic salience fades automatically.'),
+            'claim_boundary','Topic cues are observational and may be correlated. Shadow recommendations never change live recall, and precision improvement requires a later controlled exposure.') FROM counts"#
+    }
+    if op=="refinery-summary" {
+        return r#"WITH states AS (SELECT record_role role,state,count(*) n FROM memories GROUP BY record_role,state),
+        roles AS (SELECT role,sum(n) total,sum(n) FILTER(WHERE state IN ('active','cold')) recallable,json_group_object(state,n) breakdown FROM states GROUP BY role),
+        flags AS (SELECT value flag,count(*) n FROM memory_presentations,json_each(readability_flags_json) GROUP BY value),
+        clarity AS (SELECT count(*) n FROM memories m JOIN memory_presentations p ON p.memory_id=m.id
+            WHERE m.state IN ('active','cold') AND m.record_role<>'reference' AND m.role_reviewed_at IS NULL
+            AND EXISTS (SELECT 1 FROM json_each(p.readability_flags_json) WHERE value IN ('unresolved_reference','missing_source_context',
+                'placeholder_content','transient_status','raw_output','long_multi_claim','ambiguous_temporal','unconfirmed_claim'))),
+        usage AS (SELECT record_role role,count(*) selected,sum(used) used,sum(outcome IN ('helpful','validated')) helpful,
+            sum(outcome IN ('harmful','corrected')) harmful,sum(outcome='ignored') ignored FROM usage_records u JOIN memories m ON m.id=u.memory_id GROUP BY record_role),
+        versions AS (SELECT coalesce((SELECT value FROM meta WHERE key='refinery_backfill_version'),'') recorded,'role_classifier_v1:presentation_v2' current_version)
+        SELECT json_object('classifier_version','role_classifier_v1','presentation_version','presentation_v2',
+            'backfill',json_object('recorded_version',recorded,'current_version',current_version,'complete',json(iif(recorded=current_version,'true','false'))),
+            'role_counts',(SELECT json_group_object(role,total) FROM roles),'role_state_counts',(SELECT json_group_object(role,json(breakdown)) FROM roles),
+            'recallable_role_counts',(SELECT json_group_object(role,recallable) FROM roles WHERE recallable>0),
+            'readability_flag_counts',(SELECT json_group_object(flag,n) FROM flags),'needs_clarity_count',n,
+            'view_counts',json_object('readable',coalesce((SELECT total FROM roles WHERE role='canonical'),0),
+                'reference',coalesce((SELECT total FROM roles WHERE role='reference'),0),'clarity',n,'all',(SELECT count(*) FROM memories)),
+            'presentations',(SELECT json_object('total',count(p.memory_id),'stale',count(*) FILTER(WHERE p.source_digest<>m.content_hash OR p.presentation_version<>'presentation_v2'),
+                'missing',count(*)-count(p.memory_id)) FROM memories m LEFT JOIN memory_presentations p ON p.memory_id=m.id),
+            'proposals',(SELECT json_group_object(status,n) FROM (SELECT status,count(*) n FROM memory_refinery_proposals GROUP BY status)),
+            'role_usage',(SELECT json_group_array(json_object('role',role,'selected',selected,'used',used,'helpful',helpful,'harmful',harmful,'ignored',ignored)) FROM usage)) FROM clarity,versions"#
+    }
+    if op=="decision-log" {
+        return r#"WITH RECURSIVE reviews AS MATERIALIZED (SELECT * FROM operator_review_decisions ORDER BY created_at DESC LIMIT ?1),
+        titles(id,rest,title) AS (
+            SELECT review_id,replace(item_type,'_',' ')||' ','' FROM reviews
+            UNION ALL SELECT id,substr(rest,instr(rest,' ')+1),title||upper(substr(rest,1,1))||lower(substr(rest,2,instr(rest,' ')-1)) FROM titles WHERE rest<>''),
+        mechanics AS (
+            SELECT decision_id id,'semantic_consolidation' mechanic,'Semantic Consolidation' label,status,reason,created_at,left_id a,right_id b,result_memory_id c,reversed_at FROM semantic_consolidation_decisions
+            UNION ALL SELECT decision_id,'adaptive_pruning','Adaptive Pruning',status,reason,created_at,memory_id,NULL,NULL,reversed_at FROM adaptive_pruning_decisions
+            UNION ALL SELECT proposal_id,'scoring_weights','Scoring Weights',status,reason,created_at,task_type,NULL,NULL,rolled_back_at FROM scoring_weight_proposals
+            UNION ALL SELECT proposal_id,'adaptive_reconsolidation','Adaptive Reconsolidation',status,reason,created_at,memory_id,evidence_memory_id,NULL,reversed_at FROM adaptive_reconsolidation_proposals
+            UNION ALL SELECT proposal_id,'schema_formation','Schema Formation',status,reason,created_at,result_memory_id,NULL,result_memory_id,reversed_at FROM schema_formation_proposals
+            ORDER BY created_at DESC LIMIT ?1),
+        events(id,category,action,summary,actor,created_at,ids,prior,effect,scope,reversible,reversed_at) AS (
+            SELECT review_id,'operator_review',action,rtrim(title)||': '||replace(reason_code,'_',' '),coalesce(nullif(actor,''),'operator'),created_at,
+                json_array(src_id,dst_id,proposal_id),prior_json,effect_json,coalesce(nullif(decision_scope,''),'item_only'),1,reversed_at FROM reviews JOIN titles ON id=review_id AND rest=''
+            UNION ALL SELECT 'lifecycle:'||event_id,'lifecycle',to_state,coalesce(nullif(reason,''),'Memory lifecycle state changed.'),'cortex',created_at,
+                json_array(memory_id),json_object('state',from_state),json_object('state',to_state),'item_only',to_state<>'tombstoned',NULL FROM lifecycle_events
+            UNION ALL SELECT event_id,'neighborhood',decision,upper(substr(category,1,1))||substr(category,2)||' '||display_name||': '||reason,'cortex-rule',created_at,
+                json_array(category||':'||name_key),json_object('decision',prior_decision),json_object('decision',decision,'memory_count',memory_count,'context_count',context_count),'schema',1,NULL
+                FROM (SELECT * FROM memory_neighborhood_decision_events ORDER BY created_at DESC,rowid DESC LIMIT ?1)
+            UNION ALL SELECT event_id,'recall_set',event_type,coalesce(nullif(reason,''),'Recall-set membership changed.'),coalesce(nullif(actor,''),'cortex'),created_at,
+                json_array(recall_set_id,memory_id),json_object('recall_set_id',prior_recall_set_id),details_json,'recall_boundary',
+                CASE WHEN json_valid(details_json) THEN coalesce(json_extract(details_json,'$.reversible'),1) ELSE 1 END,NULL FROM memory_recall_set_events
+            UNION ALL SELECT event_id,'policy',event_type,'Policy '||replace(event_type,'_',' ')||'.',coalesce(nullif(actor,''),'cortex'),created_at,
+                json_array(candidate_id,version_id),'{}',details_json,'policy',event_type='promoted',NULL FROM policy_events
+            UNION ALL SELECT decision_id,'admission',decision,reason,'cortex-admission',created_at,json_array(memory_id,candidate_hash),'{}',
+                json_object('durability',durability,'reusable_score',reusable_score),'admission',decision<>'ignored',NULL FROM memory_write_decisions
+            UNION ALL SELECT id,'brain_mechanics',status,label||': '||reason,'cortex-auto-judge',created_at,json_array(a,b,c),'{}',
+                json_object('mechanic',mechanic,'status',status),'proposal_then_explicit_gate',1,reversed_at FROM mechanics)
+        SELECT json_object('id',id,'category',category,'action',action,'summary',summary,'actor',actor,'created_at',created_at,
+            'affected_ids',(SELECT json_group_array(value) FROM json_each(ids) WHERE value<>''),
+            'before',json(CASE WHEN json_valid(prior) AND substr(ltrim(prior),1,1)='{' THEN prior ELSE '{}' END),
+            'after',json(CASE WHEN json_valid(effect) AND substr(ltrim(effect),1,1)='{' THEN effect ELSE '{}' END),
+            'scope',scope,'reversible',json(iif(reversible,'true','false')),'reversed_at',reversed_at)
+            FROM events ORDER BY created_at DESC LIMIT ?1"#
+    }
+    if op=="scoring-trend" {
+        return r#"WITH recent AS MATERIALIZED (SELECT * FROM memory_traces ORDER BY created_at DESC LIMIT (?1->>0)),
+        dates AS (SELECT *,substr(created_at,1,10) day,date(substr(created_at,1,10),'-3 days','weekday 4') thursday FROM recent),
+        traces AS MATERIALIZED (SELECT *,strftime('%Y',thursday)||'-W'||printf('%02d',1+(cast(strftime('%j',thursday) AS INTEGER)-1)/7) week FROM dates WHERE thursday IS NOT NULL),
+        selections AS MATERIALIZED (SELECT t.trace_id,c.key idx,coalesce(nullif(c.value->>'scoring_policy_version',''),'legacy_unversioned') version,
+            max(0,cast(coalesce(c.value->>'estimated_tokens',0) AS INTEGER)) tokens,c.value->'components' comp,
+            (SELECT coalesce(i.value->>'influenced',0) FROM json_each(t.influence_json) i WHERE (i.value->>'memory_id')=(c.value->>'memory_id') AND (i.value->>'memory_id')<>'' ORDER BY i.key DESC LIMIT 1) used,
+            (SELECT coalesce(i.value->>'rating','Neutral') FROM json_each(t.evaluations_json) i WHERE (i.value->>'memory_id')=(c.value->>'memory_id') ORDER BY i.key DESC LIMIT 1) rating
+            FROM traces t JOIN json_each(t.candidate_memories_json) c WHERE c.value->>'selected'),
+        weekly AS MATERIALIZED (SELECT week,count(DISTINCT t.trace_id) tasks,count(idx) injections,count(used) resolved_injections,count(idx)-count(used) pending_injections,
+            count(*) FILTER(WHERE used) used_injections,sum(iif(used IS NOT NULL,tokens,0)) resolved_tokens,sum(iif(used=0,tokens,0)) wasted_tokens,
+            count(rating) FILTER(WHERE used IS NOT NULL) evaluated_ratings,count(*) FILTER(WHERE used IS NOT NULL AND rating IN ('Helpful','Essential')) helpful_ratings,
+            count(*) FILTER(WHERE used IS NOT NULL AND rating IN ('Irrelevant','Misleading','Harmful')) false_positive_ratings
+            FROM traces t LEFT JOIN selections USING(trace_id) GROUP BY week ORDER BY week DESC LIMIT (?1->>1)),
+        buckets AS (SELECT * FROM weekly UNION ALL SELECT 'all',coalesce(sum(tasks),0),coalesce(sum(injections),0),coalesce(sum(resolved_injections),0),coalesce(sum(pending_injections),0),coalesce(sum(used_injections),0),coalesce(sum(resolved_tokens),0),coalesce(sum(wasted_tokens),0),coalesce(sum(evaluated_ratings),0),coalesce(sum(helpful_ratings),0),coalesce(sum(false_positive_ratings),0) FROM weekly),
+        report AS (SELECT week,json_object('week',week,'tasks',tasks,'injections',injections,'resolved_injections',resolved_injections,'pending_injections',pending_injections,'used_injections',used_injections,'resolved_tokens',resolved_tokens,'wasted_tokens',wasted_tokens,'evaluated_ratings',evaluated_ratings,'helpful_ratings',helpful_ratings,'false_positive_ratings',false_positive_ratings,'precision',round(1.0*used_injections/resolved_injections,6),
+            'helpfulness',round(1.0*helpful_ratings/evaluated_ratings,6),'false_positive_rate',round(1.0*false_positive_ratings/evaluated_ratings,6),
+            'waste_rate',round(1.0*wasted_tokens/resolved_tokens,6)) item FROM buckets ORDER BY week),
+        policy AS (SELECT ?1->2 live,json_patch(?1->2,'{"lexical":0.15,"semantic":0.11,"importance":0.05,"confidence":0.04,"graph":0.08}') shadow),
+        signals AS (SELECT j.id ordinal,j.key signal,j.value weight,shadow->>j.key shadow_weight FROM policy,json_each(live) j),
+        parts AS (SELECT signal,weight,shadow_weight,ordinal,used,max(0.0,coalesce(comp->>('live_weight_'||signal),weight)*coalesce(comp->>signal,0)) contribution
+            FROM signals LEFT JOIN selections ON used IS NOT NULL),
+        amounts AS (SELECT signal,ordinal,weight,shadow_weight,total(contribution) FILTER(WHERE used) u,total(contribution) FILTER(WHERE used=0) f,
+            count(*) FILTER(WHERE used) used_samples,count(*) FILTER(WHERE used=0) unused_samples FROM parts GROUP BY signal),
+        shares AS (SELECT *,round(u/sum(u) OVER(),6) us,round(f/sum(f) OVER(),6) fs FROM amounts),
+        ranked AS MATERIALIZED (SELECT *,json_object('signal',signal,'weight',weight,'shadow_weight',shadow_weight,'used_samples',used_samples,'unused_samples',unused_samples,
+            'used_contribution_share',us,'unused_contribution_share',fs) item FROM shares ORDER BY fs DESC,ordinal),
+        deltas AS (SELECT used,comp->>'shadow_score_delta' delta FROM selections WHERE used IS NOT NULL AND json_type(comp,'$.shadow_score_delta') IN ('integer','real')),
+        observations AS (SELECT count(*) n,(SELECT count(DISTINCT day) FROM traces) days,round(avg(delta),6) overall,
+            round(avg(delta) FILTER(WHERE used),6) positive,round(avg(delta) FILTER(WHERE used=0),6) negative FROM deltas)
+        SELECT json_object('generated_at',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),'current',json((SELECT item FROM report WHERE week='all')),
+            'weekly',(SELECT json_group_array(json(item)) FROM report WHERE week<>'all'),'signals',(SELECT json_group_array(json(item)) FROM ranked),
+            'top_false_signal',json((SELECT item FROM ranked WHERE unused_samples>0 LIMIT 1)),
+            'best_true_signal',json((SELECT item FROM ranked WHERE used_samples>0 ORDER BY us DESC,fs DESC,ordinal LIMIT 1)),
+            'policy',json_object('live_version','retrieval_live_v2','shadow_version','semantic_graph_shadow_v1','live_weights',json(live),'shadow_weights',json(shadow),
+                'observed_policy_versions',(SELECT json_group_object(version,n) FROM (SELECT version,count(*) n FROM selections GROUP BY version)),'mode','shadow'),
+            'shadow',json_object('resolved_observations',n,'observed_days',days,'mean_score_delta',overall,'mean_used_score_delta',positive,'mean_unused_score_delta',negative,
+                'ready_for_selection_experiment',json(iif(days>=7 AND n>=50,'true','false'))),
+            'definitions',json_object('precision','Attributed answer use divided by resolved selected memories.',
+                'helpfulness','Helpful or Essential ratings divided by all evaluated selected memories.',
+                'false_positive_rate','Irrelevant, Misleading, or Harmful ratings divided by all evaluated selected memories.',
+                'waste_rate','Estimated tokens from resolved selected memories with no answer-use attribution divided by all resolved selected-memory tokens.',
+                'signal_breakdown','Share of weighted component contribution among used or unused resolved selections; observational, not causal.'),
+            'claim_boundary','The shadow policy currently records score deltas only. It cannot claim better selection precision until a gated selection experiment exposes shadow-ranked memories to real tasks.') FROM policy,observations"#
+    }
+    if op=="recall-stats" {
+        return r#"WITH recent AS MATERIALIZED (SELECT * FROM recall_runs ORDER BY created_at DESC LIMIT 1000),
+        samples AS (SELECT 0 kind,prepare_ms v FROM recent UNION ALL SELECT 1,estimated_tokens FROM recent),
+        ordered AS (SELECT kind,v,row_number() OVER (PARTITION BY kind ORDER BY v)-1 idx,lead(v,1,v) OVER (PARTITION BY kind ORDER BY v) nxt FROM samples),
+        quantiles(q) AS (VALUES (0.50),(0.95)), positions AS (SELECT q,((SELECT count(*) FROM recent)-1)*q pos FROM quantiles),
+        measures AS (SELECT kind,q,round(v+(nxt-v)*(pos-idx),4) score FROM ordered JOIN positions ON idx=cast(pos AS INTEGER)),
+        modes AS (SELECT mode,count(*) n,sum(abstained) a,avg(estimated_tokens) tokens,avg(prepare_ms) ms FROM recall_runs GROUP BY mode ORDER BY n DESC),
+        days AS (SELECT substr(created_at,1,10) day,count(*) n,sum(abstained) a,sum(estimated_tokens) tokens,avg(prepare_ms) ms FROM recall_runs GROUP BY day ORDER BY day DESC LIMIT 90)
+        SELECT json_object('summary',json_object('count',count(*),'abstained',coalesce(sum(abstained),0),
+        'p50_prepare_ms',coalesce((SELECT score FROM measures WHERE kind=0 AND q=0.5),0.0),'p95_prepare_ms',coalesce((SELECT score FROM measures WHERE kind=0 AND q=0.95),0.0),
+        'p50_tokens',coalesce((SELECT score FROM measures WHERE kind=1 AND q=0.5),0.0),'p95_tokens',coalesce((SELECT score FROM measures WHERE kind=1 AND q=0.95),0.0)),
+        'modes',(SELECT json_group_array(json_object('mode',mode,'count',n,'abstained',a,'avg_tokens',tokens,'avg_prepare_ms',ms)) FROM modes),
+        'by_day',(SELECT json_group_array(json_object('day',day,'count',n,'abstained',a,'estimated_tokens',tokens,'avg_prepare_ms',ms)) FROM days)) FROM recent"#
+    }
+    if op=="context-feedback" {
+        return r#"WITH buckets AS (SELECT memory_id,context_key,context_json,count(*) n,sum(selected) s,sum(used) u,
+        sum(outcome IN ('helpful','validated')) p,sum(outcome IN ('harmful','corrected')) bad,sum(outcome='ignored') ignored,max(updated_at) stamp
+        FROM memory_context_outcomes GROUP BY memory_id,context_key ORDER BY max(updated_at) DESC LIMIT ?1),
+        scored AS (SELECT *,round(max(0,min(1,(p+1.5)/(s+3.0)+0.15*u/max(1,s)-0.45*bad/max(2,s)-0.25*ignored/max(2,s))),6) score FROM buckets)
+        SELECT json_object('buckets',count(*),'positive_buckets',count(*) FILTER(WHERE score>0.6),'downweighted_buckets',count(*) FILTER(WHERE score<0.4),
+        'items',json_group_array(json_object('memory_id',memory_id,'context_key',context_key,'context',json(context_json),'observations',n,'selected_count',s,'used_count',u,'positive_count',p,'negative_count',bad,'irrelevant_count',ignored,'usefulness',score,'updated_at',stamp)),
+        'claim_boundary','Context usefulness reflects observed selection, answer use, and labeled outcomes; it is not proof that a memory caused the task result.') FROM scored"#
+    }
+    if op=="trace-summary" {
+        return r#"WITH recent AS MATERIALIZED (SELECT * FROM memory_traces ORDER BY created_at DESC LIMIT ?1),
+        candidates AS (SELECT j.value item FROM recent,json_each(CASE WHEN json_valid(candidate_memories_json) AND json_type(candidate_memories_json)='array' THEN candidate_memories_json ELSE '[]' END) j),
+        rejected AS (SELECT coalesce(nullif(item->>'reason',''),'unspecified') reason,coalesce(item->>'$.components.context_gate',1)<1 failure FROM candidates WHERE NOT coalesce(item->>'selected',0)),
+        ratings AS (SELECT coalesce(nullif(j.value->>'rating',''),'Neutral') label FROM recent,json_each(CASE WHEN json_valid(evaluations_json) AND json_type(evaluations_json)='array' THEN evaluations_json ELSE '[]' END) j),
+        metrics AS (SELECT count(*) tasks,count(*) FILTER(WHERE retrieval_used) used_tasks,coalesce(sum(json_array_length(CASE WHEN json_valid(selected_memory_ids_json) AND json_type(selected_memory_ids_json)='array' THEN selected_memory_ids_json ELSE '[]' END)),0) selected,
+        (SELECT count(*) FROM recent,json_each(CASE WHEN json_valid(influence_json) AND json_type(influence_json)='array' THEN influence_json ELSE '[]' END) j WHERE j.value->>'influenced') influenced,
+        (SELECT count(*) FROM ratings WHERE label IN ('Essential','Helpful')) pos,(SELECT count(*) FROM ratings WHERE label IN ('Irrelevant','Misleading','Harmful')) neg,
+        (SELECT count(*) FROM rejected WHERE failure) failures FROM recent)
+        SELECT json_object('tasks',tasks,'retrieval_used_tasks',used_tasks,'abstained_tasks',tasks-used_tasks,'selected_memories',selected,'influenced_memories',influenced,
+        'observed_selection_precision',round(1.0*influenced/selected,6),'resolved_memory_usefulness',round(1.0*pos/(pos+neg),6),'false_positive_memories',neg,
+        'false_positive_rate',round(1.0*neg/(SELECT count(*) FROM ratings),6),'context_failures',failures,'context_failure_rate',round(1.0*failures/(SELECT count(*) FROM candidates),6),
+        'ratings',(SELECT json_group_object(label,n) FROM (SELECT label,count(*) n FROM ratings GROUP BY label)),
+        'rejection_reasons',(SELECT json_group_object(reason,n) FROM (SELECT reason,count(*) n FROM rejected GROUP BY reason)),
+        'claim_boundary','Selection precision means attributed answer use among selected memories; it does not by itself prove answer correctness or task causality.') FROM metrics"#
+    }
+    if op == "audit" { return integrity_sql() }
+    if op == "vault-status" {
+        return r#"SELECT json_object('sources',json_group_array(json_object('source_path',source_path,'source_type',source_type,'title',title,'content_hash',content_hash,'modified_at',modified_at,'size_bytes',size_bytes,'status',status,'imported_at',imported_at,'last_seen_at',last_seen_at)),'active_sources',count(*) FILTER(WHERE status='active'),'missing_sources',count(*) FILTER(WHERE status='missing'),'active_chunks',(SELECT count(*) FROM document_chunks WHERE active=1)) FROM document_sources"#
+    }
+    if op == "recall-set-health" {
+        return r#"WITH pool AS (SELECT m.approval_state,m.source_category FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) JOIN memories m ON m.id=rm.memory_id WHERE rs.status='active' AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND m.state IN ('active','cold')),
+ tally AS (SELECT count(*) n,count(*) FILTER(WHERE approval_state='unreviewed') u,count(*) FILTER(WHERE approval_state IN ('operator_approved','automatic_approved')) a FROM pool),
+ mix AS (SELECT *,coalesce(round(1.0*u/n,4),0.0) ratio FROM tally)
+ SELECT json_object('active_set',(SELECT kind FROM memory_recall_sets WHERE status='active' ORDER BY activated_at DESC LIMIT 1),'eligible_primary',n,'approved',a,'unreviewed',u,'unreviewed_share',ratio,
+ 'by_approval_state',(SELECT json_group_object(k,n) FROM (SELECT approval_state k,count(*) n FROM pool WHERE approval_state IS NOT NULL GROUP BY approval_state)),'by_source_category',(SELECT json_group_object(k,n) FROM (SELECT source_category k,count(*) n FROM pool WHERE source_category IS NOT NULL GROUP BY source_category)),'guidance',CASE WHEN ratio>=0.5 THEN 'Most recall-eligible memories are unreviewed. Work the Review Inbox and consider promoting a trained recall set so retrieval prefers approved knowledge over auto-indexed text.' WHEN ratio>=0.2 THEN 'A sizable share of recall-eligible memories is unreviewed. Keep reviewing; retrieval is still majority-approved.' WHEN n>0 THEN 'Recall corpus is mostly reviewed. Maintain the review habit.' ELSE 'No eligible memories in the active recall set.' END) FROM mix"#
+    }
+    if op == "pruning-report" {
+        return r#"WITH recent AS (SELECT * FROM adaptive_pruning_runs ORDER BY started_at DESC LIMIT 100),
+items AS (SELECT d.*,m.content,m.kind,m.stranded,m.stranded_reason FROM adaptive_pruning_decisions d JOIN memories m ON m.id=d.memory_id ORDER BY d.created_at DESC LIMIT 100),
+measures AS (SELECT (SELECT count(*) FROM adaptive_pruning_decisions WHERE status IN ('applied','reversed')) n,(SELECT count(distinct r.memory_id) FROM pruning_regret r WHERE EXISTS (SELECT 1 FROM adaptive_pruning_decisions d WHERE d.memory_id=r.memory_id AND d.status IN ('applied','reversed') AND r.created_at>=d.applied_at)) correct)
+SELECT json_object('policy_version','adaptive_pruning_v1','default_mode','shadow','candidate_limit',50,'actions',(SELECT json_group_object(k,n) FROM (SELECT action k,count(*) n FROM adaptive_pruning_decisions WHERE action IS NOT NULL GROUP BY action)),'strands',(SELECT json_group_object(k,n) FROM (SELECT status k,count(*) n FROM memory_strands WHERE status IS NOT NULL GROUP BY status)),'regret',json_object('applied_memories',n,'regretted_memories',correct,'rate',round(1.0*correct/n,6),'target',0.05,'passed',json(CASE WHEN n>0 AND 1.0*correct/n<=0.05 THEN 'true' ELSE 'false' END)),
+'counts',(SELECT json_group_object(k,n) FROM (SELECT status k,count(*) n FROM adaptive_pruning_decisions WHERE status IS NOT NULL GROUP BY status)),
+'runs',(SELECT json_group_array(json_object('run_id',run_id,'mode',mode,'status',status,'model',model,'relevance_threshold',relevance_threshold,'candidate_count',candidate_count,'judgment_count',judgment_count,'applied_count',applied_count,'usage',json(usage_json),'error',error,'started_at',started_at,'completed_at',completed_at)) FROM recent),
+'decisions',(SELECT json_group_array(json_object('decision_id',decision_id,'run_id',run_id,'memory_id',memory_id,'memory_hash',memory_hash,'relevance_score',relevance_score,'score_evidence',json(score_evidence_json),'action',action,'confidence',confidence,'reason',reason,'status',status,'prior_state',prior_state,'result_state',result_state,'created_at',created_at,'applied_at',applied_at,'reversed_at',reversed_at,'content',content,'kind',kind,'stranded',stranded,'stranded_reason',stranded_reason)) FROM items),
+'claim_boundary','Low relevance is a review signal, not proof that a memory is useless. No pruning action hard-deletes memory content.') FROM measures"#
+    }
+    if op == "semantic-consolidation-report" {
+        return r#"WITH recent AS (SELECT * FROM semantic_consolidation_runs ORDER BY started_at DESC LIMIT 100),
+items AS (SELECT d.*,lm.content left_content,rm.content right_content, nm.content result_content, (SELECT f.label FROM semantic_consolidation_feedback f WHERE f.decision_id=d.decision_id ORDER BY f.created_at DESC LIMIT 1) feedback_label FROM semantic_consolidation_decisions d JOIN memories lm ON lm.id=d.left_id JOIN memories rm ON rm.id=d.right_id LEFT JOIN memories nm ON nm.id=d.result_memory_id ORDER BY d.created_at DESC LIMIT 100),
+measures AS (SELECT count(label) n,count(*) FILTER(WHERE label='correct') correct FROM semantic_consolidation_feedback)
+SELECT json_object('policy_version','semantic_consolidation_v1','default_mode','shadow','batch_limit',5,'feedback',json_set((SELECT json_group_object(k,n) FROM (SELECT label k,count(*) n FROM semantic_consolidation_feedback WHERE label IS NOT NULL GROUP BY label)),'$.reviewed',n,'$.correctness',round(1.0*correct/n,6),'$.target',0.8,'$.ready',json(CASE WHEN n>0 AND 1.0*correct/n>=0.8 THEN 'true' ELSE 'false' END)),
+'counts',(SELECT json_group_object(k,n) FROM (SELECT status k,count(*) n FROM semantic_consolidation_decisions WHERE status IS NOT NULL GROUP BY status)),
+'runs',(SELECT json_group_array(json_object('run_id',run_id,'mode',mode,'status',status,'model',model,'candidate_count',candidate_count,'judgment_count',judgment_count,'merge_count',merge_count,'keep_count',keep_count,'link_count',link_count,'applied_count',applied_count,'usage',json(usage_json),'error',error,'started_at',started_at,'completed_at',completed_at)) FROM recent),
+'decisions',(SELECT json_group_array(json_object('decision_id',decision_id,'run_id',run_id,'left_id',left_id,'right_id',right_id,'left_hash',left_hash,'right_hash',right_hash,'action',action,'confidence',confidence,'reason',reason,'merged_content',merged_content,'candidate_evidence',json(candidate_evidence_json),'status',status,'result_memory_id',result_memory_id,'created_at',created_at,'applied_at',applied_at,'reversed_at',reversed_at,'left_content',left_content,'right_content',right_content,'result_content',result_content,'feedback_label',feedback_label)) FROM items),
+'claim_boundary','Proposed model judgments are not applied merges. Applied decisions remain separately labeled and reversible.') FROM measures"#
+    }
+    if op == "reconsolidation-proposals" {
+        return r#"WITH recent AS (SELECT * FROM adaptive_reconsolidation_runs ORDER BY started_at DESC LIMIT 100),
+items AS (SELECT p.*,m.content memory_content,m.kind memory_kind, e.content evidence_content,e.kind evidence_kind FROM adaptive_reconsolidation_proposals p JOIN memories m ON m.id=p.memory_id JOIN memories e ON e.id=p.evidence_memory_id ORDER BY p.created_at DESC LIMIT 100),
+measures AS (SELECT count(feedback_label) n,count(*) FILTER(WHERE feedback_label='correct') correct FROM adaptive_reconsolidation_proposals)
+SELECT json_object('policy_version','adaptive_reconsolidation_v1','default_mode','shadow','lability_minutes',30,'feedback',json_set((SELECT json_group_object(k,n) FROM (SELECT feedback_label k,count(*) n FROM adaptive_reconsolidation_proposals WHERE feedback_label IS NOT NULL GROUP BY feedback_label)),'$.reviewed',n,'$.correctness',round(1.0*correct/n,6),'$.target',0.9,'$.ready',json(CASE WHEN n>0 AND 1.0*correct/n>=0.9 THEN 'true' ELSE 'false' END)),
+'counts',(SELECT json_group_object(k,n) FROM (SELECT status k,count(*) n FROM adaptive_reconsolidation_proposals WHERE status IS NOT NULL GROUP BY status)),
+'runs',(SELECT json_group_array(json_object('run_id',run_id,'status',status,'model',model,'task_id',task_id,'lability_minutes',lability_minutes,'candidate_count',candidate_count,'proposal_count',proposal_count,'usage',json(usage_json),'error',error,'started_at',started_at,'completed_at',completed_at)) FROM recent),
+'proposals',(SELECT json_group_array(json_object('proposal_id',proposal_id,'run_id',run_id,'task_id',task_id,'memory_id',memory_id,'evidence_memory_id',evidence_memory_id,'memory_hash',memory_hash,'evidence_hash',evidence_hash,'action',action,'replacement_content',replacement_content,'confidence',confidence,'reason',reason,'protected_confirmation_required',json(CASE WHEN protected_confirmation_required THEN 'true' ELSE 'false' END),'status',status,'created_at',created_at,'applied_at',applied_at,'applied_by',applied_by,'reversed_at',reversed_at,'feedback_label',feedback_label,'feedback_reason',feedback_reason,'feedback_at',feedback_at,'memory_content',memory_content,'memory_kind',memory_kind,'evidence_content',evidence_content,'evidence_kind',evidence_kind)) FROM items),
+'claim_boundary','Retrieval plus same-task evidence opens a bounded review window; it does not authorize a rewrite. User corrections remain authoritative.') FROM measures"#
+    }
+    if op == "schema-proposals" {
+        return r#"WITH recent AS (SELECT * FROM schema_formation_runs ORDER BY started_at DESC LIMIT 100),
+items AS (SELECT p.*,m.content result_content,m.state result_state,m.dirty result_dirty, m.dirty_reason result_dirty_reason FROM schema_formation_proposals p LEFT JOIN memories m ON m.id=p.result_memory_id ORDER BY p.created_at DESC LIMIT 100),
+measures AS (SELECT count(feedback_label) n,count(*) FILTER(WHERE feedback_label='correct') correct FROM schema_formation_proposals)
+SELECT json_object('policy_version','schema_formation_v1','default_mode','shadow','minimum_cluster',3,'feedback',json_set((SELECT json_group_object(k,n) FROM (SELECT feedback_label k,count(*) n FROM schema_formation_proposals WHERE feedback_label IS NOT NULL GROUP BY feedback_label)),'$.reviewed',n,'$.accuracy',round(1.0*correct/n,6),'$.target',0.7,'$.ready',json(CASE WHEN n>0 AND 1.0*correct/n>=0.7 THEN 'true' ELSE 'false' END)),
+'counts',(SELECT json_group_object(k,n) FROM (SELECT status k,count(*) n FROM schema_formation_proposals WHERE status IS NOT NULL GROUP BY status)),
+'runs',(SELECT json_group_array(json_object('run_id',run_id,'status',status,'model',model,'minimum_cluster',minimum_cluster,'candidate_count',candidate_count,'proposal_count',proposal_count,'usage',json(usage_json),'error',error,'started_at',started_at,'completed_at',completed_at)) FROM recent),
+'proposals',(SELECT json_group_array(json_object('proposal_id',proposal_id,'run_id',run_id,'cluster_signature',cluster_signature,'action',action,'abstract_content',abstract_content,'source_ids',json(source_ids_json),'included_source_ids',json(included_source_ids_json),'source_hashes',json(source_hashes_json),'evidence',json(evidence_json),'confidence',confidence,'reason',reason,'status',status,'result_memory_id',result_memory_id,'created_at',created_at,'applied_at',applied_at,'applied_by',applied_by,'reversed_at',reversed_at,'feedback_label',feedback_label,'feedback_reason',feedback_reason,'feedback_at',feedback_at,'result_content',result_content,'result_state',result_state,'result_dirty',result_dirty,'result_dirty_reason',result_dirty_reason,'sources',(SELECT json_group_array(json_object('id',m.id,'content',m.content,'kind',m.kind,'state',m.state)) FROM json_each(included_source_ids_json) j JOIN memories m ON m.id=j.value))) FROM items),
+'claim_boundary','A cluster and model abstraction are review evidence, not a proven rule. Source memories remain independently inspectable and recallable.') FROM measures"#
+    }
+    if op == "write-decisions" {
+        return r#"SELECT json_object('decision_id',decision_id,'session_id',session_id,'candidate_hash',candidate_hash,'kind',kind,'source_type',source_type,'context_mode',context_mode,'reusable_score',reusable_score,'durability',durability,'quality_flags',json(CASE WHEN json_valid(quality_flags_json) AND json_type(quality_flags_json)='array' THEN quality_flags_json ELSE '[]' END),'duplicate_memory_id',duplicate_memory_id,'contradiction_ids',json(CASE WHEN json_valid(contradiction_ids_json) AND json_type(contradiction_ids_json)='array' THEN contradiction_ids_json ELSE '[]' END),'independently_understandable',json(CASE WHEN independently_understandable THEN 'true' ELSE 'false' END),'decision',decision,'reason',reason,'memory_id',memory_id,'created_at',created_at) FROM memory_write_decisions ORDER BY created_at DESC,rowid DESC LIMIT ?1"#
+    }
+    if op == "write-summary" {
+        return r#"WITH recent AS (SELECT * FROM memory_write_decisions ORDER BY created_at DESC,rowid DESC LIMIT ?1), flags AS (SELECT j.value flag FROM recent r,json_each(CASE WHEN json_valid(quality_flags_json) AND json_type(quality_flags_json)='array' THEN quality_flags_json ELSE '[]' END) j)
+SELECT json_object('candidates',count(*),'decisions',(SELECT json_group_object(k,n) FROM (SELECT coalesce(nullif(decision,''),'unknown') k,count(*) n FROM recent GROUP BY 1)),'durability',(SELECT json_group_object(k,n) FROM (SELECT coalesce(nullif(durability,''),'unknown') k,count(*) n FROM recent GROUP BY 1)),'quality_flags',(SELECT json_group_object(k,n) FROM (SELECT flag k,count(*) n FROM flags WHERE flag IS NOT NULL GROUP BY flag)),
+'duplicate_updates',count(*) FILTER(WHERE duplicate_memory_id<>''),'contradiction_candidates',count(*) FILTER(WHERE json_array_length(CASE WHEN json_valid(contradiction_ids_json) AND json_type(contradiction_ids_json)='array' THEN contradiction_ids_json ELSE '[]' END)>0),'contextless_candidates',count(*) FILTER(WHERE independently_understandable=0),'average_reusable_score',round(avg(reusable_score),6)) FROM recent"#
+    }
+    if op == "traces" {
+        return r#"SELECT json_object('trace_id',trace_id,'task_id',task_id,'session_id',session_id,'goal',goal,'context_summary',context_summary,'retrieval_context',json(CASE WHEN json_valid(retrieval_context_json) AND json_type(retrieval_context_json)='object' THEN retrieval_context_json ELSE '{}' END),'task_type',task_type,'recall_mode',recall_mode,'retrieval_used',json(CASE WHEN retrieval_used THEN 'true' ELSE 'false' END),'retrieval_reason',retrieval_reason,'queries',json(CASE WHEN json_valid(queries_json) AND json_type(queries_json)='array' THEN queries_json ELSE '[]' END),'candidate_memories',json(CASE WHEN json_valid(candidate_memories_json) AND json_type(candidate_memories_json)='array' THEN candidate_memories_json ELSE '[]' END),'selected_memory_ids',json(CASE WHEN json_valid(selected_memory_ids_json) AND json_type(selected_memory_ids_json)='array' THEN selected_memory_ids_json ELSE '[]' END),'rejected_memory_ids',json(CASE WHEN json_valid(rejected_memory_ids_json) AND json_type(rejected_memory_ids_json)='array' THEN rejected_memory_ids_json ELSE '[]' END),'influence',json(CASE WHEN json_valid(influence_json) AND json_type(influence_json)='array' THEN influence_json ELSE '[]' END),'evaluations',json(CASE WHEN json_valid(evaluations_json) AND json_type(evaluations_json)='array' THEN evaluations_json ELSE '[]' END),'memory_actions',json(CASE WHEN json_valid(memory_actions_json) AND json_type(memory_actions_json)='array' THEN memory_actions_json ELSE '[]' END),'outcome',outcome,'created_at',created_at,'updated_at',updated_at,'completed_at',completed_at) FROM memory_traces WHERE (?1->>1)='' OR task_id=(?1->>1) ORDER BY created_at DESC LIMIT (?1->>0)"#
+    }
+    ""
+}
+
+// Only opaque evidence keys enter the split calculation. Both reads use one
+// snapshot; join on rowid rather than assuming equal clocks sort identically.
+fn experience_export(args: Vec<str>) -> Option<str> needs { SQLite, CueRegex, std.os.Libc } {
+    let bodies=false
+    let limit: u64 = 10000
+    let lines = false
+    let i: u64 = 3
+    while i < args.len() {
+        if args[i]=="--limit" && i+1<args.len() {
+            i+=1
+            limit = std.num.parse_u64(args[i]) ?? 0
+            if limit==0 { return .None }
+            if limit>100000 { limit=100000 }
+        } else if args[i]=="--jsonl" { lines=true }
+        else if args[i]=="--include-text" { bodies=true }
+        else { return .None }
+        i+=1
+    }
+    let db = surface_open(args[1],false)
+    if db==0 { return .None }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return .None }
+    let keys = select_rows(db,"SELECT json_array(cast(rowid AS TEXT),evidence_key) FROM memory_experience_events ORDER BY created_at DESC LIMIT ?1","$limit",true)
+    let entries = try { std.json.decode<Vec<Vec<str>>>(keys)? } catch { std.json.Bad { .. } => return .None }
+    let splits = "["
+    let digest: Vec<u8> = Vec.filled(32,0)
+    for entry in entries {
+        if SQLite.digest(std.bytes.of_str(entry[1]),mut digest.view_of_mut()) != 1 { return .None }
+        let bucket: u64 = 0
+        for j in 0..4 { bucket = (bucket*256+digest[j].to_u64())%10 }
+        let split = if bucket<8 { "train" } else if bucket==8 { "validation" } else { "test" }
+        if splits.len()>1 { splits.push(",") }
+        splits.push("[${entry[0]},\"$split\"]")
+    }
+    splits.push("]")
+    // Inspect exactly the selected rowids in this transaction before emitting
+    // any bytes. A proposal must be the very same already-approved body.
+    let fields=""
+    if bodies {
+        let guard="SELECT json_array(CASE WHEN e.memory_id IS NULL AND e.proposal_id IS NULL THEN 'absent' WHEN ("
+        guard.push(scoped_visibility(false,false))
+        guard.push(r#") AND typeof(m.content)='text' AND instr(m.content,char(0))=0 AND
+            (e.proposal_id IS NULL OR (p.status='remembered' AND p.result_memory_id=m.id AND p.redacted=0
+            AND p.quarantine_reason IS NULL AND p.context_mode='standalone' AND p.content=m.content))
+            THEN 'allowed' ELSE 'denied' END,coalesce(m.content,''))
+            FROM json_each(?1) s JOIN memory_experience_events e ON e.rowid=(s.value->>0)
+            LEFT JOIN memories m ON m.id=e.memory_id LEFT JOIN memory_creation_proposals p ON p.proposal_id=e.proposal_id"#)
+        let raw=select_rows(db,guard,splits,true)
+        let checked=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return .None }
+        if checked.len()!=entries.len() { return .None }
+        for pair in checked {
+            if pair[0]=="absent" { continue }
+            if pair[0]!="allowed" || credential(pair[1]) || credential(compact_query(pair[1])) || protected_class(pair[1])!="technical" { return .None }
+        }
+        fields="'memory_text',m.content,'proposal_text',CASE WHEN e.proposal_id IS NOT NULL THEN m.content END,"
+    }
+    let sql = r#"WITH examples AS MATERIALIZED (
+        SELECT event_type,s.value->>1 split,json_object('event_id',event_id,'event_type',event_type,'proposal_id',proposal_id,
+            'memory_id',memory_id,'task_id',task_id,'session_id',e.session_id,'source_type',e.source_type,'source_category',e.source_category,
+            'outcome',outcome,'evidence_key',evidence_key,'event_day',event_day,'created_at',e.created_at,'memory_kind',m.kind,
+            'origin_source_category',m.origin_source_category,'approval_state',m.approval_state,"#
+    sql.push(fields)
+    sql.push(r#"'split',s.value->>1,
+            'metadata',json(CASE WHEN json_valid(metadata_json) AND substr(ltrim(metadata_json),1,1)='{' THEN metadata_json ELSE '{}' END)) item
+        FROM json_each(?1) s JOIN memory_experience_events e ON e.rowid=(s.value->>0)
+        LEFT JOIN memories m ON m.id=e.memory_id ORDER BY s.key) "#)
+    if lines {
+        sql.push("SELECT json_quote(item) FROM examples")
+        let raw = select_rows(db,sql,splits,true)
+        let rows = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return .None }
+        let text = ""
+        for row in rows { text.push(row); text.push("\n") }
+        return .Some(text)
+    }
+    sql.push(r#"SELECT json_object('schema','cortex-learning-experience-v1','privacy_mode','no_memory_text',
+        'claim_boundary','These examples train and evaluate Cortex admission, retrieval, connection, and retention policies. They do not fine-tune the agent model unless a separate approved pipeline does so.',
+        'counts',(SELECT json_group_object(event_type,n) FROM (SELECT event_type,count(*) n FROM examples GROUP BY event_type)),
+        'split_counts',(SELECT json_group_object(split,n) FROM (SELECT split,count(*) n FROM examples GROUP BY split)),
+        'experiences',(SELECT json_group_array(json(item)) FROM examples))"#)
+    if bodies { sql=std.text.replace(sql,"'no_memory_text'","'explicit_text_opt_in'") }
+    let result = one_row(select_rows(db,sql,splits,true))
+    if result.is_empty() { return .None }
+    .Some("$result\n")
+}
+
+// Private operator export. Like CortexStore.memory_trace_jsonl, select the
+// newest N events, then restore sequence order and reattach candidates.
+// Exact key names, never SQL or user-supplied paths. Process descendants first;
+// duplicate keys and unaddressable paths must not leave a second value visible.
+priv fn mask_trace(db:u64,row:str,keys:str) -> Option<str> needs { SQLite } {
+    let sql=r#"WITH RECURSIVE targets AS MATERIALIZED (
+          SELECT row_number() OVER (ORDER BY id DESC) n,fullkey FROM json_tree(?1->0)
+          WHERE typeof(key)='text' AND key IN (SELECT value FROM json_each(?1->1)) LIMIT 257),
+        masked(n,doc) AS (SELECT 0,?1->0 UNION ALL
+          SELECT t.n,json_replace(m.doc,t.fullkey,'[redacted]') FROM masked m JOIN targets t ON t.n=m.n+1 WHERE t.n<=256)
+        SELECT json_quote(printf('%s',doc)) FROM masked WHERE n=(SELECT count(*) FROM targets)
+          AND NOT EXISTS(SELECT 1 FROM json_tree(doc) WHERE typeof(key)='text' AND key IN (SELECT value FROM json_each(?1->1)) AND (type!='text' OR value!='[redacted]'))"#
+    let raw=select_rows(db,sql,"[$row,$keys]",true)
+    let result=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return .None }
+    if result.len()!=1 { return .None }
+    .Some(result[0].clone())
+}
+
+fn trace_export(args: Vec<str>) -> Option<str> needs { SQLite, std.os.Libc, CueRegex, std.sys.Env } {
+    let configured=std.sys.Env.var("CORTEX_BLOOD_TRACE_REDACT") ?? "[]"
+    if configured.len()>4096 { return .None }
+    let names=try { std.json.decode<Vec<str>>(configured)? } catch { std.json.Bad { .. } => return .None }
+    if names.len()>64 { return .None }
+    for name in names { if cue(name,r#"^[A-Za-z_][A-Za-z_0-9]{0,79}$"#)!=1 { return .None } }
+    let keys=std.json.encode(names)
+    let limit:u64=100
+    let task=""
+    let i:u64=3
+    while i<args.len() {
+        if args[i]=="--limit" && i+1<args.len() {
+            i+=1
+            let n=std.num.parse_u64(args[i]) ?? 0
+            if n==0 && args[i]!="0" { return .None }
+            limit=if n==0 { 1 } else if n>10000 { 10000 } else { n }
+        } else if args[i]=="--task-id" && i+1<args.len() {
+            i+=1
+            if args[i].starts_with("-") { return .None }
+            task=args[i].clone()
+        } else if args[i]!="--summary" && args[i]!="--jsonl" { return .None }
+        i+=1
+    }
+    let db=surface_open(args[1],false)
+    if db==0 { return .None }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return .None }
+    let sql=r#"WITH recent AS (SELECT * FROM memory_trace_events WHERE (?1->>1)='' OR task_id=(?1->>1) ORDER BY sequence_id DESC LIMIT (?1->>0)),
+        parsed AS (SELECT e.*,CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{"parse_error":"invalid stored trace payload"}' END obj,t.candidate_memories_json candidates FROM recent e LEFT JOIN memory_traces t USING(task_id))
+        SELECT json_quote(printf('%s',json_object('event_id',event_id,'task_id',task_id,'event_type',event_type,'created_at',created_at,'payload',json(CASE WHEN json_type(obj)='object' AND json_type(obj,'$.candidate_memories') IS NULL AND candidates IS NOT NULL THEN json_set(obj,'$.candidate_memories',json(CASE WHEN json_valid(candidates) AND json_type(candidates)='array' THEN candidates ELSE '[]' END)) ELSE obj END)))) FROM parsed ORDER BY sequence_id"#
+    let raw=select_rows(db,sql,"[$limit,${std.json.encode(task)}]",true)
+    let rows=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return .None }
+    let text=""
+    for row in rows {
+        let decoded=select_rows(db,"SELECT json_quote(value) FROM json_tree(?1) WHERE type='text' UNION ALL SELECT json_quote(key) FROM json_tree(?1) WHERE typeof(key)='text'",row,true)
+        let fields=try { std.json.decode<Vec<str>>(decoded)? } catch { std.json.Bad { .. } => return .None }
+        for field in fields { if credential(field) { return .None } }
+        if !text.is_empty() { text.push("\n") }
+        if names.is_empty() { text.push(row) }
+        else {
+            let .Some(masked)=mask_trace(db,row,keys) else { return .None }
+            text.push(masked)
+        }
+    }
+    .Some(text)
+}
+
+fn operator_report(args: Vec<str>) -> str needs { SQLite, std.os.Libc } {
+    let op = args[2].clone()
+    if op=="trace-summary" || op=="write-summary" { return "" }
+    let trace = op=="traces"
+    let feedback = op=="context-feedback"
+    let learning = op=="attention-learning" || op=="neighborhood-report"
+    let trend = op=="scoring-trend"
+    let weeks:u64 = 12
+    let timeline = op=="decision-log"
+    let limit: u64 = if timeline { 200 } else if trend { 10000 } else { 100 }
+    let task = ""
+    let i: u64 = 3
+    while i < args.len() {
+        if args[i]=="--limit" && i+1<args.len() && (trend || timeline || trace || feedback || learning || op=="write-decisions" || op=="write-summary") {
+            i+=1
+            limit = std.num.parse_u64(args[i]) ?? 0
+            if limit==0 { return "" }
+            if (trend || trace) && limit>50000 { limit=50000 }
+            if feedback && limit>10000 { limit=10000 }
+            if op=="attention-learning" && limit>500 { limit=500 }
+            if timeline && limit>2000 { limit=2000 }
+            if !trend && !timeline && !trace && !feedback && limit>1000 { limit=1000 }
+        } else if trend && args[i]=="--weeks" && i+1<args.len() {
+            i+=1
+            weeks=std.num.parse_u64(args[i]) ?? 0
+            if weeks==0 { return "" }
+            if weeks>104 { weeks=104 }
+        } else if args[i]=="--task-id" && i+1<args.len() && trace {
+            i+=1
+            task = args[i].clone()
+        } else if args[i]=="--summary" && (op=="write-decisions" || op=="write-summary") { op="write-summary" }
+        else if args[i]=="--summary" && trace { op="trace-summary" }
+        else { return "" }
+        i+=1
+    }
+    let sql = report_sql(op)
+    if sql.is_empty() { return "" }
+    let db = surface_open(args[1],false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    if trend { return one_row(select_rows(db,sql,"[$limit,$weeks,${weight_defaults()}]",true)) }
+    if op=="traces" { return select_rows(db,sql,"[$limit,${std.json.encode(task)}]",true) }
+    if timeline || op=="write-decisions" { return select_rows(db,sql,"$limit",true) }
+    one_row(select_rows(db,sql,"$limit",op=="write-summary" || trace || feedback || learning))
+}

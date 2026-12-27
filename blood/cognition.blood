@@ -1,0 +1,62 @@
+namespace cortex
+
+// Pinned task_class._TERMS. Each distinct term contributes logarithmically.
+fn task_class(db: u64, query: str) -> str needs { SQLite, CueRegex } {
+    let bounds = spans_for(query,r#"()([[:alnum:]_-]+)"#)
+    let words: Vec<str> = []
+    for i in 0..(bounds.len()/2) {
+        let start = bounds[2*i]
+        if i > 0 && start == bounds[2*i-1]+1 && query.byte(start-1) == 32 {
+            words.push(cut_text(query,bounds[2*i-2],bounds[2*i+1]))
+            if i > 1 && bounds[2*i-2] == bounds[2*i-3]+1 && query.byte(bounds[2*i-2]-1) == 32 {
+                words.push(cut_text(query,bounds[2*i-4],bounds[2*i+1]))
+            }
+        }
+        words.push(cut_text(query,start,bounds[2*i+1]))
+    }
+    let sql = "WITH terms(task,term,w) AS (VALUES "
+    sql.push("('web_research','web search',2.5),('web_research','search the web',2.5),('web_research','search online',2.5),('web_research','latest news',2.5),('web_research','research',2.0),('web_research','website',2.0),('web_research','online',2.0),('web_research','googled',2.0),('web_research','news',1.8),('web_research','search',1.2),('web_research','browse',1.2),('web_research','source',0.6),('web_research','article',1.2)")
+    sql.push(",('filesystem','file path',2.5),('filesystem','read the file',2.5),('filesystem','open the file',2.5),('filesystem','directory',2.0),('filesystem','folder',2.0),('filesystem','patch',2.0),('filesystem','workspace',1.8),('filesystem','repo',1.8),('filesystem','checkout',1.5),('filesystem','file',1.0),('filesystem','files',1.0),('filesystem','read',0.8),('filesystem','write',0.8),('filesystem','edit',0.8)")
+    sql.push(",('shell','systemd unit',3.0),('shell','systemd',2.5),('shell','journalctl',2.5),('shell','crontab',2.5),('shell','command line',2.5),('shell','shell script',2.5),('shell','ssh',2.0),('shell','bash',2.0),('shell','terminal',2.0),('shell','apt install',2.5),('shell','docker',2.0),('shell','ct116',1.5),('shell','process',1.0),('shell','server',1.2),('shell','service',1.2),('shell','install',1.8),('shell','lxc',2.0),('shell','build',1.0),('shell','compile',1.5),('shell','unit',1.0),('shell','command',1.2),('shell','container',2.0),('shell','log',1.8),('shell','disk',2.0),('shell','uptime',2.5),('shell','shell',2.0),('shell','fail2ban',2.5),('shell','test suite',2.2),('shell','memory usage',2.0),('shell','test',1.6),('shell','build command',2.5),('shell','r630',1.8),('shell','grafana',1.8),('shell','nginx',1.8),('shell','port',1.0)")
+    sql.push(",('github','pull request',3.0),('github','merge conflict',3.0),('github','github actions',3.0),('github','github',2.5),('github','commit',2.0),('github','branch',1.8),('github','workflow run',2.0),('github','pr',1.8),('github','issue',1.6),('github','ci',1.5)")
+    sql.push(",('calendar','calendar',2.5),('calendar','meeting',2.2),('calendar','appointment',2.2),('calendar','availability',2.0),('calendar','schedule',1.5),('calendar','event',0.8),('calendar','book a',1.5)")
+    sql.push(",('email','email',2.5),('email','gmail',2.5),('email','inbox',2.5),('email','forward the',2.0),('email','mail',1.5),('email','reply',1.2),('email','message',0.6)")
+    sql.push(",('memory','remember that',3.0),('memory','do you remember',3.0),('memory','my preference',2.5),('memory','memory',2.0),('memory','recall',1.8),('memory','forget',2.5),('memory','preference',1.8)")
+    sql.push(",('data_analysis','csv',2.5),('data_analysis','spreadsheet',2.5),('data_analysis','data set',2.5),('data_analysis','dataset',2.5),('data_analysis','correlation',2.5),('data_analysis','regression',2.2),('data_analysis','percentile',2.5),('data_analysis','statistics',2.0),('data_analysis','average',1.8),('data_analysis','chart',1.8),('data_analysis','plot',1.8),('data_analysis','analyze',1.0),('data_analysis','analyse',1.0),('data_analysis','metric',1.2),('data_analysis','metrics',1.2),('data_analysis','data',0.6),('data_analysis','dashboard',0.7)")
+    sql.push(r#"),counts AS (SELECT task,term,w,count(*) AS n FROM terms JOIN json_each(?1) ON lower(value) IN (term,term||'s',term||'es') GROUP BY task,term), "#)
+    sql.push(r#"scores AS (SELECT task,round(sum(w*(1+log2(n))),4) AS score FROM counts GROUP BY task HAVING score>=1.6 ORDER BY score DESC LIMIT 2) "#)
+    sql.push(r#"SELECT json_quote(CASE WHEN count(*)=1 OR max(score)-min(score)>=0.30*max(score) THEN (SELECT task FROM scores ORDER BY score DESC LIMIT 1) ELSE 'general' END) FROM scores"#)
+    let raw = select_rows(db,sql,std.json.encode(words),true)
+    let tasks = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if tasks.len() != 1 { return "" }
+    tasks[0].clone()
+}
+
+fn calibrated(db: u64, inputs: str, task: str) -> str needs { SQLite } {
+    let prior = select_rows(db,assessment_query(),inputs,true)
+    if prior.is_empty() || task.is_empty() { return "" }
+    let data = select_rows(db,"SELECT json_quote(json_set(value,'$$.task_type','$task')||'') FROM json_each(?1) ORDER BY key",prior,true)
+    let records = try { std.json.decode<Vec<str>>(data)? } catch { std.json.Bad { .. } => return "" }
+    let learned = "["
+    for item in records {
+        let row = select_rows(db,calibration_query(),item,true)
+        if row.len() <= 2 { return "" }
+        if learned.len() > 1 { learned.push(",") }
+        learned.push(cut_text(row,1,row.len()-1))
+    }
+    learned.push("]")
+    let sql = r#"WITH pairs AS (SELECT a.key,a.value AS obj,b.value->>'scope' AS scope,b.value->>'sample_count' AS n,b.value->>'probability' AS p,replace(a.value->>'reason','; outcome calibration is still sparse.','.') AS reason FROM json_each(?1,'$[0]') a JOIN json_each(?1,'$[1]') b USING(key)) "#
+    sql.push(r#"SELECT json_set(obj,'$.calibrated_probability',p,'$.calibration_scope',scope,'$.calibration_samples',n,'$.decision',CASE WHEN p>=0.70 THEN 'use' WHEN p>=0.48 THEN 'verify' ELSE 'abstain' END, "#)
+    sql.push(r#"'$.reason',substr(reason,1,length(reason)-1)||CASE WHEN scope<>'prior' AND n>0 THEN '; calibrated from '||n||' comparable outcomes.' WHEN p<0.70 THEN '; outcome calibration is still sparse.' ELSE '.' END) FROM pairs ORDER BY key"#)
+    select_rows(db,sql,"[$prior,$learned]",true)
+}
+
+// Operator-selected single request only. Keep the gate, audit, and selected
+// projection in the same transaction. No setting survives the command.
+fn audit_trial(db: u64, assessments: str, task: str, mode: str, enforce: bool) -> bool needs { SQLite } {
+    let applied = if enforce { "1" } else { "0" }
+    let effective = if enforce { "enforce" } else { "shadow" }
+    let sql = "WITH trial AS MATERIALIZED (SELECT ${storage_uuid()} AS tid) INSERT INTO metacognitive_predictions(prediction_id,task_id,memory_id,task_type,recall_mode,monitor_mode,source_category,raw_probability,calibrated_probability,decision,applied,reason,calibration_scope,calibration_samples,features_json,created_at) "
+    sql.push("SELECT ${storage_uuid()},tid,value->>'memory_id','$task','$mode','$effective',value->>'source_category',value->>'raw_probability',value->>'calibrated_probability',value->>'decision',$applied,value->>'reason',value->>'calibration_scope',value->>'calibration_samples',value->>'features',strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM trial,json_each(?1)")
+    write_step(db,sql,assessments)
+}

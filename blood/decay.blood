@@ -1,0 +1,12 @@
+namespace cortex
+
+// Projection only. The Python describe() query omits volatility, confirmation
+// time and retrieval time. Do not silently add these signals to the report.
+fn decay_summary(db:u64,at:str,enabled:bool) -> str needs { SQLite,CueRegex } {
+    if !expiry_instant(db,at) { return "" }
+    let on=if enabled { "true" } else { "false" }
+    let sql="WITH ages AS (SELECT max(0,julianday(?1)-coalesce(julianday(last_used_at),julianday(last_helpful_at),julianday(created_at))) days,coalesce(used_count,0)+coalesce(confirmed_count,0)+coalesce(validated_count,0)+coalesce(success_count,0) n FROM memories WHERE $on AND state IN ('active','cold') AND lower(trim(kind)) IN ('episode','episodic')), "
+    sql.push("strengths AS (SELECT CASE WHEN days IS NULL THEN 1.0 ELSE max(0.05,min(1.0,exp(-days/(14.0/ln(2)*(1+ln(1+n)))))) END strength FROM ages ORDER BY strength), ")
+    sql.push("sample AS (SELECT strength FROM strengths LIMIT 10) SELECT json_object('enabled',json('$on'),'kinds',json_array('episode','episodic'),'half_life_days',14.0,'episodes',count(*),'faded_below_half',count(*) FILTER (WHERE strength<0.5),'median_strength',(SELECT strength FROM strengths LIMIT 1 OFFSET (SELECT count(*)/2 FROM strengths)),'weakest',(SELECT json_group_array(strength) FROM sample)) FROM strengths HAVING julianday(?1) IS NOT NULL AND count(*)=count(strength)")
+    select_rows(db,sql,at,true)
+}

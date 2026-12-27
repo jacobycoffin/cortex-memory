@@ -1,0 +1,243 @@
+namespace cortex
+
+// Restricted operator writes. Never infer approval from the transport.
+fn write_step(db: u64, sql: str, input: str) -> bool needs { SQLite } {
+    let buf = terminated(sql)
+    let out: Vec<u64> = [0]
+    if SQLite.prepare(db,buf.view_of(),-1,mut out.view_of_mut(),0) != 0 || out[0] == 0 { return false }
+    let stmt = out[0]
+    let ok = SQLite.bind(stmt,std.bytes.of_str(input)) == 0 && SQLite.step(stmt) == 101
+    SQLite.finalize(stmt) == 0 && ok
+}
+
+// Fail closed outside the supported casefold subset rather than store a wrong key.
+fn body_hash(text: str, receipt: bool) -> str needs { SQLite } {
+    let folded = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 128 { return "" }
+        folded.push_byte(if !receipt && c >= 65 && c <= 90 { c+32 } else { c })
+    }
+    hex_digest(folded.view_of(),if receipt { 16 } else { 64 })
+}
+
+fn hex_digest(input: [u8], digits: u64) -> str needs { SQLite } {
+    let digest: Vec<u8> = Vec.filled(32,0)
+    if SQLite.digest(input,mut digest.view_of_mut()) != 1 { return "" }
+    digest_hex(digest,digits)
+}
+
+fn digest_hex(digest:Vec<u8>,digits:u64) -> str {
+    let hex = "0123456789abcdef"
+    let result = std.bytes.Bytes.new()
+    for byte in digest {
+        if result.len() == digits { break }
+        result.push_byte(hex.byte(byte.to_u64()/16))
+        result.push_byte(hex.byte(byte.to_u64()%16))
+    }
+    result.to_str() ?? ""
+}
+
+fn refusal_tx(db: u64) -> bool needs { SQLite } {
+    exec_sql(db,"CREATE TABLE IF NOT EXISTS secret_refusals(id INTEGER PRIMARY KEY CHECK(id=1),count INTEGER NOT NULL DEFAULT 0,reasons_json TEXT,updated_at TEXT); INSERT INTO secret_refusals VALUES(1,1,'[\"credential\"]',strftime('%Y-%m-%dT%H:%M:%f+00:00','now')) ON CONFLICT(id) DO UPDATE SET count=count+1,reasons_json=excluded.reasons_json,updated_at=excluded.updated_at; COMMIT")
+}
+
+// The caller owns the transaction. All values are bound, including feature keys.
+fn reindex_features(db: u64, uid: str, text: str) -> bool needs { SQLite } {
+    let keys = try { feature_keys(text)? } catch { std.Malformed { .. } => return false }
+    let fields: Vec<str> = [uid.clone(),keys]
+    let cte = weighted_features("json_extract(?1,'$$[1]')",160)
+    write_step(db,"UPDATE feature_stats SET document_frequency=max(0,document_frequency-1) WHERE feature IN (SELECT feature FROM memory_features WHERE memory_id=?1)",uid) &&
+    exec_sql(db,"DELETE FROM feature_stats WHERE document_frequency<=0") &&
+    write_step(db,"DELETE FROM memory_features WHERE memory_id=?1",uid) &&
+    write_step(db,"${cte}INSERT INTO memory_features(memory_id,feature,weight) SELECT json_extract(?1,'$$[0]'),feature,w FROM weighted",std.json.encode(fields)) &&
+    write_step(db,"INSERT INTO feature_stats(feature,document_frequency) SELECT feature,1 FROM memory_features WHERE memory_id=?1 ON CONFLICT(feature) DO UPDATE SET document_frequency=document_frequency+1",uid)
+}
+
+fn dirty_tx(db: u64, uid: str, reason: str) -> bool needs { SQLite } {
+    write_step(db,"UPDATE memories SET dirty=1,dirty_reason='$reason' WHERE id IN (SELECT memory_id FROM memory_dependencies WHERE evidence_id=?1 AND active=1)",uid)
+}
+
+fn version_tx(db: u64, uid: str, reason: str, initial: bool) -> bool needs { SQLite } {
+    if !initial {
+        if !write_step(db,"UPDATE memory_versions SET system_to=(SELECT updated_at FROM memories WHERE id=?1) WHERE memory_id=?1 AND system_to IS NULL",uid) || scalar(db,"SELECT changes()") != 1 { return false }
+    }
+    write_step(db,"INSERT INTO memory_versions(memory_id,content,confidence,state,valid_from,valid_to,system_from,reason,source_ref) SELECT id,content,confidence,state,valid_from,valid_to,updated_at,'$reason',source_ref FROM memories WHERE id=?1",uid) && scalar(db,"SELECT changes()") == 1
+}
+
+priv fn state_tx(db: u64, uid: str, op: str, fence: str) -> bool needs { SQLite } {
+    let target = if op == "archive" { "archived" } else { "active" }
+    let allowed = "id=?1 AND source_type='blood_local' AND state IN ('active','archived') AND approval_state='unreviewed' AND pinned=0$fence"
+    if select_rows(db,"SELECT state='$target' FROM memories WHERE $allowed",uid,true) == "[1]" { return true }
+    if !write_step(db,"INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) SELECT id,state,'$target','manual',strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM memories WHERE $allowed AND state<>'$target'",uid) || scalar(db,"SELECT changes()") != 1 { return false }
+    write_step(db,"UPDATE memories SET state='$target',updated_at=(SELECT created_at FROM lifecycle_events WHERE memory_id=?1 ORDER BY rowid DESC LIMIT 1) WHERE $allowed",uid) &&
+    scalar(db,"SELECT changes()") == 1 && version_tx(db,uid,"manual",false) &&
+    (op != "archive" || dirty_tx(db,uid,"evidence state changed to archived"))
+}
+
+priv fn link_tx(db: u64, uid: str, other: str, fence: str) -> bool needs { SQLite } {
+    if uid == other { return false }
+    let pair: Vec<str> = [uid.clone(),other.clone()]
+    let input = std.json.encode(pair)
+    let ends = "FROM memories WHERE id IN (SELECT value FROM json_each(?1)) AND source_type='blood_local' AND state='active'$fence HAVING count(*)=2 AND count(DISTINCT scope_json)=1"
+    let summary = "This is a legacy similarity link without preserved supporting evidence; treat it as weak and pending review."
+    if !write_step(db,"INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,created_at) SELECT ${storage_uuid()},min(id),max(id),'related','legacy_unattributed',${storage_uuid()},'$summary',strftime('%Y-%m-%dT%H:%M:%f+00:00','now') $ends",input) || scalar(db,"SELECT changes()") != 1 { return false }
+    write_step(db,"INSERT INTO edges(src_id,dst_id,relation,weight,evidence_count,created_at,last_reinforced_at) SELECT min(id),max(id),'related',0.25,1,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),strftime('%Y-%m-%dT%H:%M:%f+00:00','now') $ends ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET weight=min(1.0,weight+0.25),evidence_count=evidence_count+1,last_reinforced_at=excluded.last_reinforced_at",input) && scalar(db,"SELECT changes()") == 1
+}
+
+fn storage_uuid() -> str {
+    "lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(random()&3),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))"
+}
+
+// Default semantic trusted-write projection. No automatic admission or approval.
+fn decision_tx(db: u64, uid: str, text: str, duplicate: bool, document: bool) -> bool needs { SQLite } {
+    candidate_decision(db,uid,text,duplicate,document,"{}")
+}
+
+fn candidate_decision(db: u64, uid: str, text: str, duplicate: bool, contextual: bool, args: str) -> bool needs { SQLite } {
+    let tokens = try { query_words(text,false)? } catch { std.Malformed { .. } => return false }
+    let flags: Vec<str> = []
+    if tokens.len() < 5 { flags.push("low_information_density") }
+    if !contextual { flags.push("inferred_without_source_context") }
+    if duplicate { flags.push("duplicate_candidate") }
+    let values: Vec<str> = [uid.clone(),std.json.encode(flags),args.clone()]
+    let decision = if duplicate { "'updated','exact candidate in the same context updated the existing memory',id" } else { "'created','candidate is sufficiently reusable and independently understandable',NULL" }
+    let sql = "INSERT INTO memory_write_decisions(decision_id,candidate_hash,kind,source_type,context_mode,reusable_score,durability,quality_flags_json,independently_understandable,decision,reason,duplicate_memory_id,memory_id,created_at) "
+    sql.push("SELECT ${storage_uuid()},content_hash,k,source_type,context_mode,round(0.34*(CASE k WHEN 'identity' THEN 0.92 WHEN 'preference' THEN 0.88 WHEN 'procedure' THEN 0.84 WHEN 'prospective' THEN 0.80 WHEN 'decision' THEN 0.74 WHEN 'semantic' THEN 0.64 WHEN 'operational' THEN 0.54 WHEN 'episode' THEN 0.38 WHEN 'schema' THEN 0.86 ELSE 0.58 END)+0.24*coalesce(a->>'importance',CASE source_type WHEN 'mcp' THEN 0.6 WHEN 'cli' THEN 0.5 ELSE importance END)+0.18*CASE WHEN source_type='mcp' AND a->>'source'='user' THEN 0.85 ELSE confidence END+0.12*uniqueness+0.12*(1-volatility),6),CASE WHEN k='episode' OR volatility>=0.7 THEN 'temporary' ELSE 'durable' END,json_extract(?1,'$$[1]'),1,$decision,id,updated_at FROM (SELECT *,coalesce((?1->>2)->>'kind',kind) k,?1->>2 a FROM memories WHERE id=json_extract(?1,'$$[0]'))")
+    write_step(db,sql,std.json.encode(values)) && scalar(db,"SELECT changes()") == 1
+}
+
+fn present_tx(db: u64, uid: str, document: bool) -> bool needs { SQLite } {
+    let sql = "INSERT INTO memory_presentations(memory_id,display_title,display_summary,applies_when,retention_reason,readability_flags_json,presentation_method,presentation_version,source_digest,created_at,updated_at) SELECT id,"
+    if document {
+        sql.push("object_value,'Document section from the vault note “'||object_value||'”. Stored as raw evidence, not as a memory statement.','Applies everywhere','Imported from your documents and retained as searchable raw reference evidence.','[]',")
+    } else {
+        sql.push("substr(content,1,min(100,coalesce(nullif(instr(content,'. '),0),length(content)))),substr(content,1,360),coalesce('Applies when project: '||json_extract(scope_json,'$$.project'),'Applies everywhere'),")
+        sql.push("'Inferred without confirmed supporting evidence. It stays labeled as an unconfirmed claim until you review it or evidence links are added.',json_array('missing_source_context','unconfirmed_claim'),")
+    }
+    sql.push("'deterministic_presentation','presentation_v2',content_hash,created_at,updated_at FROM memories WHERE id=?1 ON CONFLICT(memory_id) DO UPDATE SET display_title=excluded.display_title,display_summary=excluded.display_summary,source_digest=excluded.source_digest,updated_at=excluded.updated_at")
+    write_step(db,sql,uid) && scalar(db,"SELECT changes()") == 1
+}
+
+fn change_tx(db: u64, op: str, uid: str, payload: str, grant: str) -> bool needs { SQLite, CueRegex } {
+    if !safe_field(uid) || uid.len() > 128 { return false }
+    let holds = scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'")
+    if holds < 0 { return false }
+    let fence = if holds == 0 { "" } else { " AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)" }
+    if op == "outcome" { return outcome_tx(db,uid,payload) }
+    if op == "vault-note" { return document_tx(db,uid,payload,fence) }
+    if op == "archive" || op == "restore" { return payload == "manual" && state_tx(db,uid,op,fence) }
+    if op == "link" { return link_tx(db,uid,payload,fence) }
+    let text = compact_query(payload)
+    if !safe_field(text) || text.len() > 8192 { return false }
+    let hash = body_hash(text,false)
+    if hash.is_empty() { return false }
+    let now = "strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    let project = ""
+    if op == "remember-project" {
+        let parts = uid.split(":")
+        if parts.len() != 2 || !safe_field(parts[0]) || !safe_field(parts[1]) || body_hash(uid,false).is_empty() { return false }
+        project = parts[0].clone()
+    }
+    let fields: Vec<str> = [uid.clone(),text,hash,project]
+    let input = std.json.encode(fields)
+    let id = "json_extract(?1,'$$[0]')"
+    let content = "json_extract(?1,'$$[1]')"
+    let key = "json_extract(?1,'$$[2]')"
+    let scope = if op == "remember-project" { "json_object('project',json_extract(?1,'$$[3]'))" } else { "'{}'" }
+    if op == "remember" || op == "remember-project" {
+        let matching = "source_type='blood_local' AND state IN ('active','cold') AND content_hash=$key AND scope_json=$scope AND context_mode='standalone' AND preconditions_json='{}' AND applicable_systems_json='[]' AND applicable_versions_json='[]' AND EXISTS(SELECT 1 FROM memory_recall_memberships m JOIN memory_recall_sets s USING(recall_set_id) WHERE m.memory_id=memories.id AND m.eligibility='primary' AND m.revoked_at IS NULL AND s.status='active')"
+        let existing = select_rows(db,"SELECT json_quote(id) FROM memories WHERE $matching ORDER BY created_at LIMIT 1",input,true)
+        if existing != "[]" {
+            let ids = try { std.json.decode<Vec<str>>(existing)? } catch { std.json.Bad { .. } => return false }
+            if ids.len() != 1 || (grant != "technical" && uid != ids[0]) { return false }
+            return write_step(db,"UPDATE memories SET duplicate_count=duplicate_count+1,updated_at=$now WHERE id=?1$fence",ids[0]) && scalar(db,"SELECT changes()") == 1 && decision_tx(db,ids[0],fields[1],true,false)
+        }
+        // Legacy erasure may leave non-FK search rows. Never attach them to a new body.
+        let clean = "NOT EXISTS(SELECT 1 FROM memory_fts WHERE memory_id=$id) AND NOT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id=$id)"
+        let create = "INSERT INTO memories(id,content,content_hash,source_type,created_at,updated_at,observed_at,confidence,currentness_confidence,metadata_completeness,record_role,role_method,role_version,scope_json) SELECT $id,$content,$key,'blood_local',$now,$now,$now,0.65,0.75,0.7,'claim','role_classifier','role_classifier_v1',$scope WHERE $clean"
+        if !write_step(db,create,input) || scalar(db,"SELECT changes()") != 1 { return false }
+        if !write_step(db,"UPDATE memory_recall_memberships SET reason='Approved for ordinary recall in the active set.' WHERE memory_id=?1 AND eligibility='primary' AND revoked_at IS NULL",uid) || scalar(db,"SELECT changes()") != 1 { return false }
+        if !write_step(db,"INSERT INTO memory_context_terms VALUES(?1,'mode','','standalone')",uid) { return false }
+        if op == "remember-project" && !write_step(db,"INSERT INTO memory_context_terms VALUES($id,'scope','project',lower(json_extract(?1,'$$[3]')))",input) { return false }
+        if !decision_tx(db,uid,fields[1],false,false) || !version_tx(db,uid,"created",true) { return false }
+    } else if op == "correct" {
+        let allowed = "id=$id AND source_type='blood_local' AND state='active' AND approval_state='unreviewed' AND (protected=0 OR correction_count>0) AND pinned=0$fence"
+        if !write_step(db,"UPDATE memories SET content=$content,content_hash=$key,confidence=max(0.55,confidence),correction_count=correction_count+1,protected=1,updated_at=$now WHERE $allowed",input) || scalar(db,"SELECT changes()") != 1 { return false }
+        if !version_tx(db,uid,"corrected",false) || !dirty_tx(db,uid,"evidence corrected: corrected") { return false }
+        if !write_step(db,"INSERT INTO access_log(memory_id,event,query,created_at) SELECT id,'corrected','corrected',updated_at FROM memories WHERE id=?1",uid) { return false }
+        let event = "INSERT INTO reconsolidation_events(event_id,memory_id,prior_version_id,new_version_id,trigger_access_at,corrected_at,status) SELECT ${storage_uuid()},id,(SELECT version_id FROM memory_versions WHERE memory_id=?1 ORDER BY version_id DESC LIMIT 1 OFFSET 1),(SELECT max(version_id) FROM memory_versions WHERE memory_id=?1),coalesce(last_used_at,last_retrieved_at),updated_at,'pending' FROM memories WHERE id=?1"
+        if !write_step(db,event,uid) { return false }
+        if !write_step(db,"DELETE FROM memory_embeddings WHERE memory_id=?1",uid) || !write_step(db,"DELETE FROM memory_fts WHERE memory_id=?1",uid) { return false }
+    } else { return false }
+    write_step(db,"INSERT INTO memory_fts(memory_id,content) VALUES($id,$content)",input) && reindex_features(db,uid,fields[1]) && present_tx(db,uid,false)
+}
+
+// Batch entries are [operation,id,value]. Preflight the decoded text before
+// opening a transaction, including JSON escapes; no mixed-consent batches.
+priv fn batch_gate(events: Vec<Vec<str>>) -> str needs { CueRegex } {
+    if events.len() == 0 || events.len() > 128 { return "error" }
+    let allowed: Vec<str> = ["remember","remember-project","correct","archive","restore","link"]
+    let invalid = false
+    for event in events {
+        for part in event { if credential(part) { return "refuse" } }
+        if event.len() != 3 || !allowed.contains(event[0]) || protected_class(event[2]) != "technical" { invalid = true }
+    }
+    if invalid { "error" } else { "allow" }
+}
+
+priv fn batch_tx(db: u64, events: Vec<Vec<str>>) -> bool needs { SQLite, CueRegex } {
+    for event in events {
+        if !exec_sql(db,"SAVEPOINT cortex_record") { return false }
+        if !change_tx(db,event[0],event[1],event[2],"technical") {
+            let _ = exec_sql(db,"ROLLBACK TO cortex_record; RELEASE cortex_record")
+            return false
+        }
+        if !exec_sql(db,"RELEASE cortex_record") { return false }
+    }
+    exec_sql(db,"COMMIT")
+}
+
+fn write_db(path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    let reject = refused_write("",uid,payload)
+    let events: Vec<Vec<str>> = []
+    if !reject && op == "batch" {
+        if uid != "atomic" || grant != "technical" || payload.len() > 65536 { return "ERROR\n" }
+        events = try { std.json.decode<Vec<Vec<str>>>(payload)? } catch { std.json.Bad { .. } => return "ERROR\n" }
+        let verdict = batch_gate(events)
+        if verdict == "error" { return "ERROR\n" }
+        reject = verdict == "refuse"
+    } else if !reject {
+        let required = protected_class(payload)
+        if required == "deny" || required != grant { return "ERROR\n" }
+    }
+    if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() { return "ERROR\n" }
+    let handle: Vec<u64> = [0]
+    let buf = terminated(path)
+    let rc = SQLite.open(buf.view_of(),mut handle.view_of_mut(),DB_WRITE,0)
+    let db = handle[0]
+    if db == 0 { return "ERROR\n" }
+    let result = "ERROR\n"
+    if rc == 0 && exec_sql(db,"PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE") && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if reject {
+            if refusal_tx(db) { result = "REFUSED\n" }
+        } else if op == "workflow" && grant == "technical" {
+            result = workflow_tx(db,uid,payload)
+        } else if op == "batch" {
+            if batch_tx(db,events) { result = "OK\n" }
+        } else if op == "stage" || op == "review" {
+            if grant == "technical" && proposal_tx(db,op,uid,payload) && exec_sql(db,"COMMIT") { result = "OK\n" }
+        } else if grant == "technical" || op == "remember" || op == "correct" {
+            if grant != "technical" {
+                let hash = body_hash(payload,true)
+                if hash.len() != 16 || !exec_sql(db,"CREATE TABLE IF NOT EXISTS consent_decisions(content_hash TEXT PRIMARY KEY,verdict TEXT NOT NULL,class TEXT NOT NULL,reason TEXT NOT NULL,decided_at TEXT NOT NULL,memory_id TEXT)") || !write_step(db,"INSERT INTO consent_decisions VALUES('$hash','store','$grant','$grant content is stored because consent was granted for it',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),?1) ON CONFLICT(content_hash) DO UPDATE SET verdict=excluded.verdict,class=excluded.class,reason=excluded.reason,decided_at=excluded.decided_at,memory_id=excluded.memory_id",uid) {
+                    SQLite.close(db)
+                    return "ERROR\n"
+                }
+            }
+            if change_tx(db,op,uid,payload,grant) && exec_sql(db,"COMMIT") { result = "OK\n" }
+        }
+    }
+    if SQLite.close(db) != 0 { return "ERROR\n" }
+    result
+}

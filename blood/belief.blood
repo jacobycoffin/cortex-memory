@@ -1,0 +1,36 @@
+namespace cortex
+
+// Trust authority and the stored-confidence ceiling are different reference
+// tables. Neither is the retrieval prior. Never rewrite confidence on reads.
+fn belief_query() -> str {
+    let sql = "WITH evidence(n) AS (SELECT coalesce(sum(evidence_count),0) FROM edges WHERE src_id=?1 OR dst_id=?1), "
+    sql.push("parts AS (SELECT m.*,CASE upper(source_category) WHEN 'USER_EXPLICIT' THEN 1.0 WHEN 'OPERATOR_APPROVED' THEN 0.95 WHEN 'TOOL_VERIFIED' THEN 0.9 WHEN 'AUTOMATIC_APPROVED' THEN 0.7 WHEN 'REFLECTION' THEN 0.6 WHEN 'AGENT_INFERENCE' THEN 0.55 WHEN 'DOCUMENT_EXTRACTED' THEN 0.5 ELSE CASE WHEN lower(source_type) IN ('user_turn','builtin_memory') THEN 1.0 WHEN lower(source_type) IN ('tool_execution','explicit_tool') THEN 0.9 WHEN lower(source_type) IN ('assistant_turn','agent_tool_proposal') THEN 0.55 ELSE 0.5 END END AS authority,CASE upper(trim(source_category)) WHEN 'USER_CORRECTION' THEN 0.97 WHEN 'TOOL_VERIFIED' THEN 0.95 WHEN 'USER_EXPLICIT' THEN 0.92 WHEN 'USER_STATED' THEN 0.88 WHEN 'USER_IMPLICIT' THEN 0.74 WHEN 'DOCUMENT_EXTRACTED' THEN 0.8 WHEN 'OPERATOR_APPROVED' THEN 0.78 WHEN 'AUTOMATIC_APPROVED' THEN 0.7 WHEN 'REFLECTION' THEN 0.62 WHEN 'AGENT_INFERENCE' THEN 0.55 WHEN 'AGENT_PROPOSED' THEN 0.5 WHEN 'DOCUMENT_IMPORT' THEN 0.6 WHEN 'WEB_CLAIM' THEN 0.45 WHEN 'UNKNOWN' THEN 0.5 ELSE CASE lower(trim(source_type)) WHEN 'user_turn' THEN 0.92 WHEN 'agent_tool_proposal' THEN 0.5 WHEN 'harness_proposal' THEN 0.5 WHEN 'document_import' THEN 0.6 WHEN 'web_fetch' THEN 0.45 WHEN 'tool_output' THEN 0.9 ELSE 0.5 END END AS ceiling, ")
+    sql.push("min(1.0,n/4.0) AS ev,min(1.0,max(0,used_count)/10.0) AS uses,min(1.0,max(0,confirmed_count)/3.0) AS confirmations, ")
+    sql.push("max(0,confirmed_count)+max(0,validated_count)+max(0,helpful_count) AS supports, ")
+    sql.push("max(0,julianday('now')-max(coalesce(julianday(last_helpful_at),0),coalesce(julianday(last_used_at),0),coalesce(julianday(observed_at),0),coalesce(julianday(updated_at),0),coalesce(julianday(created_at),0))) AS age FROM memories m,evidence WHERE id=?1), ")
+    sql.push("scored AS (SELECT *,max(0.0,min(1.0,0.30*confidence+0.15*currentness_confidence+0.25*ev+0.15*uses+0.15*confirmations-0.25*min(1.0,harmful_count/2.0)+0.10*(correction_count<>0))) AS composite FROM parts) ")
+    sql.push("SELECT json_object('memory_id',id,'score',min(composite,authority),'authority',authority,'capped',json(CASE WHEN composite>authority THEN 'true' ELSE 'false' END), ")
+    sql.push("'source_ceiling',ceiling,'weighted_confidence',round(min(ceiling,max(0.0,confidence)),4),'corroboration',supports,'stability',min(1.0,ln(1.0+supports)/ln(6.0))*(CASE WHEN supports<2 THEN 0.5 ELSE 1.0 END)*pow(0.5,age/180.0), ")
+    sql.push("'parts',json_object('confidence',round(confidence,3),'currentness',round(currentness_confidence,3),'evidence',round(ev,3),'use',round(uses,3),'confirmations',round(confirmations,3),'_weights',json_object('confidence',0.3,'currentness',0.15,'evidence',0.25,'use',0.15,'confirmations',0.15))) FROM scored")
+    sql
+}
+
+fn outcome_query(exists: bool) -> str {
+    let sql = "WITH history AS ("
+    if exists { sql.push("SELECT outcome,created_at FROM memory_outcomes WHERE memory_id=?1") }
+    else { sql.push("SELECT '' AS outcome,'' AS created_at WHERE 0") }
+    sql.push("), totals AS (SELECT count(*) FILTER(WHERE outcome='success') AS s,count(*) FILTER(WHERE outcome='failure') AS f,count(*) FILTER(WHERE outcome NOT IN ('success','failure')) AS n FROM history), ")
+    sql.push("ratio AS (SELECT *,coalesce(1.0*s/(s+f),0.0) AS share FROM totals) SELECT json_object('memory_id',?1,'successes',s,'failures',f,'neutral',n,'judged',s+f,'success_share',round(share,4), ")
+    sql.push("'harmful',json(CASE WHEN s+f>=3 AND share<0.5 THEN 'true' ELSE 'false' END),'helpful',json(CASE WHEN s+f>=3 AND share>=0.75 THEN 'true' ELSE 'false' END), ")
+    sql.push("'trust',CASE WHEN s+f=0 THEN 1.0 ELSE round(0.9+0.2*share,4) END,'last_outcome',coalesce((SELECT outcome FROM history ORDER BY created_at DESC,outcome LIMIT 1),'')) FROM ratio")
+    sql
+}
+
+fn outcome_tx(db: u64, uid: str, arg: str) -> bool needs { SQLite, CueRegex } {
+    let parts = arg.split(":")
+    if parts.len() != 2 || cue(parts[0],r#"^[a-z0-9_-]{1,80}$"#) != 1 { return false }
+    if parts[1] != "success" && parts[1] != "failure" && parts[1] != "neutral" { return false }
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS memory_outcomes(memory_id TEXT NOT NULL,task_ref TEXT NOT NULL,outcome TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,PRIMARY KEY(memory_id,task_ref)); CREATE INDEX IF NOT EXISTS memory_outcomes_memory_idx ON memory_outcomes(memory_id)") { return false }
+    let sql = "INSERT INTO memory_outcomes(memory_id,task_ref,outcome,created_at) SELECT id,'${parts[0]}','${parts[1]}',strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM memories WHERE id=?1 ON CONFLICT(memory_id,task_ref) DO UPDATE SET outcome=excluded.outcome,detail='',created_at=excluded.created_at"
+    write_step(db,sql,uid) && scalar(db,"SELECT changes()") == 1
+}

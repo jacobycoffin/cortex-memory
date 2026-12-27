@@ -1,0 +1,103 @@
+namespace cortex
+
+// Offline only; matching an explicit marker is not proof of influence.
+fn receipt_preview(text:str) -> str needs { CueRegex } {
+    if credential(text) || protected_class(text)!="technical" { return "" }
+    let item=r#"(M:[0-9a-f]{8}|\[M:[0-9a-f]{8}\]\(https?://[^[:space:])]+\))"#
+    let rule="^[[:blank:]]*Cortex memory:[[:blank:]]*$item([[:blank:]]*,[[:blank:]]*$item){0,2}[[:blank:]]*$$"
+    let trace=r#"^[[:blank:]]*Cortex recall:[[:blank:]]*([0-9]{1,3} memor(y|ies) recalled|\[[0-9]{1,3} memor(y|ies) recalled · View trace\]\(https?://[^[:space:])]+\))[[:blank:]]*$"#
+    let stripped=""
+    let count:u64=0
+    let refs:Vec<str>=[]
+    let receipt:Vec<str>=[]
+    let lines=text.split("\n")
+    for i in 0..lines.len() {
+        let line=lines[i]
+        let legacy=cue(line,rule)>0
+        if legacy { count+=1 }
+        let spans=spans_for(line,r#"(\bM:)([a-f0-9]{8})\b"#)
+        for j in 0..(spans.len()/2) {
+            let id=lower_ascii(cut_text(line,spans[2*j],spans[2*j+1]))
+            if !refs.contains(id) { refs.push(id.clone()) }
+            if legacy { receipt.push(id.clone()) }
+        }
+        if i>0 { stripped.push("\n") }
+        if !legacy && cue(line,trace)==0 { stripped.push(line) }
+    }
+    if count!=1 { receipt=[] }
+    let end=stripped.len()
+    while end>0 && (stripped.byte(end-1)==32 || (stripped.byte(end-1)>=9 && stripped.byte(end-1)<=13)) { end-=1 }
+    let body=cut_text(stripped,0,end)
+    if credential(body) || protected_class(body)!="technical" { return "" }
+    "[{\"references\":${std.json.encode(refs)},\"receipt\":${std.json.encode(receipt)},\"stripped\":${std.json.encode(body)}}]"
+}
+
+priv fn citation_words(text:str) -> Vec<str> needs { CueRegex } {
+    let spans=spans_for(text,r#"()([a-z0-9]+)"#)
+    let words:Vec<str>=[]
+    for i in 0..(spans.len()/2) { words.push(lower_ascii(cut_text(text,spans[2*i],spans[2*i+1]))) }
+    words
+}
+
+fn citation_detect(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let fields=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if fields.is_empty() || fields.len()>65 || credential(fields[0]) || protected_class(fields[0])!="technical" { return "" }
+    let ids:Vec<str>=[]
+    for i in 1..fields.len() {
+        if cue(fields[i],r#"^[0-9a-f-]{8,64}$"#)!=1 || ids.contains(fields[i]) { return "" }
+        ids.push(fields[i].clone())
+    }
+    let sql="SELECT json_quote(m.content) FROM json_each(?1) j JOIN memories m ON m.id=j.value WHERE ${provider_fence()} ORDER BY j.key"
+    let raw=select_rows(db,sql,std.json.encode(ids),true)
+    let rows=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if rows.len()!=ids.len() { return "" }
+    let reply=fields[0]
+    let spans=spans_for(reply,r#"()([\[<][^][<>]*[]>])"#)
+    let declared:Vec<str>=[]
+    for i in 0..(spans.len()/2) {
+        let marker=cut_text(reply,spans[2*i]+1,spans[2*i+1]-1).trim()
+        if marker.starts_with("m:") { marker=cut_text(marker,2,marker.len()) }
+        else if marker.starts_with("memory") {
+            let k:u64=6
+            while k<marker.len() && (marker.byte(k)==58 || marker.byte(k)==32 || marker.byte(k)==9) { k+=1 }
+            if k==6 { continue }
+            marker=cut_text(marker,k,marker.len())
+        }
+        if cue(marker,r#"^[0-9a-f-]{8,64}$"#)!=1 { continue }
+        let found=false
+        for id in ids.view_of() {
+            if id.starts_with(marker) {
+                if found { return "" }
+                found=true; declared.push(id.clone())
+            }
+        }
+    }
+    let words=citation_words(reply)
+    let phrases=" "
+    for word in words { phrases.push("$word ") }
+    let cited="["
+    let count:u64=0
+    let summary=""
+    for i in 0..rows.len() {
+        if rows[i].len()>8192 || credential(rows[i]) || protected_class(rows[i])!="technical" { return "" }
+        let method="marker"
+        if !declared.contains(ids[i]) {
+            let body=citation_words(rows[i])
+            let matched=false
+            for j in 4..body.len() {
+                if phrases.contains(" ${body[j-4]} ${body[j-3]} ${body[j-2]} ${body[j-1]} ${body[j]} ") { matched=true; break }
+            }
+            if !matched { continue }
+            method="phrase"
+        }
+        if count>0 { cited.push(",") }
+        cited.push("[${std.json.encode(ids[i])},\"$method\"]")
+        if count<5 {
+            if count>0 { summary.push(", ") }
+            summary.push("${cut_text(ids[i],0,8)} ($method)")
+        }
+        count+=1
+    }
+    let sentence=if count==0 { "nothing cited out of ${ids.len()} candidate(s)" } else { "$count cited out of ${ids.len()}: $summary" }
+    "[{\"considered\":${ids.len()},\"cited\":$cited],\"sentence\":${std.json.encode(sentence)}}]"
+}

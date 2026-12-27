@@ -1,0 +1,67 @@
+namespace cortex
+
+// Aggregate metadata and evidence drift. These diagnostics are never authority
+// to revalidate an inference, rewrite a source or promote a proposal.
+fn derived_summary(db:u64,summary:bool) -> str needs { SQLite } {
+    let present=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='derived_snapshots'")
+    if present<0 { return "" }
+    let snapshots=if present==1 { "SELECT derived_id,source_id,content_hash FROM derived_snapshots" } else { "SELECT NULL derived_id,NULL source_id,NULL content_hash WHERE 0" }
+    let roots=if summary { "SELECT id FROM memories WHERE record_role='summary' AND state<>'superseded' ORDER BY created_at DESC LIMIT 500" } else { "SELECT DISTINCT m.id FROM memories m JOIN memory_dependencies d ON d.memory_id=m.id AND d.relation='derived_from' AND d.active=1 WHERE m.state NOT IN ('tombstoned','deleted') LIMIT 500" }
+    let sql="WITH roots AS ($roots), snapshots AS ($snapshots), "
+    sql.push(r#"sources AS (SELECT DISTINCT r.id,d.evidence_id source FROM roots r JOIN memory_dependencies d ON d.memory_id=r.id AND d.active=1 AND d.relation='derived_from'),
+        detail AS (SELECT s.id,s.source,m.state,m.content_hash current_hash,p.content_hash past,
+            EXISTS(SELECT 1 FROM memories winner WHERE winner.supersedes_id=s.source) replaced
+            FROM sources s LEFT JOIN memories m ON m.id=s.source LEFT JOIN snapshots p ON p.derived_id=s.id AND p.source_id=s.source),
+        problems(id,short,reason) AS (
+            SELECT id,'','source ' FROM detail WHERE state IS NULL
+            UNION SELECT id,substr(source,1,8),'source '||state FROM detail WHERE state IN ('tombstoned','deleted','suppressed')
+            UNION SELECT id,substr(source,1,8),'source was replaced' FROM detail WHERE replaced AND state IS NOT NULL
+            UNION SELECT id,substr(source,1,8),'source changed since the derivation' FROM detail WHERE state IS NOT NULL AND past IS NOT NULL AND past!=coalesce(current_hash,'')
+            UNION SELECT id,'','no snapshot of the sources' FROM sources WHERE NOT EXISTS(SELECT 1 FROM snapshots p WHERE p.derived_id=sources.id)),
+        counts AS (SELECT (SELECT count(*) FROM roots) n,count(DISTINCT id) dirty FROM problems) "#)
+    if summary {
+        sql.push("SELECT json_object('summaries',n,'stale',dirty,'note','a summary is a new node; its members are never rewritten') FROM counts")
+    } else {
+        sql.push("SELECT json_object('derived',n,'dirty',dirty,'clean',n-dirty,'reasons',(SELECT json_group_object(reason,freq) FROM (SELECT reason,count(*) freq FROM problems GROUP BY reason)),'note','a derived fact is dirty, never silently stale: it is revalidated or retracted') FROM counts")
+    }
+    select_rows(db,sql,"",false)
+}
+
+fn metadata_summary(db:u64) -> str needs { SQLite } {
+    let features=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_features'")==0 { 0 } else { scalar(db,"SELECT count(*) FROM memory_features") }
+    if features<0 { return "" }
+    select_rows(db,"SELECT json_object('memories',count(*),'derived_rows',$features,'derived_fields',json_array('features','keywords','tags','tokens','normalized_content','fts_row'),'authoritative_fields',json_array('content','confidence','kind','source_type','source_category','created_at','observed_at','supersedes_id','entities_json')) FROM memories WHERE state NOT IN ('tombstoned','deleted')","",false)
+}
+
+fn metadata_changes(db:u64,arg:str) -> str needs { SQLite } {
+    let sql=r#"WITH fields AS (SELECT key,value FROM json_each(json_array('content','confidence','kind','source_type','source_category','created_at','observed_at','supersedes_id','entities_json')))
+        SELECT json_quote(value) FROM fields WHERE coalesce(cast(json_extract(?1,'$[0].'||value) AS TEXT),'')!=coalesce(cast(json_extract(?1,'$[1].'||value) AS TEXT),'') ORDER BY key"#
+    if select_rows(db,"SELECT json_array_length(?1)=2 AND json_type(?1,'$[0]')='object' AND json_type(?1,'$[1]')='object'",arg,true)!="[1]" { return "" }
+    select_rows(db,sql,arg,true)
+}
+
+fn summary_drift(db:u64,arg:str) -> str needs { SQLite } fails { std.Malformed } {
+    let cap=std.num.parse_u64(arg) ?? return ""
+    let limit=std.num.min(500,std.num.max(1,cap))
+    let sql="WITH chosen AS (SELECT candidate_id,row_number() OVER (ORDER BY created_at DESC) idx FROM summary_candidates WHERE status='proposed' ORDER BY created_at DESC LIMIT $limit) SELECT json_array(cast(idx AS TEXT),CASE WHEN s.memory_id IS NULL THEN 'empty' WHEN m.state IN ('active','cold') THEN 'compare' ELSE 'retired' END,coalesce(s.excerpt,''),coalesce(substr(m.content,1,65537),'')) FROM chosen c LEFT JOIN summary_candidate_sources s USING(candidate_id) LEFT JOIN memories m ON m.id=s.memory_id ORDER BY idx"
+    let raw=select_rows(db,sql,"",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let seen:Vec<str>=[]
+    let stale:Vec<str>=[]
+    let skipped:u64=0
+    let retired:u64=0
+    let changed:u64=0
+    for row in rows {
+        if row.len()!=4 || row[3].len()>65536 { return "" }
+        if !seen.contains(row[0]) { seen.push(row[0].clone()) }
+        if row[1]=="empty" { skipped+=1; continue }
+        if row[1]=="retired" { retired+=1 }
+        else {
+            let excerpt=clip_chars(compact_query(row[3]),320)?
+            if excerpt==row[2] { continue }
+            changed+=1
+        }
+        if !stale.contains(row[0]) { stale.push(row[0].clone()) }
+    }
+    "[{\"considered\":${seen.len()},\"stale\":${stale.len()},\"current\":${seen.len()-stale.len()-skipped},\"uncited\":$skipped,\"retired\":$retired,\"changed\":$changed}]"
+}

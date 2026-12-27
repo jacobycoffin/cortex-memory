@@ -1,0 +1,40 @@
+namespace cortex
+
+// The shadow ledger records a raw threshold comparison. It does not apply
+// should_abstain's protective guards and cannot be used to change selection.
+fn shadow_summary(db:u64,arg:str) -> str needs { SQLite } {
+    let days=std.num.parse_u64(arg) ?? 36501
+    if days>36500 { return "" }
+    let present=scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='abstention_ledger'")
+    if present==0 { return r#"[{"turns":0,"would_abstain":0,"abstained":0,"would_abstain_then_used":0,"would_abstain_precision":0.0,"min_threshold":null,"max_threshold":null}]"# }
+    let sql="WITH recent AS (SELECT * FROM abstention_ledger WHERE created_at>=datetime('now','-$days days')), "
+    sql.push(r#"totals AS (SELECT count(*) n,count(*) FILTER(WHERE would_abstain) w,count(*) FILTER(WHERE abstained) a,
+        count(*) FILTER(WHERE would_abstain AND EXISTS(SELECT 1 FROM access_log x WHERE x.memory_id=l.top_memory_id AND x.event='used' AND x.created_at>=l.created_at)) lost,
+        min(threshold) lo,max(threshold) hi FROM recent l)
+        SELECT json_object('turns',n,'would_abstain',w,'abstained',a,'would_abstain_then_used',lost,
+        'would_abstain_precision',coalesce(round(1.0-1.0*lost/w,4),0.0),'min_threshold',lo,'max_threshold',hi)
+        FROM totals WHERE n=0 OR (typeof(lo) IN ('real','integer') AND typeof(hi) IN ('real','integer') AND lo>=0 AND hi<=1)"#)
+    let result=select_rows(db,sql,"",false)
+    if result=="[]" { return "" }
+    result
+}
+
+@derive(std.Json)
+struct ShadowTop { count:u64, minimum:i32, enabled:bool, threshold:f64, score:f64, pinned:bool, use_boost:f64, stability:f64, negative_cue:i32 }
+
+// Guard names are stable categories; the explanatory floats are not rendered.
+fn shadow_guard(arg:str) -> str {
+    let x=try { std.json.decode<ShadowTop>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if !x.score.is_finite() || !x.threshold.is_finite() || !x.use_boost.is_finite() || !x.stability.is_finite() { return "" }
+    let guard=if !x.enabled { "disabled" }
+        else if x.threshold<=0.05 { "low_threshold" }
+        else if x.count==0 { "empty" }
+        else if x.minimum>1 && x.count<x.minimum.to_u64() { "insufficient" }
+        else if x.pinned { "pinned" }
+        else if x.use_boost>0.0 { "used" }
+        else if x.stability>0.0 { "corroborated" }
+        else if x.negative_cue>0 { "demoted" }
+        else if x.score<x.threshold { "below" }
+        else { "above_or_equal" }
+    "[{\"guard\":\"$guard\",\"abstain\":${std.json.encode(guard=="below")}}]"
+}

@@ -1,0 +1,370 @@
+namespace cortex
+
+fn pending_rows(db: u64, prefix: str, limit: u64) -> str needs { SQLite } {
+    select_rows(db,"SELECT json_object('proposal_id',proposal_id,'kind',kind,'source',source_category,'content',content,'seen',recurrence_count,'last_seen_at',last_seen_at) FROM memory_creation_proposals WHERE status='pending' AND instr(proposal_id,?1)=1 ORDER BY last_seen_at,rowid LIMIT $limit",prefix,true)
+}
+
+fn review_one(path: str, prefix: str, action: str, preview: str) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    review_decide(path,[prefix.clone()],action,preview,"","",0)
+}
+
+// The hold ledger addresses memory IDs, not pending proposals. Do not
+// infer a safe mapping for a batch when there are outstanding holds.
+priv fn review_clear(db:u64) -> bool needs { SQLite } {
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
+    exists==0 || (exists==1 && scalar(db,"SELECT count(*) FROM legal_holds WHERE released_at IS NULL")==0)
+}
+
+priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str,confirmation:str,cap:u64) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    if !note.is_empty() && (!safe_field(note) || note.len()>1000 || credential(note)) { return "" }
+    if prefixes.is_empty() || prefixes.len()>1000 || (!preview.is_empty() && prefixes.len()!=1) { return "" }
+    if action!="remember" && action!="reject" { return "" }
+    for prefix in prefixes { if prefix.is_empty() || !safe_field(prefix) || credential(prefix) { return "" } }
+    let batch=!confirmation.is_empty()
+    if batch && (prefixes.len()>cap || action!="remember") { return "" }
+    if !batch && action=="remember" && prefixes.len()>1 { return "" }
+    let showing=confirmation=="preview"
+    let db = surface_open(path,!showing)
+    if db == 0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,if showing { "BEGIN" } else { "BEGIN IMMEDIATE" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    // Resolve all prefixes before changing any status. An ambiguous prefix must
+    // never become unique just because an earlier argument consumed its rival.
+    let targets:Vec<str>=[]
+    for prefix in prefixes {
+        if batch {
+            if cue(prefix,r#"^[a-z0-9_-]{1,80}$"#)!=1 || targets.contains(prefix) { return "" }
+            targets.push(prefix.clone()); continue
+        }
+        let rows=pending_rows(db,prefix,2)
+        if rows.is_empty() || (!preview.is_empty() && hex_digest(std.bytes.of_str("$action:$rows"),64)!=preview) { return "" }
+        let raw=select_rows(db,"SELECT json_quote(value->>'proposal_id') FROM json_each(?1)",rows,true)
+        let ids=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+        if ids.len()!=1 || targets.contains(ids[0]) { return "" }
+        targets.push(ids[0].clone())
+    }
+    // A preview binds full IDs in display order, not a query to be rerun.
+    // Compare under the same write lock that claims and audits the proposals.
+    let snapshots:Vec<str>=[]
+    let fields="json_array(proposal_id,content,kind,source_category,candidate_json,candidate_hash,proposal_key,first_seen_at,last_seen_at,recurrence_count,positive_feedback_count,strong_feedback_count,last_feedback_at,assessment_json,storage_policy)"
+    let eligible="source_type='conversation' AND source_ref IS NULL AND session_id IS NULL AND context_mode='standalone' AND quarantine_reason IS NULL AND redacted=0 AND kind='semantic' AND source_category='AGENT_INFERENCE' AND candidate_json=json_object('blood_local',1,'content',content,'kind','semantic') AND assessment_json='{}' AND storage_policy='automatic' AND review_started_at IS NULL"
+    if batch {
+        if !review_clear(db) { return "" }
+        for i in 0..targets.len() {
+            let row=select_rows(db,"SELECT $fields FROM memory_creation_proposals WHERE proposal_id=?1 AND $eligible AND status='pending' AND result_memory_id IS NULL AND review_id IS NULL AND actor IS NULL AND decision_action IS NULL AND decision_note IS NULL AND decided_at IS NULL",targets[i],true)
+            if row.is_empty() || row=="[]" { return "" }
+            let text=select_rows(db,"SELECT json_quote(content) FROM memory_creation_proposals WHERE proposal_id=?1",targets[i],true)
+            let items=try { std.json.decode<Vec<str>>(text)? } catch { std.json.Bad { .. } => return "" }
+            if items.len()!=1 || credential(items[0]) || protected_class(items[0])!="technical" || stage_reason(items[0])!="pending" { return "" }
+            snapshots.push(row)
+        }
+        let binding:Vec<str>=["review:approve:v1",path.clone(),note.clone(),"$cap",std.json.encode(snapshots)]
+        let digest=hex_digest(std.bytes.of_str(std.json.encode(binding)),64)
+        if digest.len()!=64 { return "" }
+        if showing {
+            return select_rows(db,"SELECT json_object('confirmation','$digest','proposals',json_group_array(json_object('proposal_id',value->>0,'content',value->>1,'kind',value->>2,'source',value->>3))) FROM (SELECT json_extract(value,'$$[0]') value FROM json_each(?1) ORDER BY key)",std.json.encode(snapshots),true)
+        }
+        if digest!=confirmation { return "" }
+    }
+    for target in targets {
+        if !proposal_tx(db,"review",target,action) { return "" }
+        if !note.is_empty() {
+            let fields:Vec<str>=[target.clone(),note.clone()]
+            let binding=std.json.encode(fields)
+            if !write_step(db,"UPDATE memory_creation_proposals SET decision_note=?1->>1 WHERE proposal_id=?1->>0",binding) || scalar(db,"SELECT changes()")!=1 { return "" }
+            if !write_step(db,"UPDATE operator_review_decisions SET reason_text=?1->>1 WHERE review_id=(SELECT review_id FROM memory_creation_proposals WHERE proposal_id=?1->>0)",binding) || scalar(db,"SELECT changes()")!=1 { return "" }
+        }
+    }
+    if batch {
+        if !review_clear(db) { return "" }
+        for i in 0..targets.len() {
+            let check=select_rows(db,"SELECT $fields FROM memory_creation_proposals p WHERE proposal_id=?1 AND $eligible AND EXISTS(SELECT 1 FROM memories m WHERE m.id=p.result_memory_id AND m.content=p.content AND m.approval_state='operator_approved' AND m.state='active' AND m.scope_json='{}')",targets[i],true)
+            if check!=snapshots[i] { return "" }
+        }
+    }
+    let sql="SELECT json_object('proposal_id',p.proposal_id,'action',p.decision_action,'memory_id',p.result_memory_id) FROM json_each(?1) j JOIN memory_creation_proposals p ON p.proposal_id=j.value JOIN operator_review_decisions d ON d.review_id=p.review_id AND d.proposal_id=p.proposal_id AND d.action=p.decision_action AND d.reversed_at IS NULL AND d.src_id IS p.result_memory_id WHERE p.decision_action='$action' AND ((p.status='remembered' AND p.result_memory_id IS NOT NULL AND d.action='remember') OR (p.status='rejected' AND p.result_memory_id IS NULL AND d.action='reject')) ORDER BY j.key"
+    let out=select_rows(db,sql,std.json.encode(targets),true)
+    if out.is_empty() || select_rows(db,"SELECT json_array_length(?1)",out,true)!="[${targets.len()}]" || !exec_sql(db,"COMMIT") { return "" }
+    out
+}
+
+// Python int accepts more digits than a machine word. Validate the entire
+// token, saturating only at the largest read window. Never use for writes.
+fn ledger_limit(raw:str) -> str {
+    let text=raw.trim()
+    let negative=text.starts_with("-")
+    let i:u64=if negative || text.starts_with("+") { 1 } else { 0 }
+    let digits:u64=0
+    let number:u64=0
+    let after_digit=false
+    while i<text.len() {
+        let c:u64=text.byte(i).to_u64()
+        if c==95 && after_digit { after_digit=false }
+        else if c>=48 && c<=57 {
+            digits+=1
+            if digits>4300 { return "" }
+            if number<50000 { number=number*10+(c-48) }
+            after_digit=true
+        } else { return "" }
+        i+=1
+    }
+    if !after_digit { return "" }
+    if negative || number==0 { return "1" }
+    if number>50000 { return "50000" }
+    "$number"
+}
+
+// Normalize only operator option names. Never reinterpret a positional after --.
+fn operator_args(input: Vec<str>) -> Vec<str> {
+    if input.is_empty() || (input[0]!="--db" && !input[0].starts_with("--db=")) { return input.clone() }
+    let out:Vec<str> = []
+    let names=cli_values()
+    let literal=false
+    for i in 0..input.len() {
+        let arg=input[i]
+        if i==0 && arg.starts_with("--db=") {
+            out.push("--db"); out.push(cut_text(arg,5,arg.len())); continue
+        }
+        if arg=="--" { literal=true }
+        let split=false
+        if !literal && out.len()>=3 && arg.starts_with("--") {
+            for name in names {
+                if arg.starts_with("$name=") {
+                    out.push(name.clone()); out.push(cut_text(arg,name.len()+1,arg.len())); split=true; break
+                }
+            }
+        }
+        if !split { out.push(arg.clone()) }
+    }
+    // Reports clamp to one; search abstains without fetching candidates.
+    if out.len()>=3 {
+        let op=out[2].clone()
+        // Never convert a rejected signed count into permission for a mutation.
+        let listing=(op=="review" || op=="proposals") && !out.contains("approve") && !out.contains("reject") && !out.contains("preview-approve") && !out.contains("confirm-approve") && !out.contains("approve-all") && !out.contains("skip") && !out.contains("undo")
+        if listing || op=="panel" || op=="vault-index" || op=="search" || op=="traces" || op=="write-decisions" || op=="learning-dataset" || op=="decision-log" || op=="attention-learning" || op=="neighborhood-report" || op=="context-feedback" || op=="scoring-trend" {
+            let i:u64=3
+            while i+1<out.len() {
+                if out[i]=="--" { break }
+                let vault_cap=op=="vault-index" && (out[i]=="--max-chars" || out[i]=="--max-file-bytes")
+                let panel_width=op=="panel" && out[i]=="--width"
+                if panel_width || vault_cap || out[i]=="--limit" || (op=="scoring-trend" && out[i]=="--weeks") {
+                    i+=1
+                    if op=="traces" || op=="write-decisions" {
+                        out[i]=ledger_limit(out[i])
+                        i+=1
+                        continue
+                    }
+                    let n=try { std.num.parse_i64(out[i].trim())? } catch {
+                        std.Malformed { .. } => return out,
+                        std.Overflow { .. } => return out
+                    }
+                    out[i]=if (n<1 && op=="search") || (panel_width && n==0) { "0" } else if n<1 { "1" } else { "$n" }
+                }
+                i+=1
+            }
+        }
+    }
+    out
+}
+
+// Reject malformed argument tokens before a report or mutation can open the
+// store. Rust-compatible readers keep their separate grammar and error codes.
+fn operator_syntax(args:Vec<str>) -> bool {
+    if args.is_empty() || args[0]!="--db" { return true }
+    if args.len()<3 { return false }
+    let op=args[2]
+    if op=="status" || op=="recall" || op=="sleep-status" || op=="pulse" { return true }
+    let allowed=cli_options(op)
+    let values=cli_values()
+    let ints=cli_ints()
+    let floats=cli_floats()
+    let i:u64=3
+    while i<args.len() {
+        let arg=args[i]
+        if arg=="--" { return op=="search" || op=="remember" }
+        if arg.starts_with("-") && arg!="-" {
+            if !allowed.contains(arg) { return false }
+            if values.contains(arg) {
+                i+=1
+                if i>=args.len() || args[i].starts_with("--") { return false }
+                if ints.contains(arg) {
+                    let value=std.num.parse_u64(args[i]) ?? 0
+                    if value==0 && args[i]!="0" { return false }
+                }
+                if floats.contains(arg) {
+                    let value=std.num.parse_f64(args[i]) ?? -1.0
+                    if value<0.0 || !value.is_finite() { return false }
+                }
+            }
+        }
+        i+=1
+    }
+    true
+}
+
+// Only after operator_syntax has checked the command's allowlist. Collect
+// positional IDs separately so a missing target cannot become an option.
+priv fn ordered_decision(args:Vec<str>) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    let op=args[2]
+    let feedback=op.ends_with("-feedback")
+    let option=if feedback || op=="rollback-weights" { "--reason" } else { "--note" }
+    let out:Vec<str>=[args[0].clone(),args[1].clone(),op.clone()]
+    let confirm=false
+    let note=""
+    let supplied=false
+    let i:u64=3
+    while i<args.len() {
+        if args[i]==option && i+1<args.len() {
+            i+=1
+            if args[i].starts_with("--") || credential(args[i]) { return "" }
+            note=args[i].clone(); supplied=true
+        } else if args[i]=="--confirm-large-change" && op=="apply-weight-proposal" { confirm=true }
+        else if args[i].starts_with("-") { return "" }
+        else { out.push(args[i].clone()) }
+        i+=1
+    }
+    if (feedback && out.len()!=5) || (!feedback && out.len()!=4) { return "" }
+    if confirm { out.push("--confirm-large-change") }
+    if supplied { out.push(option); out.push(note) }
+    if op=="semantic-consolidation-feedback" { return semantic_cli(out) }
+    decision_cli(out)
+}
+
+fn operator_cli(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc, std.sys.Env } fails { std.Malformed, std.os.Errno } {
+    let path = args[1]
+    let op = args[2]
+    if op=="weight-proposals" && args.len()==3 { return weight_monitor(path) }
+    if op=="schema-feedback" || op=="reconsolidation-feedback" || op=="reject-weight-proposal" || op=="apply-weight-proposal" || op=="rollback-weights" || op=="reset-weights" || op=="semantic-consolidation-feedback" { return ordered_decision(args) }
+    if op=="refinery-report" && args.len()==3 { return refinery_dry(path) }
+    if op=="procedures-sync" && (args.len()==3 || (args.len()==4 && args[3]=="--apply")) { return procedure_sync(path,args.len()==4) }
+    if op=="apply-semantic-consolidation" || op=="undo-semantic-consolidation" { return semantic_cli(args) }
+    if op=="apply-schema" || op=="undo-schema" || op=="apply-reconsolidation" || op=="undo-reconsolidation" { return formation_cli(args) }
+    if op=="maintenance" && (args.len()==3 || (args.len()==4 && args[3]=="--apply")) { return maintenance(path,args.len()==4) }
+    if op=="refinery-shadow" && args.len()==4 { return refinery_shadow(path,args[3])? }
+    if op=="quality-report" && args.len()==3 { return quality_report(path) }
+    if op=="vault-index" {
+        let cap:u64=1600
+        let bytes:u64=1000000
+        let apply=false
+        let root=""
+        let i:u64=3
+        while i<args.len() {
+            let arg=args[i]
+            if arg=="--apply" { apply=true }
+            else if (arg=="--max-chars" || arg=="--max-file-bytes") && i+1<args.len() {
+                i+=1
+                let n=std.num.parse_u64(args[i]) ?? 0
+                if n==0 && args[i]!="0" { return "" }
+                if arg=="--max-chars" { cap=if n<400 { 400 } else if n>8000 { 8000 } else { n } }
+                else { bytes=if n<10000 { 10000 } else { n } }
+            } else if root.is_empty() && arg.starts_with("/") { root=arg.clone() }
+            else { return "" }
+            i+=1
+        }
+        return vault_index(path,root,apply,cap,bytes)?
+    }
+    if op=="sleep" || op=="sleep-undo" { return cycle_cli(args)? }
+    if op=="dashboard-password" { return password_reset(args) }
+    if op=="panel" { return turn_panel(args) }
+    if op=="proposals" { return sleep_inbox(args) }
+    if op=="harness-contract" {
+        return harness_args(args,3)
+    }
+    if op == "stats" && args.len() == 3 { return one_row(read_db(path,"stats","",10,1000000)?) }
+    if op == "explain" && args.len() == 4 { return explain_record(path,args[3]) }
+    if op=="search" || op=="remember" {
+        let n:u64=6
+        let kind="semantic"
+        let dated=false
+        let archive=false
+        let evidence=false
+        let date=""
+        let pin=false
+        let literal=false
+        let positional:Vec<str> = []
+        let i:u64=3
+        while i<args.len() {
+            let arg=args[i]
+            if literal { positional.push(arg.clone()) }
+            else if arg=="--" { literal=true }
+            else if arg=="--include-archived" && op=="search" { archive=true }
+            else if arg=="--evidence-lookup" && op=="search" { evidence=true }
+            else if arg=="--historical" && op=="search" { dated=true }
+            else if arg=="--as-of" && op=="search" && i+1<args.len() { i+=1;date=args[i].clone();dated=true }
+            else if arg=="--pin" && op=="remember" { pin=true }
+            else if arg=="--kind" && op=="remember" && i+1<args.len() {
+                i+=1
+                if args[i].starts_with("-") { return "" }
+                kind=args[i].clone()
+            } else if arg=="--limit" && op=="search" && i+1<args.len() {
+                i+=1
+                n=std.num.parse_u64(args[i]) ?? 0
+            } else if arg.starts_with("-") && arg!="-" { return "" }
+            else { positional.push(arg.clone()) }
+            i+=1
+        }
+        if positional.len()!=1 { return "" }
+        if n>1000 { return "" }
+        if dated || archive || evidence { return lookup_search(path,positional[0],n,date,dated,archive,evidence)? }
+        if op=="search" { return direct_read(path,positional[0],n,false,true)? }
+        return direct_write(path,op,"{\"content\":${std.json.encode(positional[0])},\"kind\":${std.json.encode(kind)},\"pinned\":${std.json.encode(pin)}}",true)
+    }
+    if op == "review" {
+        let cap:u64=50
+        let reason="local CLI review"
+        let pos:Vec<str>=[]
+        let i:u64=3
+        while i<args.len() {
+            let arg=args[i]
+            if arg=="--reason" && i+1<args.len() { i+=1; reason=args[i].clone() }
+            else if arg=="--limit" && i+1<args.len() {
+                i+=1; cap=std.num.parse_u64(args[i]) ?? 0
+                if cap==0 { return "" }
+                if cap>1000 { cap=1000 }
+            } else { pos.push(arg.clone()) }
+            i+=1
+        }
+        if pos.len()>=2 && (pos[0]=="preview-approve" || pos[0]=="confirm-approve") {
+            let proof="preview"
+            let start:u64=1
+            if pos[0]=="confirm-approve" {
+                if pos.len()<3 || cue(pos[1],r#"^[0-9a-f]{64}$"#)!=1 { return "" }
+                proof=pos[1].clone(); start=2
+            }
+            let selected:Vec<str>=[]
+            for index in start..pos.len() { selected.push(pos[index].clone()) }
+            return review_decide(path,selected,"remember","",reason,proof,cap)
+        }
+        if pos.len()>=2 && (pos[0]=="approve" || pos[0]=="reject") {
+            let prefixes:Vec<str>=[]
+            for index in 1..pos.len() { prefixes.push(pos[index].clone()) }
+            return review_decide(path,prefixes,if pos[0]=="approve" { "remember" } else { "reject" },"",reason,"",cap)
+        }
+        if !pos.is_empty() && (pos.len()!=1 || pos[0]!="list") { return "" }
+        let db = surface_open(path,false)
+        if db == 0 { return "" }
+        defer SQLite.close(db)
+        return pending_rows(db,"",cap)
+    }
+    if op == "consolidate" {
+        let apply=false
+        let threshold="0.78"
+        let i:u64=3
+        while i<args.len() {
+            if args[i]=="--apply" { apply=true }
+            else if args[i]=="--threshold" && i+1<args.len() {
+                i+=1
+                threshold=args[i].clone()
+                if threshold.is_empty() { return "" }
+            } else { return "" }
+            i+=1
+        }
+        return one_row(lifecycle_cutoff(path,if apply { "consolidate" } else { "shadow" },"",std.num.parse_f64(threshold) ?? -1.0)?)
+    }
+    if args.len() == 4 {
+        if op == "undo-consolidation" { return one_row(lifecycle(path,"cli-undo",args[3])?) }
+        if op == "apply-pruning" { return one_row(lifecycle(path,"cli-prune",args[3])?) }
+        if op == "undo-pruning" { return one_row(lifecycle(path,"cli-unprune",args[3])?) }
+    }
+    operator_report(args)
+}

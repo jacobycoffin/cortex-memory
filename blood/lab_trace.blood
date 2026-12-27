@@ -1,0 +1,130 @@
+namespace cortex
+// Offline recall lab ca1bfce.
+
+// Content-free explanation record for a choice.
+// Emits only allowlisted tokens and numeric/bool values; untrusted strings never pass through.
+pub fn trace_json(choice: Choice, injected: bool, outcome: str) -> str {
+    let selected = choice.reason == "selected" && choice.id > 0 && choice.score >= 400 && choice.score <= 1000
+    let refused = choice.id == 0 && choice.score == 0 && (choice.reason == "weak" || choice.reason == "ambiguous" || choice.reason == "invalid" || choice.reason == "missing" || choice.reason == "conflict")
+    let reason_ok = selected || refused
+    let outcome_known = outcome == "unknown" || outcome == "helpful" || outcome == "harmful"
+    let outcome_ok = outcome_known && (outcome == "unknown" || injected)
+    if !reason_ok || !outcome_ok || (injected && !selected) {
+        return "{\"error\":\"invalid_trace\"}"
+    }
+    let reason_text = "selected"
+    if choice.reason == "weak" { reason_text = "weak" }
+    else if choice.reason == "ambiguous" { reason_text = "ambiguous" }
+    else if choice.reason == "invalid" { reason_text = "invalid" }
+    else if choice.reason == "missing" { reason_text = "missing" }
+    else if choice.reason == "conflict" { reason_text = "conflict" }
+    let outcome_text = "unknown"
+    if outcome == "helpful" { outcome_text = "helpful" }
+    else if outcome == "harmful" { outcome_text = "harmful" }
+    let injected_text = if injected { "true" } else { "false" }
+    "{\"reason\":${std.json.encode(reason_text)},\"score\":${choice.score},\"injected\":${injected_text},\"outcome\":${std.json.encode(outcome_text)}}"
+}
+
+@derive(std.Json)
+priv struct TraceDoc {
+    reason: str,
+    score: u64,
+    injected: bool,
+    outcome: str
+}
+
+priv fn trace_parse(text: str) -> TraceDoc {
+    let sentinel = TraceDoc { reason: "!", score: 9999, injected: false, outcome: "!" }
+    try { std.json.decode<TraceDoc>(text)? } catch { std.json.Bad { .. } => return sentinel }
+}
+
+test "selected records keep exact key order and values" {
+    let out = trace_json(Choice { id: 7, score: 450, reason: "selected" }, true, "unknown")
+    assert out == "{\"reason\":\"selected\",\"score\":450,\"injected\":true,\"outcome\":\"unknown\"}"
+    let doc = trace_parse(out)
+    assert doc.reason == "selected"
+    assert doc.score == 450
+    assert doc.injected
+    assert doc.outcome == "unknown"
+}
+
+test "score bounds are inclusive and injected outcome states are accepted" {
+    assert trace_json(Choice { id: 1, score: 400, reason: "selected" }, true, "helpful") == "{\"reason\":\"selected\",\"score\":400,\"injected\":true,\"outcome\":\"helpful\"}"
+    assert trace_json(Choice { id: 2, score: 1000, reason: "selected" }, true, "harmful") == "{\"reason\":\"selected\",\"score\":1000,\"injected\":true,\"outcome\":\"harmful\"}"
+    assert trace_json(Choice { id: 3, score: 1000, reason: "selected" }, false, "unknown") == "{\"reason\":\"selected\",\"score\":1000,\"injected\":false,\"outcome\":\"unknown\"}"
+    assert trace_json(Choice { id: 1, score: 400, reason: "selected" }, false, "unknown") == "{\"reason\":\"selected\",\"score\":400,\"injected\":false,\"outcome\":\"unknown\"}"
+    let doc = trace_parse(trace_json(Choice { id: 9, score: 777, reason: "selected" }, true, "helpful"))
+    assert doc.reason == "selected"
+    assert doc.score == 777
+    assert doc.injected
+    assert doc.outcome == "helpful"
+}
+
+test "all refusal reasons are accepted with zero id and score" {
+    assert trace_json(Choice { id: 0, score: 0, reason: "weak" }, false, "unknown") == "{\"reason\":\"weak\",\"score\":0,\"injected\":false,\"outcome\":\"unknown\"}"
+    assert trace_json(Choice { id: 0, score: 0, reason: "ambiguous" }, false, "unknown") == "{\"reason\":\"ambiguous\",\"score\":0,\"injected\":false,\"outcome\":\"unknown\"}"
+    assert trace_json(Choice { id: 0, score: 0, reason: "invalid" }, false, "unknown") == "{\"reason\":\"invalid\",\"score\":0,\"injected\":false,\"outcome\":\"unknown\"}"
+    assert trace_json(Choice { id: 0, score: 0, reason: "missing" }, false, "unknown") == "{\"reason\":\"missing\",\"score\":0,\"injected\":false,\"outcome\":\"unknown\"}"
+    assert trace_json(Choice { id: 0, score: 0, reason: "conflict" }, false, "unknown") == "{\"reason\":\"conflict\",\"score\":0,\"injected\":false,\"outcome\":\"unknown\"}"
+    let doc = trace_parse(trace_json(Choice { id: 0, score: 0, reason: "conflict" }, false, "unknown"))
+    assert doc.reason == "conflict"
+    assert doc.score == 0
+    assert !doc.injected
+    assert doc.outcome == "unknown"
+}
+
+test "invalid scores and ids are refused" {
+    let bad = "{\"error\":\"invalid_trace\"}"
+    assert trace_json(Choice { id: 1, score: 399, reason: "selected" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 1001, reason: "selected" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 9999, reason: "selected" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 450, reason: "selected" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 0, reason: "selected" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 400, reason: "weak" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 1, reason: "weak" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 0, reason: "missing" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 1000, reason: "conflict" }, false, "unknown") == bad
+}
+
+test "injection and outcome consistency is enforced" {
+    let bad = "{\"error\":\"invalid_trace\"}"
+    assert trace_json(Choice { id: 0, score: 0, reason: "weak" }, true, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 0, reason: "ambiguous" }, true, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 0, reason: "invalid" }, true, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 0, reason: "missing" }, true, "unknown") == bad
+    assert trace_json(Choice { id: 0, score: 0, reason: "conflict" }, true, "unknown") == bad
+    assert trace_json(Choice { id: 5, score: 500, reason: "selected" }, false, "helpful") == bad
+    assert trace_json(Choice { id: 5, score: 500, reason: "selected" }, false, "harmful") == bad
+    assert trace_json(Choice { id: 0, score: 0, reason: "weak" }, false, "helpful") == bad
+    assert trace_json(Choice { id: 0, score: 0, reason: "weak" }, false, "harmful") == bad
+    assert trace_json(Choice { id: 1, score: 500, reason: "selected" }, true, "missing") == bad
+    assert trace_json(Choice { id: 1, score: 500, reason: "selected" }, true, "") == bad
+}
+
+test "unknown inputs and untrusted strings never pass through" {
+    let bad = "{\"error\":\"invalid_trace\"}"
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected" }, true, "helpful\"},\"reason\":\"selected") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected" }, true, "unknown\",\"injected\":true") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected" }, true, " unknown") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected" }, true, "UNKNOWN") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected" }, true, "unknown\n") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected" }, true, "/etc/passwd") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "selected\"},{\"id\":1" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "Selected" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "unknown" }, false, "unknown") == bad
+    assert trace_json(Choice { id: 1, score: 450, reason: "shadow copy of memory text" }, true, "unknown") == bad
+}
+
+test "valid output decodes to exactly four allowlisted fields" {
+    let doc = trace_parse(trace_json(Choice { id: 11, score: 401, reason: "selected" }, true, "harmful"))
+    assert doc.reason == "selected"
+    assert doc.score == 401
+    assert doc.injected
+    assert doc.outcome == "harmful"
+    let doc2 = trace_parse(trace_json(Choice { id: 0, score: 0, reason: "ambiguous" }, false, "unknown"))
+    assert doc2.reason == "ambiguous"
+    assert doc2.score == 0
+    assert !doc2.injected
+    assert doc2.outcome == "unknown"
+}

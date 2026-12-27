@@ -1,0 +1,68 @@
+namespace cortex
+
+// This set is populated only by rendering the current turn. Never look up a
+// prefix in the whole library, nor let a stale receipt grade a replacement.
+fn receipt_index(p: Provider, text: str) -> u64 needs { CueRegex } {
+    let refs = spans_for(text,r#"(\bM:)([a-f0-9]{8})\b"#)
+    let index: u64 = 3
+    for i in 0..(refs.len()/2) {
+        let prefix = lower_ascii(cut_text(text,refs[2*i],refs[2*i+1]))
+        let found = false
+        for j in 0..p.listed.len() {
+            if lower_ascii(p.listed[j]).starts_with(prefix) {
+                if index != 3 && index != j { return 3 }
+                index = j
+                found = true
+            }
+        }
+        if !found { return 3 }
+    }
+    index
+}
+
+fn receipt_outcome(text: str) -> str needs { CueRegex } {
+    if cue(text,r#"\?|\b(wish|at first|initially|temporarily|maybe|might|unsure|uncertain)\b|\b(but|however|though|although)\b.{0,80}\b(not|didn('t| not)|doesn('t| not)|fails?|failed|broken|worse|problem|issue)\b"#) != 0 { return "" }
+    if cue(text,r#"\b(not relevant|irrelevant|wrong context|didn('t| not) apply|doesn('t| not) apply)\b"#) > 0 { return "irrelevant" }
+    if cue(text,r#"\b(wrong|outdated|incorrect|not right|false)\b"#) > 0 { return "wrong" }
+    ""
+}
+
+fn access_tx(db: u64, uid: str, body: str, event: str, ctx: str) -> bool needs { SQLite } {
+    let now = "strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    let changes = ""
+    if event == "wrong" { changes = "harmful_count=harmful_count+1,false_positive_count=false_positive_count+1,last_retrieved_at=$now" }
+    else if event == "irrelevant" { changes = "false_positive_count=false_positive_count+1,last_retrieved_at=$now" }
+    else if event == "used" { changes = "used_count=used_count+1,last_used_at=$now" }
+    else if event == "helpful" { changes = "helpful_count=helpful_count+1,last_helpful_at=$now" }
+    else if event == "retrieved" { changes = "retrieved_count=retrieved_count+1,last_retrieved_at=$now" }
+    else if event == "ignored" { changes = "updated_at=updated_at" }
+    else { return false }
+    let pair: Vec<str> = [uid.clone(),body.clone()]
+    let sql = "UPDATE memories AS m SET $changes WHERE id=(?1->>0) AND content=(?1->>1) AND ${provider_fence()}"
+    if !write_step(db,sql,std.json.encode(pair)) || scalar(db,"SELECT changes()") != 1 { return false }
+    if !ctx.is_empty() {
+        return access_schema(db) && write_step(db,"INSERT INTO access_log(memory_id,event,created_at,blood_channel,session_id) VALUES(?1->>1,'$event',$now,?1->0->>0,?1->0->>1)","[$ctx,${std.json.encode(uid)}]")
+    }
+    write_step(db,"INSERT INTO access_log(memory_id,event,created_at) VALUES(?1,'$event',$now)",uid)
+}
+
+fn apply_receipt(mut p: Provider, text: str, requested: str) -> bool needs { SQLite, CueRegex, std.os.Libc, std.sys.Env } {
+    if text.len() > 4096 || credential(text) { return false }
+    let ix = receipt_index(p,text)
+    if ix >= p.listed.len() { return false }
+    let event = if requested == "" { receipt_outcome(text) } else { requested.clone() }
+    if event.is_empty() { return false }
+    let valid = try { private_size(p.path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return false }
+    let handle: Vec<u64> = [0]
+    let path = terminated(p.path)
+    let rc = SQLite.open(path.view_of(),mut handle.view_of_mut(),DB_WRITE,0)
+    let db = handle[0]
+    if db == 0 { return false }
+    let ok = rc == 0 && exec_sql(db,"PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE") &&
+        scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 &&
+        access_tx(db,p.listed[ix],p.bodies[ix],event,access_context()) && exec_sql(db,"COMMIT")
+    let closed = SQLite.close(db) == 0
+    if ok { clear_turn(mut p) }
+    ok && closed
+}

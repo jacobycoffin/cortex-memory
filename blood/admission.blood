@@ -1,0 +1,97 @@
+namespace cortex
+
+// The same whole-entry credential gate applies before splitting or previewing.
+@derive(std.Json)
+struct ProposalFact { content: str, kind: str, importance: f64, confidence: f64, volatility: f64, source_text: str }
+
+fn cut_text(text: str, lo: u64, hi: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str_range(text,lo,hi-lo)
+    bytes.to_str() ?? ""
+}
+
+fn spans_for(text: str, pattern: str) -> Vec<u64> needs { CueRegex } {
+    let raw = terminated(text)
+    let rx = terminated(pattern)
+    let offsets: Vec<u64> = Vec.filled(text.len()*2+2,0)
+    let count = CueRegex.spans(rx.view_of(),raw.view_of(),mut offsets.view_of_mut())
+    let out: Vec<u64> = []
+    if count > 0 { for i in 0..count.to_u64() { out.push(offsets[i]) } }
+    out
+}
+
+fn survives(text: str) -> bool needs { CueRegex } {
+    text.split(" ").len() >= 3 && cue(text,r#"^(which|that|who|whose|it|this|these|those|they|he|she|so|then|therefore)\b"#) == 0 &&
+    cue(text,r#"\b(is|are|was|were|be|been|runs?|hosts?|lives?|uses?|needs?|requires?|prefers?|wants?|works?|goes?|starts?|owns?|has|have|had|does|do|did|can|will|should|must|never|always|installed|configured|deployed|moved|renamed|keeps?|returns?|proxies|serves?|says?|means?|contains?|holds?|covers?)\b"#) > 0
+}
+
+fn split_turn(text: str, extraction:bool) -> Vec<str> needs { CueRegex } {
+    let facts: Vec<str> = []
+    let start: u64 = 0
+    for end in 0..(text.len()+1) {
+        if end < text.len() && !(extraction && text.byte(end)==59) && !(!extraction && end>0 && text.byte(end)==10 && text.byte(end-1)==10) && !(end > 0 && (text.byte(end) == 32 || (text.byte(end)>=9 && text.byte(end)<=13)) && (text.byte(end-1) == 46 || text.byte(end-1) == 33 || text.byte(end-1) == 63)) { continue }
+        let line = compact_query(cut_text(text,start,end))
+        start = end+1
+        if line.is_empty() { continue }
+        let guard = spans_for(line,r#"()(https?://[^ ]+|`[^`]*`|\([^)]*\)|"[^"]*"|'[^']*'|~/[[:alnum:]_./-]+)"#)
+        let boundaries = spans_for(line,"(^| )(and|but|plus|also|while|whereas)( |$$)")
+        let cursor: u64 = 0
+        for i in 0..(boundaries.len()/2) {
+            let pos = boundaries[2*i]
+            let inside = false
+            for j in 0..(guard.len()/2) { if pos >= guard[j*2] && pos < guard[j*2+1] { inside = true } }
+            if inside { continue }
+            let left = compact_query(cut_text(line,cursor,pos))
+            let right = compact_query(cut_text(line,boundaries[2*i+1],line.len()))
+            if survives(left) && survives(right) {
+                facts.push(left)
+                if facts.len() == 8 { return facts }
+                cursor = boundaries[2*i+1]
+            }
+        }
+        facts.push(compact_query(cut_text(line,cursor,line.len())))
+        if facts.len() == 8 { break }
+    }
+    facts
+}
+
+fn extract_turn(text: str, role: str) -> Vec<ProposalFact> needs { CueRegex, SQLite } {
+    let out: Vec<ProposalFact> = []
+    let seen: Vec<str> = []
+    if role != "user" && role != "assistant" { return out }
+    for raw in split_turn(compact_query(text),true) {
+        if scalar_count(raw) < 16 || scalar_count(raw) > 600 { continue }
+        let prefix = spans_for(raw,r#"()(^((please )?remember( that)? *[:,.-]? *))"#)
+        let explicit = !prefix.is_empty()
+        let s = if explicit { cut_text(raw,prefix[1],raw.len()) } else { raw.clone() }
+        if s.is_empty() || (!explicit && s.byte(s.len()-1) == 63) { continue }
+        if role == "user" && !explicit && cue(s,r#"\b((i|we) (want|need|plan) (you )?to|today|right now|for now|this turn|in this response)\b"#) > 0 && cue(s,r#"\b(always|never|usually|generally|by default|from now on|whenever)\b"#) == 0 { continue }
+        if role == "assistant" {
+            if cue(s,r#"\b(verified|resolved|root cause|the fix|successfully|decision|configured)\b"#) == 0 { continue }
+            if cue(s,r#"\b((i|we)('ve| have)? (completed|finished|deployed|updated|tested)|done|tests? pass(ed)?|successfully (completed|deployed|updated|ran))\b"#) > 0 && cue(s,r#"\b(root cause|workaround|fixed by|the fix|command is|verified with)\b"#) == 0 { continue }
+        }
+        let key = body_hash(s,false)
+        if key.is_empty() || seen.contains(key) { continue }
+        let fact = ProposalFact {content:s.clone(),source_text:s.clone(),kind:"semantic",importance:0.92,confidence:0.92,volatility:0.35}
+        if cue(s,r#"\b(remind me|need to|plan to|todo|to-do|follow up|don't forget|commit(ment)? to)\b"#) > 0 { fact.kind = "prospective"; fact.importance = 0.9; fact.confidence = 0.84; fact.volatility = 0.2 }
+        else if cue(s,r#"\b(i|we) (prefer|like|want|dislike|hate|always|never)\b|\bplease (always|never|remember)\b"#) > 0 { fact.kind = "preference"; fact.importance = 0.88; fact.confidence = 0.85; fact.volatility = 0.12 }
+        else if cue(s,r#"\bmy (name|timezone|role|job|location) is\b|\bi (am|live|work)\b"#) > 0 { fact.kind = "identity"; fact.importance = 0.9; fact.confidence = 0.88; fact.volatility = 0.05 }
+        else if cue(s,r#"\b(we|i) (decided|chose|picked|settled on|am going with)\b|\bthe decision is\b"#) > 0 { fact.kind = "decision"; fact.importance = 0.84; fact.confidence = 0.82; fact.volatility = 0.25 }
+        else if cue(s,r#"\b(workaround|root cause|the fix|fixed by|run this|command is|verified with)\b"#) > 0 { fact.kind = "procedure"; fact.importance = 0.76; fact.confidence = 0.72; fact.volatility = 0.25 }
+        else if cue(s,r#"\b(runs? on|hosted on|configured|version|path is|server|backend|database|provider)\b"#) > 0 { fact.kind = "operational"; fact.importance = 0.68; fact.confidence = 0.68; fact.volatility = 0.75 }
+        else if cue(s,r#"\b(project|uses|requires|depends on|belongs to|is located|is stored)\b"#) > 0 { fact.kind = "semantic"; fact.importance = 0.65; fact.confidence = 0.62; fact.volatility = 0.35 }
+        else if !explicit { continue }
+        if role == "assistant" { fact.confidence = 0.58 }
+        let anchored=calendar_text(s,"now",false)
+        if !anchored.is_empty() { fact.content=anchored }
+        seen.push(key)
+        out.push(fact)
+    }
+    out
+}
+
+fn preview(role: str, text: str) -> str needs { SQLite, CueRegex } {
+    if text.len() > 8192 || credential(text) || protected_class(text) != "technical" { return r#"{"decision":"refused"}"# }
+    if role == "user" || role == "assistant" { return std.json.encode(extract_turn(text,role)) }
+    std.json.encode(classify_input(role,text))
+}

@@ -1,0 +1,110 @@
+namespace cortex
+
+// No model calls. The decision, both sources, result and lineage are guarded
+// by a single immediate transaction. Refuse unsupported scope and edits.
+fn semantic_cli(args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let feedback=args[2]=="semantic-consolidation-feedback"
+    let undo=args[2]=="undo-semantic-consolidation"
+    if (!feedback && args.len()!=4) || (feedback && args.len()!=5 && args.len()!=7) { return "" }
+    let id=args[3]
+    if !safe_field(id) || credential(id) || id.len()>128 { return "" }
+    let label=""
+    let reason=""
+    if feedback {
+        label=args[4].clone()
+        if label!="wrong" && label!="correct" { return "" }
+        if args.len()==7 {
+            if args[5]!="--reason" || credential(args[6]) { return "" }
+            reason=compact_query(args[6])
+            if reason.len()>600 || credential(reason) { return "" }
+        }
+    }
+    let db=surface_open(args[1],true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
+    if !exec_sql(db,"CREATE TEMP TABLE decision AS SELECT * FROM semantic_consolidation_decisions WHERE 0") || !write_step(db,"INSERT INTO decision SELECT * FROM semantic_consolidation_decisions WHERE decision_id=?1",id) || scalar(db,"SELECT changes()")!=1 { return "" }
+    let result=""
+    let refresh=true
+    if undo || (label=="wrong" && scalar(db,"SELECT status='applied' FROM decision")==1) {
+        result=semantic_restore(db)
+        if result.is_empty() { return "" }
+    } else if feedback {
+        result="null"
+        refresh=label=="wrong" && scalar(db,"SELECT status='proposed' FROM decision")==1
+        if refresh && !exec_sql(db,"UPDATE semantic_consolidation_decisions SET status='skipped' WHERE decision_id=(SELECT decision_id FROM decision) AND status='proposed'") { return "" }
+    } else {
+        if scalar(db,"SELECT status='proposed' FROM decision")!=1 { return "" }
+        result=semantic_apply(db)
+        if result.is_empty() { return "" }
+    }
+    if feedback {
+        let insert="INSERT INTO semantic_consolidation_feedback(feedback_id,decision_id,label,reason,actor,created_at) SELECT ${storage_uuid()},decision_id,'$label',?1,'cortex-operator:cli',stamp FROM decision,clock"
+        if !write_step(db,insert,reason) || scalar(db,"SELECT changes()")!=1 { return "" }
+        result="{\"decision_id\":${std.json.encode(id)},\"label\":\"$label\",\"undo\":$result}"
+    }
+    if refresh && (!exec_sql(db,r#"WITH batch AS (SELECT * FROM semantic_consolidation_decisions WHERE run_id=(SELECT run_id FROM decision))
+        UPDATE semantic_consolidation_runs SET judgment_count=(SELECT count(*) FROM batch),merge_count=(SELECT count(*) FROM batch WHERE action='merge'),
+            keep_count=(SELECT count(*) FROM batch WHERE action='keep_separate'),link_count=(SELECT count(*) FROM batch WHERE action='link_as_related'),
+            applied_count=(SELECT count(*) FROM batch WHERE status IN ('applied','kept_separate','linked')) WHERE run_id=(SELECT run_id FROM decision)"#) || scalar(db,"SELECT changes()")!=1) { return "" }
+    if !exec_sql(db,"COMMIT") { return "" }
+    result
+}
+
+priv fn semantic_restore(db:u64) -> str needs { SQLite } {
+    if scalar(db,"SELECT status='applied' FROM decision")!=1 { return "" }
+    let plan=r#"INSERT INTO moves SELECT m.id,m.state,
+        CASE m.id WHEN d.left_id THEN source_snapshot_json->>'$.left.state' WHEN d.right_id THEN source_snapshot_json->>'$.right.state' ELSE 'archived' END,
+        CASE WHEN m.id=d.result_memory_id THEN 'reversed semantic consolidation ' ELSE 'undo semantic consolidation ' END||substr(d.decision_id,1,8)
+        FROM decision d JOIN memories m ON m.id IN (left_id,right_id,result_memory_id)
+        WHERE m.pinned=0 AND m.protected=0 AND m.scope_json='{}' AND m.correction_count=0 AND
+        ((m.id=d.left_id AND m.content_hash=d.left_hash AND m.state='archived') OR (m.id=d.right_id AND m.content_hash=d.right_hash AND m.state='archived') OR
+         (m.id=d.result_memory_id AND m.state='active' AND m.source_type='semantic_consolidation' AND m.source_ref='semantic-consolidation:'||decision_id AND m.content=d.merged_content))"#
+    if !exec_sql(db,plan) || scalar(db,"SELECT count(*) FROM moves WHERE target IN ('active','cold','archived') AND prior<>target")!=3 || !life_apply(db) { return "" }
+    if !exec_sql(db,"UPDATE semantic_consolidation_decisions SET status='reversed',reversed_at=(SELECT stamp FROM clock) WHERE decision_id=(SELECT decision_id FROM decision) AND status='applied'") || scalar(db,"SELECT changes()")!=1 { return "" }
+    one_row(select_rows(db,"SELECT json_object('decision_id',decision_id,'status','reversed','restored',2,'result_memory_id',result_memory_id) FROM decision","",false))
+}
+
+priv fn semantic_apply(db:u64) -> str needs { SQLite, CueRegex } {
+    let valid="SELECT count(*) FROM decision d JOIN memories m ON m.id IN (d.left_id,d.right_id) WHERE m.kind='semantic' AND NOT m.pinned AND NOT m.protected AND NOT m.dirty AND NOT m.correction_count AND coalesce(m.quarantine_reason,'')='' AND m.valid_from IS NULL AND m.valid_to IS NULL AND m.content_hash=iif(m.id=d.left_id,d.left_hash,d.right_hash) AND m.id NOT IN (SELECT id FROM guarded) AND ${provider_fence()}"
+    let n=scalar(db,valid)
+    if n<0 { return "" }
+    if n!=2 || scalar(db,"SELECT action='keep_separate' FROM decision")==1 {
+        let change=if n==2 { "status='kept_separate',applied_at=(SELECT stamp FROM clock)" } else { "status='skipped'" }
+        if !exec_sql(db,"UPDATE semantic_consolidation_decisions SET $change WHERE status='proposed' AND decision_id=(SELECT decision_id FROM decision)") || scalar(db,"SELECT changes()")!=1 { return "" }
+        let extra=if n==2 { "" } else { ",'reason','stale or unsafe sources'" }
+        return one_row(select_rows(db,"SELECT json_object('decision_id',decision_id,'status',status$extra) FROM semantic_consolidation_decisions WHERE decision_id=(SELECT decision_id FROM decision)","",false))
+    }
+    let raw=select_rows(db,"SELECT json_array(${storage_uuid()},merged_content,reason) FROM decision WHERE action='merge' AND merged_content IS NOT NULL","",false)
+    let items=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if items.len()!=1 { return "" }
+    let uid=items[0][0]
+    let text=items[0][1]
+    if !safe_field(text) || text!=compact_query(text) || credential(text) || credential(items[0][2]) || protected_class(text)!="technical" || text.len()>4000 { return "" }
+    let hash=body_hash(text,false)
+    if hash.len()!=64 || scalar(db,"SELECT count(*) FROM memories WHERE content_hash='$hash'")!=0 { return "" }
+    let insert=r#"INSERT INTO memories(id,content,content_hash,source_type,source_category,origin_source_category,approval_state,source_ref,
+        source_context,created_at,updated_at,observed_at,confidence,currentness_confidence,importance,uniqueness,volatility,trust,extraction_method,record_role,role_method,role_version)
+        SELECT ?1->>0,merged_content,?1->>1,'semantic_consolidation','AUTOMATIC_APPROVED','AUTOMATIC_APPROVED','automatic_approved',
+        'semantic-consolidation:'||decision_id,'Consolidated from '||substr(left_id,1,8)||' and '||substr(right_id,1,8)||'; the decision ledger retains both source snapshots and their edge evidence.',
+        stamp,stamp,stamp,max(l.confidence,r.confidence),max(l.currentness_confidence,r.currentness_confidence),max(l.importance,r.importance),max(l.uniqueness,r.uniqueness),
+        max(l.volatility,r.volatility),max(l.trust,r.trust),'autojudge_semantic_consolidation','canonical','role_classifier','role_classifier_v1'
+        FROM decision d JOIN memories l ON l.id=d.left_id JOIN memories r ON r.id=d.right_id,clock
+        WHERE NOT EXISTS(SELECT 1 FROM memory_fts WHERE memory_id=(?1->>0)) AND NOT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id=(?1->>0))"#
+    if !write_step(db,insert,"[\"$uid\",\"$hash\"]") || scalar(db,"SELECT changes()")!=1 { return "" }
+    if !write_step(db,"INSERT INTO memory_context_terms VALUES(?1,'mode','','standalone')",uid) || !version_tx(db,uid,"created",true) || !decision_tx(db,uid,text,false,false) || !reindex_features(db,uid,text) { return "" }
+    if !write_step(db,"INSERT INTO memory_fts(memory_id,content) SELECT id,content FROM memories WHERE id=?1",uid) { return "" }
+    if !write_step(db,r#"INSERT INTO memory_presentations SELECT id,substr(content,1,100),substr(content,1,360),'Applies everywhere','Consolidated from two retained source records.',
+        '[]','deterministic_presentation','presentation_v2',content_hash,created_at,updated_at FROM memories WHERE id=?1"#,uid) { return "" }
+    if !write_step(db,"INSERT INTO moves SELECT id,state,'archived','reversible semantic consolidation into '||substr(?1,1,8) FROM memories,decision WHERE id IN (left_id,right_id)",uid) || scalar(db,"SELECT changes()")!=2 || !life_apply(db) { return "" }
+    let lineage:Vec<str>=[
+        "INSERT INTO memory_dependencies(memory_id,evidence_id,relation,created_at) SELECT ?1,id,'consolidated_from',stamp FROM moves,clock",
+        "INSERT INTO edges SELECT ?1,id,'consolidates',max(0.1,min(confidence,1.0)),1,stamp,stamp FROM moves,decision,clock",
+        "INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,source_ref,metadata_json,created_at) SELECT ${storage_uuid()},?1,id,'consolidates','semantic_consolidation_judgment',decision_id||':'||id,reason,'semantic-consolidation:'||decision_id,json_object('decision_id',decision_id,'actor','cortex-operator:cli'),stamp FROM moves,decision,clock"
+    ]
+    for sql in lineage { if !write_step(db,sql,uid) || scalar(db,"SELECT changes()")!=2 { return "" } }
+    if !write_step(db,r#"UPDATE semantic_consolidation_decisions SET status='applied',result_memory_id=?1,applied_at=(SELECT stamp FROM clock),
+        source_snapshot_json=json_set(source_snapshot_json,'$.left.state',(SELECT prior FROM moves WHERE id=left_id),'$.right.state',(SELECT prior FROM moves WHERE id=right_id))
+        WHERE decision_id=(SELECT decision_id FROM decision) AND status='proposed'"#,uid) || scalar(db,"SELECT changes()")!=1 { return "" }
+    one_row(select_rows(db,"SELECT json_object('decision_id',decision_id,'status','applied','created',json('true'),'result_memory_id',?1) FROM decision",uid,true))
+}

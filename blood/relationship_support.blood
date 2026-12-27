@@ -1,0 +1,64 @@
+namespace cortex
+
+fn association_polarity(text:str) -> str needs { CueRegex } {
+    if credential(text) || protected_class(text)!="technical" { return "" }
+    let raw=compact_query(text)
+    if cue(raw,r#"\b(not related|unrelated|no relation|aren'?t related|isn'?t related|don'?t relate|disconnected|separate things)\b"#)>0 { return "[\"unrelated\"]" }
+    if cue(raw,r#"\b(related|connected|the same thing|same topic|belongs? with)\b"#)>0 { return "[\"related\"]" }
+    "[null]"
+}
+
+fn relation_report(db:u64,feedback:bool) -> str needs { SQLite } {
+    if feedback {
+        let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='edge_feedback'")==0 { "SELECT NULL polarity WHERE 0" } else { "SELECT polarity FROM edge_feedback ORDER BY created_at DESC LIMIT 100000" }
+        return select_rows(db,"SELECT json_object('judgements',count(*),'related',count(*) FILTER(WHERE polarity='related'),'unrelated',count(*) FILTER(WHERE polarity='unrelated')) FROM ($source)","",false)
+    }
+    let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='entity_relations'")==0 { "(SELECT NULL relation,NULL valid_to WHERE 0)" } else { "entity_relations" }
+    let vocab="'owns','manages','works_with','depends_on','runs_on','member_of','reports_to'"
+    let sql="WITH totals AS (SELECT relation,count(*) n,count(*) FILTER(WHERE valid_to IS NULL) current FROM $source GROUP BY relation) SELECT json_object('relations',coalesce(sum(n),0),'open',coalesce(sum(current),0),'by_relation',json_group_object(relation,n),'vocabulary',json_array($vocab),'note','an untyped edge says ''related to'', which says nothing') FROM totals HAVING count(*) FILTER(WHERE relation NOT IN ($vocab))=0"
+    select_rows(db,sql,"",false)
+}
+
+// Match verbs between caller-visible named entities. Do not import the global
+// alias vocabulary: alias presence alone is not permission to expose a name.
+fn relation_proposals(db:u64,text:str) -> str needs { SQLite,CueRegex } {
+    if text.len()>2048 || credential(text) || protected_class(text)!="technical" { return "" }
+    let sql="SELECT DISTINCT json_array(e.value,m.content) FROM memories m,json_each(m.entities_json) e WHERE ${provider_fence()} AND e.type='text' AND length(e.value)>0 AND instr(lower(?1),lower(e.value))>0 LIMIT 2000"
+    let raw=select_rows(db,sql,text,true)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let names:Vec<str>=[]
+    for row in rows {
+        if row.len()!=2 || credential(row[0]) || credential(row[1]) || protected_class(row[1])!="technical" || cue(row[0],r#"^[a-z0-9_ -]{1,100}$"#)!=1 { continue }
+        if !names.contains(row[0]) { names.push(row[0].clone()) }
+    }
+    if names.len()<2 { return "[]" }
+    let verbs:Vec<str>=["owns|own|is the owner of|belongs to","manages|manage|administers|maintains","works with|collaborates with|works alongside","depends on|relies on|requires","runs on|is hosted on|lives on|is deployed on","is a member of|belongs to the|is part of","reports to|answers to"]
+    let labels:Vec<str>=["owns","manages","works_with","depends_on","runs_on","member_of","reports_to"]
+    let found:Vec<str>=[]
+    for i in 0..verbs.len() {
+        for verb in verbs[i].split("|") {
+            let spans=spans_for(text,"()($verb)")
+            if spans.is_empty() { continue }
+            let before=cut_text(text,0,spans[0])
+            let after=cut_text(text,spans[1],text.len())
+            let src=""
+            let dst=""
+            let last:u64=0
+            let first=after.len()
+            for name in names.view_of() {
+                let left=spans_for(before,"()($name)")
+                let right=spans_for(after,"()($name)")
+                if !left.is_empty() {
+                    let pos=left[left.len()-2]
+                    if pos>last || (pos==last && name.len()>src.len()) { last=pos; src=name.clone() }
+                }
+                if !right.is_empty() && (right[0]<first || (right[0]==first && name.len()>dst.len())) { first=right[0]; dst=name.clone() }
+            }
+            if src.is_empty() || dst.is_empty() || lower_ascii(src)==lower_ascii(dst) { continue }
+            found.push("$src [${labels[i]}] $dst")
+            break
+        }
+        if found.len()>=5 { break }
+    }
+    std.json.encode(found)
+}

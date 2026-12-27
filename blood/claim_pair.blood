@@ -1,0 +1,59 @@
+namespace cortex
+
+// Polarity uses redundancy tokens, while interference ignores short words.
+// Combining the two tokenizers would misclassify negations and identifiers.
+priv fn claim_negative(text:str) -> bool {
+    let padded=" ${lower_ascii(text)} "
+    let hints:Vec<str>=["not ","never ","no longer","no ","without","stopped","disabled","removed","instead"]
+    for hint in hints { if padded.contains(hint) { return true } }
+    false
+}
+
+priv fn opposite_claim(left:str,right:str) -> bool needs { CueRegex } {
+    if claim_negative(left)==claim_negative(right) { return false }
+    let first=confirmation_tokens(left)
+    let second=confirmation_tokens(right)
+    if first.is_empty() || second.is_empty() { return false }
+    let filler=" not never no longer stopped disabled removed instead any all really ever now at anymore isn't aren't don't doesn't "
+    let shared=0u64
+    for word in first {
+        if second.contains(word) { shared+=1 }
+        else if !filler.contains(" $word ") { return false }
+    }
+    for word in second { if !first.contains(word) && !filler.contains(" $word ") { return false } }
+    shared*5>=3*std.num.min(first.len(),second.len())
+}
+
+priv fn interference_words(text:str) -> Vec<str> {
+    let terms=regression_terms(text)
+    let words:Vec<str>=[]
+    for term in terms { if term.len()>2 && !words.contains(term) { words.push(term.clone()) } }
+    words
+}
+
+@derive(std.Json)
+struct ClaimInput { id:str,content:str,subject:str,predicate:str,object_value:str }
+
+fn claim_pair(arg:str) -> str needs { CueRegex } {
+    let rows=try { std.json.decode<Vec<ClaimInput>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if rows.len()!=2 || credential(arg) { return "" }
+    for i in 0..arg.len() { if arg.byte(i)>127 { return "" } }
+    let left=rows[0]
+    let right=rows[1]
+    let conflict="none"
+    if left.id!=right.id {
+        let subject=lower_ascii(left.subject.trim())
+        let one=lower_ascii(left.object_value.trim())
+        let two=lower_ascii(right.object_value.trim())
+        if !subject.is_empty() && subject==lower_ascii(right.subject.trim()) && lower_ascii(left.predicate.trim())==lower_ascii(right.predicate.trim()) && !one.is_empty() && !two.is_empty() && one!=two { conflict="value" }
+        else if opposite_claim(left.content,right.content) { conflict="polarity" }
+    }
+    let first=interference_words(left.content)
+    let second=interference_words(right.content)
+    let shared=0u64
+    for word in first { if second.contains(word) { shared+=1 } }
+    let total=first.len()+second.len()-shared
+    let overlap=if total>0 { shared.to_f64()/total.to_f64() } else { 0.0 }
+    let near=overlap>=0.85 && overlap<1.0
+    "[{\"conflict\":\"$conflict\",\"similarity\":$overlap,\"near\":$near}]"
+}

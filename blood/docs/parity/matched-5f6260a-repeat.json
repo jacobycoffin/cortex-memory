@@ -1,0 +1,309 @@
+{
+  "mcp": {
+    "correctness": {
+      "absent": {
+        "blood": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        },
+        "membership_differences": [
+          0,
+          0
+        ],
+        "n_per_run": 16,
+        "ordered_differences": [
+          0,
+          0
+        ],
+        "python": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        }
+      },
+      "broad": {
+        "blood": {
+          "label_errors": null,
+          "repeat_order_changes": 0
+        },
+        "membership_differences": [
+          0,
+          0
+        ],
+        "n_per_run": 64,
+        "ordered_differences": [
+          0,
+          0
+        ],
+        "python": {
+          "label_errors": null,
+          "repeat_order_changes": 0
+        }
+      },
+      "immediate": {
+        "blood": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        },
+        "membership_differences": [
+          0,
+          0
+        ],
+        "n_per_run": 64,
+        "ordered_differences": [
+          0,
+          0
+        ],
+        "python": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        }
+      },
+      "restart": {
+        "blood": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        },
+        "membership_differences": [
+          0,
+          0
+        ],
+        "n_per_run": 64,
+        "ordered_differences": [
+          0,
+          0
+        ],
+        "python": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        }
+      },
+      "revoked": {
+        "blood": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        },
+        "membership_differences": [
+          0,
+          0
+        ],
+        "n_per_run": 16,
+        "ordered_differences": [
+          0,
+          0
+        ],
+        "python": {
+          "label_errors": [
+            0,
+            0
+          ],
+          "repeat_order_changes": 0
+        }
+      }
+    },
+    "documents": 64,
+    "latency": {
+      "absent": {
+        "blood": {
+          "median_ms": 0.8621099999999999,
+          "n": 32,
+          "p95_ms": 1.391451
+        },
+        "python": {
+          "median_ms": 1.3130804999999999,
+          "n": 32,
+          "p95_ms": 1.76757
+        },
+        "slower_blood": []
+      },
+      "archive": {
+        "blood": {
+          "median_ms": 1.479215,
+          "n": 32,
+          "p95_ms": 2.509081
+        },
+        "python": {
+          "median_ms": 4.8130705,
+          "n": 32,
+          "p95_ms": 6.197071
+        },
+        "slower_blood": []
+      },
+      "broad": {
+        "blood": {
+          "median_ms": 2.229746,
+          "n": 128,
+          "p95_ms": 3.09987
+        },
+        "python": {
+          "median_ms": 5.2498615,
+          "n": 128,
+          "p95_ms": 6.914672
+        },
+        "slower_blood": []
+      },
+      "duplicate": {
+        "blood": {
+          "median_ms": 1.7863600000000002,
+          "n": 32,
+          "p95_ms": 2.398321
+        },
+        "python": {
+          "median_ms": 2.0493005,
+          "n": 32,
+          "p95_ms": 3.563782
+        },
+        "slower_blood": []
+      },
+      "immediate": {
+        "blood": {
+          "median_ms": 1.1221700000000001,
+          "n": 128,
+          "p95_ms": 1.612481
+        },
+        "python": {
+          "median_ms": 2.4795305,
+          "n": 128,
+          "p95_ms": 3.534471
+        },
+        "slower_blood": []
+      },
+      "restart": {
+        "blood": {
+          "median_ms": 0.8328245000000001,
+          "n": 128,
+          "p95_ms": 1.664629
+        },
+        "python": {
+          "median_ms": 1.8319554999999998,
+          "n": 128,
+          "p95_ms": 2.475721
+        },
+        "slower_blood": []
+      },
+      "revoked": {
+        "blood": {
+          "median_ms": 0.7833844999999999,
+          "n": 32,
+          "p95_ms": 1.28752
+        },
+        "python": {
+          "median_ms": 1.7214450000000001,
+          "n": 32,
+          "p95_ms": 2.014441
+        },
+        "slower_blood": []
+      },
+      "startup": {
+        "blood": {
+          "median_ms": 7.185651,
+          "n": 4,
+          "p95_ms": 7.608311
+        },
+        "python": {
+          "median_ms": 229.666571,
+          "n": 4,
+          "p95_ms": 252.038156
+        },
+        "slower_blood": []
+      },
+      "write": {
+        "blood": {
+          "median_ms": 4.0733115,
+          "n": 128,
+          "p95_ms": 6.333252
+        },
+        "python": {
+          "median_ms": 4.660781500000001,
+          "n": 128,
+          "p95_ms": 9.162963
+        },
+        "slower_blood": []
+      }
+    },
+    "peak_kib": {
+      "blood": [
+        14600,
+        14440
+      ],
+      "python": [
+        42948,
+        42900
+      ]
+    }
+  },
+  "rank": {
+    "absent": {
+      "cases": 80,
+      "extra_answers": 0,
+      "first_differences": 0,
+      "missed_answers": 0,
+      "ordered_differences": 0
+    },
+    "binary_sha256": "c3b06380bd0de29c7ef9588b70417a0ce2d03a4b728740e6d5371601f63e6aa8",
+    "blood": {
+      "absent_cases": 80,
+      "abstained": 80,
+      "median_ms": 3.8813925348222256,
+      "p95_ms": 5.983791314065456,
+      "peak_kib": 11568,
+      "repeated_differences": 0,
+      "target_cases": 160,
+      "target_hits": 160
+    },
+    "broad": {
+      "cases": 80,
+      "extra_answers": 0,
+      "first_differences": 0,
+      "missed_answers": 0,
+      "ordered_differences": 0
+    },
+    "documents": 1024,
+    "exact": {
+      "cases": 80,
+      "extra_answers": 0,
+      "first_differences": 0,
+      "missed_answers": 0,
+      "ordered_differences": 0
+    },
+    "python": {
+      "absent_cases": 80,
+      "abstained": 80,
+      "median_ms": 18.992925062775612,
+      "p95_ms": 25.99911577999592,
+      "peak_kib": 46276,
+      "repeated_differences": 0,
+      "target_cases": 160,
+      "target_hits": 160
+    },
+    "queries": 320,
+    "question": {
+      "cases": 80,
+      "extra_answers": 0,
+      "first_differences": 0,
+      "missed_answers": 0,
+      "ordered_differences": 0
+    },
+    "workload_sha256": "7245829993dde52268f4845193d9230b5f8ee8d2d41fc26173a9cce9dde2af10"
+  }
+}

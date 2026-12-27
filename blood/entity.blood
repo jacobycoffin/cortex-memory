@@ -1,0 +1,144 @@
+namespace cortex
+
+fn entity_operation(op: str) -> bool {
+    let names: Vec<str> = ["aliases","resolve","timeline","changes","entity-summary"]
+    names.contains(op)
+}
+
+// Alias keys fold articles before separator normalization, not after.
+fn entity_key(arg: str) -> str {
+    let value = arg.trim()
+    let a: u64 = 0
+    let b = value.len()
+    let punctuation: Vec<u8> = [46,44,59,58,33,63,34,39,40,41,91,93]
+    while a < b && punctuation.contains(value.byte(a)) { a += 1 }
+    while b > a && punctuation.contains(value.byte(b-1)) { b -= 1 }
+    let buf = std.bytes.Bytes.new()
+    let gap = false
+    for i in a..b {
+        let c = value.byte(i)
+        if c == 32 || (c >= 9 && c <= 13) { gap = buf.len() > 0 }
+        else {
+            if gap { buf.push_byte(32); gap = false }
+            if c >= 65 && c <= 90 { buf.push_byte(c+32) } else { buf.push_byte(c) }
+        }
+    }
+    let lower = buf.to_str() ?? ""
+    let start: u64 = 0
+    if lower.starts_with("the ") { start = 4 }
+    else if lower.starts_with("an ") { start = 3 }
+    else if lower.starts_with("a ") { start = 2 }
+    let out = std.bytes.Bytes.new()
+    gap = false
+    for i in start..lower.len() {
+        let c = lower.byte(i)
+        if c == 32 || c == 45 || c == 95 { gap = out.len() > 0 }
+        else {
+            if gap { out.push_byte(32); gap = false }
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn entity_query(op: str, aliases: bool) -> str {
+    let sql = "WITH input AS (SELECT json_extract(?1,'$[0]') AS name,json_extract(?1,'$[1]') AS folded), "
+    if aliases {
+        sql.push("trail AS (SELECT entity_id,alias,hits,coalesce(source,'') AS source FROM entity_aliases,input WHERE entity_id=name ORDER BY hits DESC,alias), ")
+        sql.push("canonical AS (SELECT entity_id FROM entity_aliases,input WHERE length(folded)>=3 AND alias_key=folded ORDER BY hits DESC LIMIT 1) ")
+    } else {
+        sql.push("trail(entity_id,alias,hits,source) AS (SELECT NULL,NULL,NULL,NULL FROM input WHERE 0), canonical(entity_id) AS (SELECT NULL FROM input WHERE 0) ")
+    }
+    if op == "aliases" { sql.push("SELECT json_object('entity_id',entity_id,'alias',alias,'hits',hits,'source',source) FROM trail"); return sql }
+    if op == "resolve" { sql.push("SELECT json_quote(entity_id) FROM canonical"); return sql }
+    sql.push(r#",names AS (SELECT name FROM input UNION SELECT entity_id FROM canonical UNION SELECT alias FROM trail), "#)
+    sql.push(r#"facts AS MATERIALIZED (SELECT DISTINCT m.rowid AS seq,m.id,m.kind,m.content,m.state,m.supersedes_id, "#)
+    sql.push(r#"CASE WHEN julianday(m.observed_at) IS NOT NULL THEN m.observed_at WHEN julianday(m.created_at) IS NOT NULL THEN m.created_at END AS stamp "#)
+    sql.push(r#"FROM memories m,json_each(CASE WHEN json_valid(m.entities_json) THEN m.entities_json ELSE '[]' END) e "#)
+    sql.push(r#"WHERE e.value IN names AND m.state IN ('active','cold','archived','suppressed') ORDER BY seq LIMIT 200), "#)
+    sql.push(r#"pairs AS (SELECT old.id AS old_id,new.id AS new_id,old.content AS was,new.content AS now,new.stamp AS stamp,new.seq AS seq "#)
+    sql.push(r#"FROM facts new JOIN facts old ON old.id=new.supersedes_id) "#)
+    if op == "timeline" {
+        sql.push(r#"SELECT json_object('memory_id',id,'kind',kind,'state',state,'content',content,'when',CASE WHEN stamp GLOB '????-??-??T??:??:??.???[+-]??:??' THEN substr(stamp,1,19)||iif(substr(stamp,21,3)='000','','.'||substr(stamp,21,3)||'000')||substr(stamp,24) ELSE stamp END, "#)
+        sql.push(r#"'change',coalesce((SELECT 'replaced by '||substr(new_id,1,8) FROM pairs WHERE old_id=facts.id ORDER BY seq LIMIT 1), "#)
+        sql.push(r#"(SELECT 'replaces '||substr(old_id,1,8) FROM pairs WHERE new_id=facts.id),'')) FROM facts ORDER BY stamp IS NULL,stamp,seq "#)
+    } else if op == "changes" {
+        sql.push("SELECT json_object('old_id',old_id,'new_id',new_id,'was',was,'now',now,'when',CASE WHEN stamp GLOB '????-??-??T??:??:??.???[+-]??:??' THEN substr(stamp,1,19)||iif(substr(stamp,21,3)='000','','.'||substr(stamp,21,3)||'000')||substr(stamp,24) ELSE stamp END) FROM pairs ORDER BY stamp,seq")
+    } else {
+        sql.push(r#"SELECT json_object('entity',(SELECT name FROM input),'events',count(*),'changes',(SELECT count(*) FROM pairs), "#)
+        sql.push(r#"'first',substr(min(stamp),1,10),'last',substr(max(stamp),1,10), "#)
+        sql.push(r#"'kinds',(SELECT json_group_object(kind,n) FROM (SELECT kind,count(*) n FROM facts GROUP BY kind)), "#)
+        sql.push(r#"'states',(SELECT json_group_object(state,n) FROM (SELECT state,count(*) n FROM facts GROUP BY state))) FROM facts "#)
+    }
+    sql
+}
+
+// Private lifecycle transaction only. A named operator is mandatory. Preserve
+// both node records and refuse stale undo instead of overwriting later edits.
+@derive(std.Json)
+struct MergeConsent { source: str, target: str, actor: str }
+@derive(std.Json)
+struct MergeNames { id: str, names: Vec<str> }
+@derive(std.Json)
+struct MergeChange { id: str, before: Vec<str>, after: Vec<str> }
+
+priv fn alias_snapshot() -> str {
+    "SELECT json_group_array(json_object('entity_id',entity_id,'alias_key',alias_key,'alias',alias,'source',source,'hits',hits,'created_at',created_at,'updated_at',updated_at)) FROM (SELECT * FROM entity_aliases WHERE entity_id=wanted ORDER BY alias_key)"
+}
+
+fn apply_entity(db: u64, arg: str) -> str needs { SQLite, CueRegex } {
+    let c = try { std.json.decode<MergeConsent>(arg)? } catch { std.json.Bad { .. } => return "" }
+    let source = c.source.trim()
+    let target = c.target.trim()
+    if !safe_field(source) || !safe_field(target) || !safe_field(c.actor) || entity_key(source)==entity_key(target) { return "" }
+    if refused_write(source,target,c.actor) { return "" }
+    let schema = "CREATE TABLE IF NOT EXISTS entity_merges(merge_id TEXT PRIMARY KEY,source_id TEXT NOT NULL,target_id TEXT NOT NULL,aliases_moved INTEGER NOT NULL DEFAULT 0,aliases_dropped INTEGER NOT NULL DEFAULT 0,memories_touched INTEGER NOT NULL DEFAULT 0,alias_rows_json TEXT NOT NULL DEFAULT '{}',memory_rows_json TEXT NOT NULL DEFAULT '[]',by TEXT NOT NULL,at TEXT NOT NULL,undone_at TEXT); CREATE INDEX IF NOT EXISTS idx_entity_merges_at ON entity_merges(at);"
+    if !exec_sql(db,schema) { return "" }
+    let input: Vec<str> = [source.clone(),target.clone(),c.actor.clone()]
+    if select_rows(db,"CREATE TEMP TABLE request AS SELECT lower(hex(randomblob(6))) AS mid,?1->>0 AS src,?1->>1 AS dst,?1->>2 AS actor",std.json.encode(input),true)!="[]" { return "" }
+    let snap = alias_snapshot()
+    if !exec_sql(db,"CREATE TEMP TABLE original AS SELECT wanted,($snap) AS data FROM (SELECT src AS wanted FROM request UNION ALL SELECT dst FROM request)") { return "" }
+    let aliases = select_rows(db,"SELECT json_quote(alias_key) FROM entity_aliases WHERE entity_id=?1",source,true)
+    let keys = try { std.json.decode<Vec<str>>(aliases)? } catch { std.json.Bad { .. } => return "" }
+    if keys.is_empty() { return "" }
+    keys.push(entity_key(source))
+    let raw = select_rows(db,"SELECT json_object('id',id,'names',json(entities_json)) FROM memories WHERE json_array_length(entities_json)>0 ORDER BY id","",false)
+    let records = try { std.json.decode<Vec<MergeNames>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let changes: Vec<MergeChange> = []
+    for row in records {
+        let after: Vec<str> = []
+        let touched = false
+        for name in row.names {
+            let value = name.clone()
+            if keys.contains(entity_key(name)) { value = target.clone(); touched = true }
+            if !value.is_empty() && !after.contains(value) { after.push(value) }
+        }
+        if touched && std.json.encode(after)!=std.json.encode(row.names) {
+            changes.push(MergeChange {id:row.id.clone(),before:row.names.clone(),after})
+        }
+    }
+    if select_rows(db,"CREATE TEMP TABLE edits AS SELECT value->>'id' AS uid,value->'after' AS names FROM json_each(?1)",std.json.encode(changes),true)!="[]" { return "" }
+    if scalar(db,"SELECT count(*) FROM edits JOIN guarded ON uid=id")!=0 { return "" }
+    let sql = "UPDATE memories SET entities_json=edits.names FROM edits WHERE id=uid; "
+    sql.push("INSERT INTO entity_aliases(entity_id,alias_key,alias,source,hits,created_at,updated_at) SELECT dst,alias_key,alias,source,hits,created_at,updated_at FROM entity_aliases,request WHERE entity_id=src ON CONFLICT(entity_id,alias_key) DO UPDATE SET hits=entity_aliases.hits+excluded.hits; ")
+    sql.push("DELETE FROM entity_aliases WHERE entity_id=(SELECT src FROM request)")
+    if !exec_sql(db,sql) { return "" }
+    let log = "WITH snapshots AS (SELECT src,dst,mid,actor,a.data AS prior,b.data AS kept FROM request JOIN original a ON a.wanted=src JOIN original b ON b.wanted=dst), stats AS (SELECT *, (SELECT count(*) FROM json_each(prior) p JOIN json_each(kept) k ON (p.value->>'alias_key')=(k.value->>'alias_key')) AS dropped FROM snapshots) "
+    log.push("INSERT INTO entity_merges SELECT mid,src,dst,json_array_length(prior)-dropped,dropped,json_array_length(?1),json_object('source',json(prior),'target',json(kept),'post',json(($snap))),?1,actor,stamp,NULL FROM stats,clock,(SELECT dst AS wanted FROM request) RETURNING json_object('merge_id',merge_id,'aliases_moved',aliases_moved,'aliases_dropped',aliases_dropped,'memories_touched',memories_touched)")
+    let result = select_rows(db,log,std.json.encode(changes),true)
+    if result=="[]" { return "" }
+    result
+}
+
+fn undo_entity(db: u64, mid: str) -> str needs { SQLite } {
+    if select_rows(db,"CREATE TEMP TABLE undo_entry AS SELECT *,target_id AS wanted FROM entity_merges WHERE merge_id=?1 AND undone_at IS NULL",mid,true)!="[]" { return "" }
+    let snap = alias_snapshot()
+    let valid = "SELECT count(*) FROM undo_entry WHERE alias_rows_json->'post'=($snap) AND NOT EXISTS(SELECT 1 FROM entity_aliases WHERE entity_id=source_id) AND NOT EXISTS(SELECT 1 FROM json_each(memory_rows_json) e LEFT JOIN memories m ON m.id=(e.value->>'id') WHERE m.id IS NULL OR m.id IN guarded OR json(m.entities_json) IS NOT (e.value->'after'))"
+    if scalar(db,valid)!=1 { return "" }
+    let sql = "UPDATE memories SET entities_json=e.value->'before' FROM undo_entry,json_each(memory_rows_json) e WHERE memories.id=(e.value->>'id'); "
+    sql.push("DELETE FROM entity_aliases WHERE entity_id=(SELECT target_id FROM undo_entry) AND alias_key IN (SELECT s.value->>'alias_key' FROM undo_entry,json_each(alias_rows_json->'source') s); ")
+    sql.push("INSERT INTO entity_aliases(entity_id,alias_key,alias,source,hits,created_at,updated_at) SELECT a.value->>'entity_id',a.value->>'alias_key',a.value->>'alias',a.value->>'source',a.value->>'hits',a.value->>'created_at',a.value->>'updated_at' FROM undo_entry,json_each(alias_rows_json) sides,json_each(sides.value) a WHERE sides.key IN ('source','target') AND a.value->>'entity_id'=CASE sides.key WHEN 'source' THEN source_id ELSE target_id END AND (a.value->>'alias_key') IN (SELECT s.value->>'alias_key' FROM json_each(alias_rows_json->'source') s); ")
+    sql.push("UPDATE entity_merges SET undone_at=(SELECT stamp FROM clock) WHERE merge_id=(SELECT merge_id FROM undo_entry) AND undone_at IS NULL")
+    if !exec_sql(db,sql) || scalar(db,"SELECT changes()")!=1 { return "" }
+    select_rows(db,"SELECT json_object('undone',json('true'),'merge_id',merge_id) FROM undo_entry","",false)
+}

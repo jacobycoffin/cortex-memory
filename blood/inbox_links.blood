@@ -1,0 +1,78 @@
+namespace cortex
+
+// The operator must not create a traversal between two different audiences.
+fn link_inbox(db:u64,total:i32) -> bool needs { SQLite } {
+    let fence=provider_fence()
+    if scalar(db,"SELECT count(*) FROM selection q WHERE (SELECT count(*) FROM memories m WHERE m.id IN (q.src_id,q.dst_id) AND $fence)=2")!=total { return false }
+    if !exec_sql(db,r#"CREATE TEMP TABLE links AS WITH pairs AS (
+        SELECT s.*, (SELECT e.rowid FROM edges e WHERE (e.src_id=s.src_id AND e.dst_id=s.dst_id) OR (e.src_id=s.dst_id AND e.dst_id=s.src_id)
+            ORDER BY relation='sleep_replay',weight DESC,evidence_count DESC LIMIT 1) existing
+        FROM selection s JOIN memories a ON a.id=s.src_id JOIN memories b ON b.id=s.dst_id
+        WHERE s.src_id<>s.dst_id AND json(a.scope_json)='{}' AND json(b.scope_json)='{}'
+        AND a.state IN ('active','cold') AND b.state IN ('active','cold') AND a.dirty=0 AND b.dirty=0),
+    plan AS (SELECT p.*,p.kind='association_reinforcement' AND existing IS NOT NULL AND note='reinforce_existing' reinforce,
+        e.src_id old_a,e.dst_id old_b,e.relation old_relation FROM pairs p LEFT JOIN edges e ON e.rowid=p.existing),
+    projected AS (SELECT *,
+        CASE WHEN reinforce THEN old_a WHEN note IN ('a_supports_b','meaningful_dependency') THEN src_id WHEN note='b_supports_a' THEN dst_id ELSE min(src_id,dst_id) END a,
+        CASE WHEN reinforce THEN old_b WHEN note IN ('a_supports_b','meaningful_dependency') THEN dst_id WHEN note='b_supports_a' THEN src_id ELSE max(src_id,dst_id) END b,
+        CASE WHEN reinforce THEN old_relation WHEN note IN ('a_supports_b','b_supports_a','meaningful_dependency') THEN 'supports'
+             WHEN note IN ('same_context','same_subject','useful_together') THEN note ELSE 'operator_link' END rel,
+        CASE WHEN reinforce THEN 'You confirmed that the existing '||replace(old_relation,'_',' ')||' connection is still useful and deserves stronger influence.'
+             WHEN note IN ('a_supports_b','meaningful_dependency') THEN 'You approved this because Memory A supports or explains Memory B.'
+             WHEN note='b_supports_a' THEN 'You approved this because Memory B supports or explains Memory A.'
+             WHEN note='same_subject' THEN 'You approved this because both memories describe the same durable subject.'
+             WHEN note='same_context' THEN 'You approved this because both memories are useful in the same durable context.'
+             WHEN note='useful_together' THEN 'You approved this because recalling either memory should make the other useful.'
+             ELSE 'You approved this pair as a durable connection the agent should be able to follow.' END ||
+             iif(note='','',' Your note: '||substr(note,1,300)) explanation FROM plan)
+    SELECT p.*,CASE WHEN e.src_id IS NOT NULL THEN json_object('src_id',a,'dst_id',b,'relation',rel,'weight',e.weight,'evidence_count',e.evidence_count,
+        'created_at',e.created_at,'last_reinforced_at',e.last_reinforced_at) END prior_edge,
+        min(1.0,max(0.25,coalesce(p.score,0),coalesce(e.weight,0))) strength,coalesce(e.evidence_count,0)+1 witnesses
+        FROM projected p LEFT JOIN edges e ON e.src_id=p.a AND e.dst_id=p.b AND e.relation=p.rel;
+    CREATE UNIQUE INDEX distinct_links ON links(a,b,rel)"#) || scalar(db,"SELECT count(*) FROM links")!=total { return false }
+    if !exec_sql(db,r#"INSERT INTO edges(src_id,dst_id,relation,weight,evidence_count,created_at,last_reinforced_at)
+        SELECT a,b,rel,strength,witnesses,stamp,stamp FROM links WHERE true
+        ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET weight=excluded.weight,evidence_count=excluded.evidence_count,last_reinforced_at=excluded.last_reinforced_at"#) || scalar(db,"SELECT changes()")!=total { return false }
+    let sql="INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,source_ref,metadata_json,created_at) SELECT ${storage_uuid()},"
+    sql.push(r#"a,b,rel,'operator_review',rid,explanation,'review:'||rid,json_object('proposal_id',proposal_id,'reason_code',substr(coalesce(nullif(note,''),'cli_review'),1,80),
+        'proposal_evidence_count',evidence_count,'memory_a',src_id,'memory_b',dst_id),stamp FROM links"#)
+    if !exec_sql(db,sql) || scalar(db,"SELECT changes()")!=total { return false }
+    if !exec_sql(db,r#"UPDATE operator_review_decisions AS d SET prior_json=json_set(d.prior_json,'$.edge',json(l.prior_edge)),
+        effect_json=json_set(d.effect_json,'$.edge',json_object('src_id',l.a,'dst_id',l.b,'relation',l.rel,'explanation',l.explanation,
+        'memory_a',l.src_id,'memory_b',l.dst_id,'created',json(iif(l.prior_edge IS NULL,'true','false')),'weight',l.strength,'evidence_count',l.witnesses))
+        FROM links l WHERE d.review_id=l.rid"#) || scalar(db,"SELECT changes()")!=total { return false }
+    true
+}
+
+fn unlink_inbox(db:u64) -> bool needs { SQLite } {
+    if !exec_sql(db,r#"CREATE TEMP TABLE unlinked AS SELECT e.rowid edge_row,v.rowid evidence_row,r.prior_json->'edge' prior_edge
+        FROM reversal r JOIN edges e ON e.src_id=r.effect_json->'edge'->>'src_id' AND e.dst_id=r.effect_json->'edge'->>'dst_id' AND e.relation=r.effect_json->'edge'->>'relation'
+        JOIN edge_evidence v ON v.src_id=e.src_id AND v.dst_id=e.dst_id AND v.relation=e.relation
+        WHERE e.weight=r.effect_json->'edge'->>'weight' AND e.evidence_count=r.effect_json->'edge'->>'evidence_count'
+          AND e.last_reinforced_at=r.created_at AND v.evidence_type='operator_review' AND v.evidence_key=r.review_id AND v.created_at=r.created_at"#) || scalar(db,"SELECT count(*) FROM unlinked")!=1 { return false }
+    if !exec_sql(db,"DELETE FROM edge_evidence WHERE rowid IN (SELECT evidence_row FROM unlinked)") || scalar(db,"SELECT changes()")!=1 { return false }
+    if scalar(db,"SELECT count(*) FROM unlinked WHERE prior_edge='null'")==1 {
+        return exec_sql(db,"DELETE FROM edges WHERE rowid IN (SELECT edge_row FROM unlinked) AND NOT EXISTS(SELECT 1 FROM edge_evidence v WHERE v.src_id=edges.src_id AND v.dst_id=edges.dst_id AND v.relation=edges.relation)") && scalar(db,"SELECT changes()") == 1
+    }
+    exec_sql(db,r#"UPDATE edges SET weight=prior_edge->>'weight',evidence_count=prior_edge->>'evidence_count',last_reinforced_at=prior_edge->>'last_reinforced_at'
+        FROM unlinked WHERE edges.rowid=edge_row AND edges.created_at=prior_edge->>'created_at'"#) && scalar(db,"SELECT changes()")==1
+}
+
+// Explicit decisions may name different absolute weights, never the same
+// connection twice. Bulk review has its own uniformity and preview contract.
+fn downscale_selection(db:u64,total:i32) -> bool needs { SQLite } {
+    if !exec_sql(db,r#"CREATE TEMP TABLE scales AS SELECT s.rid,e.*,s.details_json->>'next_weight' target
+        FROM selection s JOIN edges e ON e.src_id=s.src_id AND e.dst_id=s.dst_id
+        AND e.relation=coalesce(nullif(s.details_json->>'relation',''),'related')
+        WHERE json_type(s.details_json,'$.next_weight') IN ('integer','real') AND json_type(s.details_json,'$.prior_weight') IN ('integer','real')
+          AND s.details_json->>'prior_weight'=e.weight AND (s.details_json->>'next_weight')>0 AND (s.details_json->>'next_weight')<=e.weight AND e.weight<=1;
+        CREATE UNIQUE INDEX distinct_scales ON scales(src_id,dst_id,relation)"#) || scalar(db,"SELECT count(*) FROM scales")!=total { return false }
+    if !exec_sql(db,r#"UPDATE operator_review_decisions AS d SET
+        prior_json=json_set(d.prior_json,'$.edge',json_object('src_id',s.src_id,'dst_id',s.dst_id,'relation',s.relation,'weight',s.weight,
+        'evidence_count',s.evidence_count,'created_at',s.created_at,'last_reinforced_at',s.last_reinforced_at)),
+        effect_json=json_set(d.effect_json,'$.edge',json_object('src_id',s.src_id,'dst_id',s.dst_id,'relation',s.relation))
+        FROM scales s WHERE d.review_id=s.rid"#) || scalar(db,"SELECT changes()")!=total { return false }
+    if !exec_sql(db,r#"UPDATE edges SET weight=s.target FROM scales s WHERE edges.src_id=s.src_id AND edges.dst_id=s.dst_id
+        AND edges.relation=s.relation AND edges.weight=s.weight"#) || scalar(db,"SELECT changes()")!=total { return false }
+    scalar(db,"SELECT count(*) FROM scales s JOIN edges e USING(src_id,dst_id,relation) WHERE e.weight=s.target")==total
+}

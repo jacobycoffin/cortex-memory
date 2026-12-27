@@ -1,0 +1,77 @@
+namespace cortex
+
+// Diagnostic only. A passing gate does not enable enforcement.
+fn monitor_gate() -> str {
+    let sql = ""
+    sql.push(r#"WITH labels AS (SELECT decision,calibrated_probability AS p,outcome IN ('helpful','validated') AS good "#)
+    sql.push(r#"FROM metacognitive_predictions WHERE outcome IN ('helpful','validated','harmful','corrected')), "#)
+    sql.push(r#"bins AS (SELECT count(*) AS n,avg(p) AS predicted,avg(good) AS observed FROM labels "#)
+    sql.push(r#"GROUP BY CASE WHEN p>=1 THEN 4 ELSE cast(p*5 AS INTEGER) END), "#)
+    sql.push(r#"totals AS (SELECT count(*) AS n,count(*) FILTER (WHERE decision='use') AS uses, "#)
+    sql.push(r#"count(*) FILTER (WHERE decision='use' AND NOT good) AS harmful,avg((p-good)*(p-good)) AS brier FROM labels), "#)
+    sql.push(r#"metrics AS (SELECT *,1.0*harmful/uses AS risk,(SELECT sum(n*abs(predicted-observed)) FROM bins)/n AS ece FROM totals) "#)
+    sql.push(r#"SELECT json_object('labels',n,'use_labels',uses,'harmful_use',harmful,'brier_score',round(brier,6), "#)
+    sql.push(r#"'expected_calibration_error',round(ece,6),'harmful_use_rate',round(risk,6), "#)
+    sql.push(r#"'requested_mode','enforce','effective_mode_until_ready','shadow', "#)
+    sql.push(r#"'claim_boundary','Passing this gate permits a controlled enforcement trial; it does not prove introspection or consciousness.', "#)
+    sql.push(r#"'ready',json(CASE WHEN n>=50 AND uses>=20 AND risk<=0.10 AND brier<=0.20 AND ece<=0.15 THEN 'true' ELSE 'false' END), "#)
+    sql.push(r#"'checks',json_array( "#)
+    sql.push(r#"json_object('key','labels','label','Representative labeled outcomes','value',n,'target',50,'passed',json(CASE WHEN n>=50 THEN 'true' ELSE 'false' END)), "#)
+    sql.push(r#"json_object('key','brier','label','Brier score','value',round(brier,6),'direction','at_most','target',0.2,'passed',json(CASE WHEN brier<=0.2 THEN 'true' ELSE 'false' END)), "#)
+    sql.push(r#"json_object('key','ece','label','Expected calibration error','value',round(ece,6),'direction','at_most','target',0.15,'passed',json(CASE WHEN ece<=0.15 THEN 'true' ELSE 'false' END)), "#)
+    sql.push(r#"json_object('key','selective_risk','label','Harmful rate among use decisions','value',round(risk,6),'direction','at_most','target',0.1,'passed',json(CASE WHEN uses>=20 AND risk<=0.1 THEN 'true' ELSE 'false' END)))) FROM metrics "#)
+    sql
+}
+
+fn calibration_query() -> str {
+    let sql = ""
+    sql.push(r#"WITH input AS (SELECT max(0.0,min(1.0,json_extract(?1,'$.raw_probability'))) AS raw, "#)
+    sql.push(r#"coalesce(nullif(substr(trim(json_extract(?1,'$.task_type')),1,80),''),'general') AS task, "#)
+    sql.push(r#"coalesce(nullif(substr(trim(json_extract(?1,'$.source_category')),1,80),''),'AGENT_INFERENCE') AS source "#)
+    sql.push(r#"WHERE json_type(?1,'$.raw_probability') IN ('real','integer')), "#)
+    sql.push(r#"scopes(priority,scope,gate) AS (VALUES (1,'task_source',8),(2,'task',16),(3,'global',24)), "#)
+    sql.push(r#"evidence AS (SELECT p.*,outcome IN ('helpful','validated') AS good FROM metacognitive_predictions p JOIN input "#)
+    sql.push(r#"WHERE outcome IN ('helpful','validated','harmful','corrected') "#)
+    sql.push(r#"AND min(4,cast(raw_probability*5 AS INTEGER))=min(4,cast(raw*5 AS INTEGER))), "#)
+    sql.push(r#"counts AS (SELECT priority,scope,gate,raw,count(e.prediction_id) AS n,coalesce(sum(good),0) AS positive "#)
+    sql.push(r#"FROM scopes CROSS JOIN input LEFT JOIN evidence e ON (priority=3 OR e.task_type=input.task) "#)
+    sql.push(r#"AND (priority>1 OR e.source_category=input.source) GROUP BY priority), "#)
+    sql.push(r#"chosen AS (SELECT *, (positive+2.0)/(n+4.0) AS rate,CASE WHEN n>=gate THEN min(0.45,n/(n+24.0)) ELSE 0.0 END AS w "#)
+    sql.push(r#"FROM counts ORDER BY CASE WHEN n>=gate THEN priority ELSE 4 END,priority DESC LIMIT 1) "#)
+    sql.push(r#"SELECT json_object('probability',round((1-w)*raw+w*rate,6),'raw_probability',round(raw,6), "#)
+    sql.push(r#"'scope',CASE WHEN n>=gate THEN scope ELSE 'prior' END,'sample_count',n, "#)
+    sql.push(r#"'positive_count',CASE WHEN n>=gate THEN positive ELSE 0 END,'observed_rate',CASE WHEN n>=gate THEN round(rate,6) END, "#)
+    sql.push(r#"'weight',round(w,6)) FROM chosen "#)
+    sql
+}
+
+// Current rank candidates exclude superseded rows. Monitor without enforcement.
+fn assessment_query() -> str {
+    let sql = ""
+    sql.push(r#"WITH selected AS (SELECT j.key AS pos,m.*,j.value->>'direct' AS direct, "#)
+    sql.push(r#"coalesce(nullif(m.origin_source_category,''),nullif(m.source_category,''),'AGENT_INFERENCE') AS category, "#)
+    sql.push(r#"success_count+confirmed_count+helpful_count+validated_count AS positive,harmful_count+false_positive_count AS negative, "#)
+    sql.push(r#"CASE kind WHEN 'identity' THEN 3650.0 WHEN 'preference' THEN 1825.0 WHEN 'decision' THEN 365.0 WHEN 'procedure' THEN 365.0 WHEN 'semantic' THEN 180.0 WHEN 'episode' THEN 60.0 WHEN 'operational' THEN 21.0 WHEN 'prospective' THEN 365.0 WHEN 'schema' THEN 730.0 ELSE 120 END AS hl FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id')), "#)
+    sql.push(r#"f AS (SELECT *,CASE category WHEN 'TOOL_VERIFIED' THEN 0.92 WHEN 'USER_EXPLICIT' THEN 0.88 WHEN 'USER_STATED' THEN 0.82 WHEN 'DOCUMENT_EXTRACTED' THEN 0.8 WHEN 'OPERATOR_APPROVED' THEN 0.72 WHEN 'AUTOMATIC_APPROVED' THEN 0.66 WHEN 'REFLECTION' THEN 0.62 WHEN 'AGENT_INFERENCE' THEN 0.52 WHEN 'AGENT_PROPOSED' THEN 0.48 ELSE 0.66 END AS provenance,round(confidence,6) AS conf,round(trust,6) AS tr, "#)
+    sql.push(r#"round(currentness_confidence,6) AS currentness,round(direct,6) AS relevance, "#)
+    sql.push(r#"round((positive+2.0)/(positive+negative+4.0),6) AS feedback, "#)
+    sql.push(r#"round(min(1.0,max(0.0,volatility*(julianday('now')-julianday(updated_at))/hl)),6) AS stale, "#)
+    sql.push(r#"round(1.0*negative/max(1,used_count+negative),6) AS wrong, "#)
+    sql.push(r#"round(max(0.0,min(1.0,(positive+1.5)/(used_count+3.0)-0.7*negative/max(3.0,used_count+negative+2.0))),6) AS utility FROM selected), "#)
+    sql.push(r#"raw AS (SELECT *,max(0.0,min(1.0,0.20*conf+0.16*tr+0.14*currentness+0.13*utility+0.13*relevance+ "#)
+    sql.push(r#"0.10*(1.0-stale)+0.08*provenance+0.06*feedback-0.18*wrong-0.16*(dirty<>0)-0.03*(state='cold'))) AS p, "#)
+    sql.push(r#"CASE WHEN provenance>=0.80 THEN 'Strong source provenance'||CASE WHEN relevance>=0.65 THEN '; strong direct match' "#)
+    sql.push(r#"WHEN feedback>=0.70 THEN '; helpful outcome history' ELSE '' END "#)
+    sql.push(r#"WHEN relevance>=0.65 THEN 'Strong direct match'||CASE WHEN feedback>=0.70 THEN '; helpful outcome history' ELSE '' END "#)
+    sql.push(r#"WHEN feedback>=0.70 THEN 'Helpful outcome history' ELSE 'Mixed supporting signals' END AS strength_text, "#)
+    sql.push(r#"CASE WHEN dirty THEN '; dependent evidence changed' WHEN stale>=0.40 THEN '; elevated stale-data risk' "#)
+    sql.push(r#"WHEN wrong>=0.15 THEN '; prior harmful outcomes' WHEN provenance<0.60 THEN '; inferred rather than verified' ELSE '' END AS warning FROM f) "#)
+    sql.push(r#"SELECT json_object('memory_id',id,'source_category',category,'raw_probability',round(p,6),'calibrated_probability',round(p,6), "#)
+    sql.push(r#"'decision',CASE WHEN p>=0.70 THEN 'use' WHEN p>=0.48 THEN 'verify' ELSE 'abstain' END, "#)
+    sql.push(r#"'reason',strength_text||warning||CASE WHEN p<0.70 THEN '; outcome calibration is still sparse.' ELSE '.' END, "#)
+    sql.push(r#"'calibration_scope','prior','calibration_samples',0,'features',json_object('source_prior',provenance,'memory_confidence',conf, "#)
+    sql.push(r#"'trust',tr,'currentness',currentness,'utility',utility,'direct_relevance',relevance,'feedback_signal',feedback, "#)
+    sql.push(r#"'stale_risk',stale,'wrong_rate',wrong,'dirty',json(CASE WHEN dirty THEN 'true' ELSE 'false' END), "#)
+    sql.push(r#"'superseded',json('false'),'state',state)) FROM raw ORDER BY pos "#)
+    sql
+}

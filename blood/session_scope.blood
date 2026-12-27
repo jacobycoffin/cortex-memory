@@ -1,0 +1,43 @@
+namespace cortex
+
+// Distinct from rewrite: short named topics without a pointer are standalone.
+@derive(std.Json)
+struct ScopeQuery { query:str, ids:Vec<str> }
+@derive(std.Json)
+struct ScopePreview { elliptical:bool, bonuses:Vec<f64> }
+
+fn session_preview(db:u64,arg:str,ctx:str) -> str needs { SQLite,CueRegex } {
+    let q=try { std.json.decode<ScopeQuery>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if q.ids.len()>64 || q.query.len()>240 || q.query.contains("\0") || credential(q.query) || protected_class(q.query)!="technical" { return "" }
+    let text=lower_ascii(q.query)
+    for i in 0..text.len() { if text.byte(i)>=128 { return "" } }
+    let filler:Vec<str>=["a", "about", "actually", "again", "ahead", "also", "an", "and", "another", "are", "at", "be", "been", "but", "by", "can", "could", "did", "do", "does", "for", "from", "get", "go", "got", "had", "has", "have", "here", "how", "i", "in", "instead", "is", "it", "its", "just", "made", "make", "me", "my", "next", "no", "not", "now", "of", "off", "ok", "okay", "on", "one", "ones", "or", "other", "our", "out", "please", "really", "same", "should", "sure", "that", "the", "them", "then", "there", "these", "they", "this", "those", "to", "too", "up", "use", "was", "we", "were", "what", "when", "where", "which", "why", "will", "with", "would", "yeah", "yes", "you", "your"]
+    let deictic:Vec<str>=["again", "another", "former", "instead", "it", "its", "last", "one", "ones", "other", "previous", "same", "second", "that", "these", "third", "this", "those"]
+    let spans=spans_for(text,r#"()([a-z0-9][a-z0-9_'-]*)"#)
+    let count:u64=0
+    let pointer=false
+    for i in 0..(spans.len()/2) {
+        let word=cut_text(text,spans[2*i],spans[2*i+1])
+        if deictic.contains(word) { pointer=true }
+        if !filler.contains(word) { count+=1 }
+    }
+    let elliptical=!text.trim().is_empty() && (count==0 || (pointer && count<=2))
+    let recent:Vec<str>=[]
+    if elliptical && scalar(db,"SELECT count(*) FROM pragma_table_info('access_log') WHERE name='blood_channel'")==1 {
+        let sql="SELECT json_array(m.id,m.content) FROM access_log a JOIN memories m ON m.id=a.memory_id WHERE a.blood_channel=?1->>0 AND a.session_id=?1->>1 AND ${provider_fence()} GROUP BY m.id ORDER BY max(a.created_at) DESC,m.id LIMIT 20"
+        let rows=select_rows(db,sql,ctx,true)
+        let seen=try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return "" }
+        for pair in seen {
+            if pair.len()==2 && safe_field(pair[1]) && !refused_write("","",pair[1]) && protected_class(pair[1])=="technical" { recent.push(pair[0].clone()) }
+        }
+    }
+    let bonuses:Vec<f64>=[]
+    for id in q.ids {
+        let bonus:f64=0.0
+        for i in 0..recent.len() {
+            if recent[i]==id { bonus=0.06*(1.0-i.to_f64()/recent.len().to_f64()); break }
+        }
+        bonuses.push(bonus)
+    }
+    std.json.encode(ScopePreview { elliptical,bonuses })
+}

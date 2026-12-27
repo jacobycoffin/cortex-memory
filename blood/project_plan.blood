@@ -1,0 +1,33 @@
+namespace cortex
+
+// Preview the name histogram only, never paths, memory IDs or an apply token.
+@derive(std.Json)
+struct ProjectScan { candidates:Vec<str>, limit:i32 }
+fn project_plan(db:u64,arg:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let req=try { std.json.decode<ProjectScan>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if req.candidates.len()>64 || req.limit< -1000 || req.limit>1000 || credential(arg) { return "" }
+    let total=scalar(db,"SELECT count(*) FROM memories WHERE state='active'")
+    if total<0 || total>1000 { return "" }
+    let scoped=scalar(db,"SELECT count(*) FROM memories WHERE state='active' AND json_extract(scope_json,'$.active_project') IS NOT NULL")
+    if scoped<0 { return "" }
+    let sql="SELECT json_quote(m.content) FROM memories m WHERE m.state='active' AND ${provider_fence()} ORDER BY m.id"
+    let raw=select_rows(db,sql,"",false)
+    let rows=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let projects:Vec<str>=[]
+    let n=rows.len().to_i32()
+    let end=if req.limit<0 { n+req.limit } else if req.limit==0 { n } else { req.limit }
+    for i in 0..rows.len() {
+        if i.to_i32()>=end { break }
+        let body=rows[i]
+        if body.len()>8192 || !safe_field(body) || refused_write("","",body) || protected_class(body)!="technical" { continue }
+        let input=ProjectInput { content:body.clone(), query:"", cwd:"", messages:[], candidates:req.candidates.clone() }
+        let result=project_preview(db,std.json.encode(input))?
+        if result.is_empty() { return "" }
+        let strict=select_rows(db,"SELECT json_quote(?1->0->>'strict') WHERE ?1->0->>'strict' IS NOT NULL",result,true)
+        let names=try { std.json.decode<Vec<str>>(strict)? } catch { std.json.Bad { .. } => return "" }
+        if names.len()==1 { projects.push(names[0].clone()) }
+    }
+    let histogram="WITH counts AS (SELECT value name,count(*) n FROM json_each(?1) GROUP BY value ORDER BY n DESC,min(key) LIMIT 10) SELECT json_object('total',$total,'scoped',$scoped,'missing',$total-$scoped,'plannable',json_array_length(?1),'projects',(SELECT json_group_object(name,n) FROM counts))"
+    let output=select_rows(db,histogram,std.json.encode(projects),true)
+    output
+}

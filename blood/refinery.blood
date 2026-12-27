@@ -1,0 +1,99 @@
+namespace cortex
+
+@derive(std.Json)
+struct RoleReport { record_role: str, readability_flags: Vec<str>, reasons: Vec<str>, structures: Vec<str>, role_method: str, role_version: str }
+
+fn comma_list(items: Vec<str>) -> str {
+    let out = ""
+    for item in items { if !out.is_empty() { out.push(", ") }; out.push(item) }
+    out
+}
+
+fn classify_input(source: str, content: str) -> RoleReport needs { CueRegex } {
+    let body = compact_query(content)
+    let doc = source == "vault_markdown" || source == "document" || source == "document_import" || body.starts_with("Vault note:")
+    if body.starts_with("Vault note:") {
+        let parts = body.split(" Section: ")
+        if parts.len() == 2 { body = parts[1].clone() }
+    }
+    let structures: Vec<str> = []
+    let flags: Vec<str> = []
+    let reasons: Vec<str> = []
+    let code = cue(body,r#"```|~~~~"#) > 0
+    if code { structures.push("code"); flags.push("contains_code") }
+    if cue(body,r#"\|[[:space:]:]*-{3,}[[:space:]:|-]*\|"#) > 0 || body.split("|").len() >= 9 { structures.push("table"); flags.push("contains_table") }
+    if cue(body,r#"├|└|│|┌|┐|┤|┬|┴|┼|(^| )[|+][-+]{2,}"#) > 0 { structures.push("diagram"); flags.push("contains_diagram") }
+    if !code && spans_for(body,r#"(^| )([A-Za-z0-9_.-]{2,} ?[:=] ?[^ =:]{1,80})( |$)"#).len() >= 6 { structures.push("config"); flags.push("contains_config") }
+    if spans_for(body,r#"()((^| )(\$ [^ ]|sudo [^ ]|curl -|docker( compose)? [[:alnum:]_]|git [[:alnum:]_]+|systemctl [[:alnum:]_]|journalctl|npm (run|install|ci)\b|pip3? install\b|apt(-get)? [[:alnum:]_]|ssh [^ ]+@|python3? -m [^ ]|kubectl [[:alnum:]_]|chmod [0-9]))"#).len() >= 4 { structures.push("commands"); flags.push("contains_commands") }
+    if cue(body,r#"Traceback \(most recent call last\)|(^| )at [[:alnum:]_.$<>]+\([^)]*:[0-9]+\)|File \"[^\"]+\", line [0-9]+"#) > 0 || spans_for(body,r#"()([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}|\[(INFO|WARN(ING)?|ERROR|DEBUG|TRACE)\]|(^| )(INFO|WARNING|ERROR|DEBUG): )"#).len() >= 6 { structures.push("log_output"); flags.push("raw_output") }
+    if body.len() >= 24 && (body.starts_with("{") || body.starts_with("[")) {
+        let valid = try { let _ = std.json.Doc.parse(body)?; true } catch { std.json.Bad { .. } => false }
+        if valid || spans_for(body,r#"()("[^"]+" *:)"#).len() >= 6 { structures.push("raw_json"); if !flags.contains("raw_output") { flags.push("raw_output") } }
+    }
+    if !code && scalar_count(body) >= 120 && spans_for(body,r#"()([][{}();<>$=&|\\`#])"#).len()*500 >= 55*scalar_count(body) { structures.push("code_like_density"); flags.push("contains_code") }
+    let clarity: Vec<str> = []
+    if cue(body,r#"\b(add detail here|tbd|todo|placeholder|fill this in|not yet documented)\b"#) > 0 { clarity.push("placeholder_content") }
+    if cue(body,r#"^tool execution observation:|^reinforced [a-z0-9_-]+ workflow:|\b(task|command|tool|step|job|run|build|deploy(ment)?) (completed|succeeded|failed|finished)( successfully)?[.!]?$|\b(exit code|status code) *[=:]? *[0-9]+\b|\bis (now )?(done|complete|finished)[.!]?$"#) > 0 { clarity.push("transient_status") }
+    if cue(body,r#"^ *(this|that|it|they|he|she|those|these)\b|\b(the above|the previous one|same as before|as discussed|over there|this one|that one)\b"#) > 0 { clarity.push("unresolved_reference") }
+    if cue(body,r#"\b(currently|right now|at the moment|as of (now|today)|for now|temporarily)\b"#) > 0 { clarity.push("ambiguous_temporal") }
+    for f in clarity.view_of() { flags.push(f.clone()) }
+    let role = "reference"
+    let joined = comma_list(structures)
+    if doc {
+        reasons.push("The record was extracted from a document source, so it is kept as raw reference evidence rather than presented as a normal memory statement.")
+        if !joined.is_empty() { reasons.push("Structural signals support the reference role: $joined.") }
+    } else if !joined.is_empty() {
+        reasons.push("The raw content is structured technical material ($joined), which is searchable evidence, not a readable memory statement.")
+    } else {
+        role = "canonical"
+        reasons.push("The statement reads as one durable, independently understandable memory.")
+        if !clarity.is_empty() { reasons.push("Readability flags were preserved for review instead of silently discarding the record: ${comma_list(clarity)}.") }
+    }
+    RoleReport {record_role:role,readability_flags:flags,reasons,structures,role_method:"role_classifier",role_version:"role_classifier_v1"}
+}
+
+// Produce only counts and changed-role prefixes. Never send bodies to the UI.
+fn refinery_dry(path:str) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let db=surface_open(path,false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let raw=select_rows(db,r#"SELECT json_array(substr(id,1,8),record_role,role_method,lower(source_type),source_category,lower(kind),content,
+        coalesce(source_context,''),coalesce(valid_from,'')||coalesce(valid_to,''),
+        iif(EXISTS(SELECT 1 FROM memory_dependencies d WHERE d.memory_id=m.id AND d.active=1),'yes','no')) FROM memories m ORDER BY rowid"#,"",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let projection="["
+    for row in rows {
+        let inferred=row[4]=="AGENT_INFERENCE" || row[4]=="REFLECTION"
+        let classification=classify_input(row[3],row[6])
+        let role=classification.record_role.clone()
+        let flags:Vec<str>=[]
+        for flag in classification.readability_flags.view_of() {
+            if flag!="ambiguous_temporal" && !flags.contains(flag) { flags.push(flag.clone()) }
+        }
+        if inferred && row[7].trim().is_empty() { flags.push("missing_source_context") }
+        if row[8].is_empty() && classification.readability_flags.contains("ambiguous_temporal") { flags.push("ambiguous_temporal") }
+        if scalar_count(row[6])>=900 && spans_for(row[6],r#"()([.!?]+( |$))"#).len()>=6 { flags.push("long_multi_claim") }
+        if row[4]=="DOCUMENT_EXTRACTED" { role="reference" }
+        if role!="reference" {
+            if row[5]=="episode" { role="event" }
+            else if inferred && row[9]=="no" { role="claim"; flags.push("unconfirmed_claim") }
+        }
+        if row[2]=="operator_review" { role=row[1].clone() }
+        if projection.len()>1 { projection.push(",") }
+        projection.push("[${std.json.encode(row[0])},${std.json.encode(row[1])},${std.json.encode(role)},${std.json.encode(row[4])},${std.json.encode(flags)}]")
+    }
+    projection.push("]")
+    one_row(select_rows(db,r#"WITH rows AS MATERIALIZED (SELECT key idx,value->>0 prefix,value->>1 current_role,value->>2 proposed_role,
+        coalesce(nullif(value->>3,''),'UNKNOWN') source,value->4 flags FROM json_each(?1)),
+        changes AS (SELECT * FROM rows WHERE current_role<>proposed_role ORDER BY idx),
+        sources AS (SELECT source,proposed_role,count(*) n FROM rows GROUP BY source,proposed_role)
+        SELECT json_object('classifier_version','role_classifier_v1','records',(SELECT count(*) FROM rows),
+            'current_role_counts',(SELECT json_group_object(current_role,n) FROM (SELECT current_role,count(*) n FROM rows GROUP BY current_role)),
+            'proposed_role_counts',(SELECT json_group_object(proposed_role,n) FROM (SELECT proposed_role,count(*) n FROM rows GROUP BY proposed_role)),
+            'records_with_changed_role',(SELECT count(*) FROM changes),
+            'readability_flag_counts',(SELECT json_group_object(flag,n) FROM (SELECT f.value flag,count(*) n FROM rows,json_each(flags) f GROUP BY f.value)),
+            'proposed_roles_by_source_category',(SELECT json_group_object(source,json(items)) FROM (SELECT source,json_group_object(proposed_role,n) items FROM sources GROUP BY source)),
+            'redacted_examples',(SELECT json_group_array(json_object('memory_id_prefix',prefix,'current_role',current_role,'proposed_role',proposed_role,'readability_flags',json(flags))) FROM (SELECT * FROM changes LIMIT 20)),
+            'mutations',0)"#,projection,true))
+}

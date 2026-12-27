@@ -1,0 +1,69 @@
+namespace cortex
+
+@derive(std.Json)
+struct SkippedTier { tier: str, why: str }
+@derive(std.Json)
+struct ModelSelection { usable: bool, tier: str, model: str, endpoint: str, api_key_env: str, fell_back: bool, pinned: bool, reason: str, skipped: Vec<SkippedTier> }
+
+fn config_value(key: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(key) ?? "").trim().clone()
+}
+
+// Local diagnostics only. Never return a credential or send a request.
+fn select_model(pin: str) -> str needs { std.sys.Env, CueRegex } {
+    let tiers: Vec<str> = ["sleep_explicit","judge","mechanics"]
+    let names: Vec<str> = ["CORTEX_SLEEP","CORTEX_AUTO_JUDGE","CORTEX_BRAIN_MECHANICS"]
+    let reasons: Vec<str> = ["a model configured specifically for sleep reflection","the admission judge's provider, already trusted with reasoning about memories","the brain-mechanics provider"]
+    let tried: Vec<str> = []
+    let choice = ModelSelection {usable:false,tier:"",model:"",endpoint:"",api_key_env:"",fell_back:false,pinned:false,reason:"",skipped:[]}
+    for i in 0..3 {
+        let tier = tiers[i].clone()
+        let name = names[i].clone()
+        let pinned = i == 0 && !pin.trim().is_empty()
+        let model = if pinned { pin.trim().clone() } else { config_value("${name}_MODEL") }
+        let endpoint = config_value("${name}_ENDPOINT")
+        let key = config_value("${name}_API_KEY_ENV")
+        if key.is_empty() { key = "OPENROUTER_API_KEY" }
+        if cue(key,r#"^[A-Za-z_][A-Za-z_0-9]*$"#) != 1 || credential(key) || credential(model) || credential(endpoint) || endpoint.contains("?") || endpoint.contains("@") { return "" }
+        let why = ""
+        if model.is_empty() { why = "${name}_MODEL is unset" }
+        else if endpoint.is_empty() { why = "${name}_ENDPOINT is unset" }
+        else if config_value(key).is_empty() { why = "$key is unset" }
+        else {
+            choice.usable = true
+            choice.tier = tier
+            choice.model = model
+            choice.endpoint = endpoint
+            choice.api_key_env = key
+            choice.fell_back = i > 0
+            choice.pinned = pinned
+            choice.reason = reasons[i].clone()
+            if i > 0 { choice.reason.push("; $i stronger or earlier tier(s) were unavailable") }
+            return std.json.encode(choice)
+        }
+        tried.push("$tier ($why)")
+        choice.skipped.push(SkippedTier {tier,why})
+        if pinned && !endpoint.is_empty() {
+            choice.pinned = true
+            choice.reason = "a model was pinned for sleep ($model) but $key is unset: refusing rather than silently using a weaker one"
+            return std.json.encode(choice)
+        }
+    }
+    choice.reason = "no tier is usable: ${comma_list(tried)}"
+    std.json.encode(choice)
+}
+
+fn model_class(model: str) -> str needs { std.sys.Env } {
+    let names: Vec<str> = ["CORTEX_WEAK_MODELS","CORTEX_STRONG_MODELS"]
+    let defaults: Vec<str> = ["gpt-4o-mini,gpt-4.1-mini,gpt-3.5,o1-mini,claude-haiku,claude-3-5-haiku,gemini-flash,gemini-2.0-flash,flash-lite,llama-3,llama-4-scout,mistral-small,qwen-7b,qwen-14b,deepseek-chat,hy4-flash,grok-fast","gpt-6,gpt-5,o3,o4,claude-opus,claude-sonnet,deepseek-v4,gemini-3-pro,gemini-2.5-pro"]
+    let name = lower_ascii(model.trim())
+    for i in 0..2 {
+        let config = config_value(names[i])
+        if config.is_empty() { config = defaults[i].clone() }
+        for prefix in move config.split(",") {
+            let low = lower_ascii(prefix.trim())
+            if !low.is_empty() && name.starts_with(low) { return if i == 0 { "weak" } else { "strong" } }
+        }
+    }
+    "unknown"
+}

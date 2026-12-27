@@ -1,0 +1,100 @@
+namespace cortex
+
+// Plan just the edges owned by one reviewed proposal. A pre-existing link
+// or another witness prevents replacement or removal of someone else's work.
+fn formation_cli(args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    // The reference accepts confirmation redundantly on ordinary targets.
+    // It never overrides the protected/source guards in formation_tx here.
+    let ids:Vec<str>=[]
+    for i in 3..args.len() {
+        if args[2]=="apply-reconsolidation" && args[i]=="--confirm-protected" { continue }
+        ids.push(args[i].clone())
+    }
+    if ids.len()!=1 || !safe_field(ids[0]) || credential(ids[0]) { return "" }
+    let schema=args[2]=="apply-schema" || args[2]=="undo-schema"
+    let undo=args[2].starts_with("undo-")
+    let table=if schema { "schema_formation_proposals" } else { "adaptive_reconsolidation_proposals" }
+    let db=surface_open(args[1],true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
+    if !exec_sql(db,"CREATE TEMP TABLE request AS SELECT * FROM $table WHERE 0; CREATE TEMP TABLE planned(src TEXT,dst TEXT,rel TEXT,w REAL,PRIMARY KEY(src,dst,rel)); CREATE TEMP TABLE sources(id TEXT PRIMARY KEY,hash TEXT)") || !write_step(db,"INSERT INTO request SELECT * FROM $table WHERE proposal_id=?1",ids[0]) { return "" }
+    if undo && scalar(db,"SELECT count(*) FROM request WHERE status='applied'")==0 {
+        return "{\"proposal_id\":${std.json.encode(ids[0])},\"reversed\":false}"
+    }
+    if !undo && scalar(db,"SELECT count(*) FROM request WHERE status='proposed'")!=1 { return "" }
+    let result=formation_tx(db,table,schema,undo)
+    if result.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    result
+}
+
+priv fn formation_tx(db:u64,table:str,schema:bool,undo:bool) -> str needs { SQLite, CueRegex } {
+    if schema && !undo && scalar(db,"SELECT action='no_schema' FROM request")==1 {
+        if !exec_sql(db,"UPDATE schema_formation_proposals SET status='dismissed',applied_at=(SELECT stamp FROM clock),applied_by='cortex-operator:cli' WHERE proposal_id=(SELECT proposal_id FROM request) AND status='proposed'") || scalar(db,"SELECT changes()")!=1 { return "" }
+        return one_row(select_rows(db,"SELECT json_object('proposal_id',proposal_id,'status','dismissed') FROM request","",false))
+    }
+    if schema {
+        if !exec_sql(db,"INSERT INTO sources SELECT j.value,h.value FROM request,json_each(included_source_ids_json) j LEFT JOIN json_each(source_hashes_json) h ON j.value=h.key") || scalar(db,"SELECT count(*) FROM sources")<3 { return "" }
+    } else {
+        if scalar(db,"SELECT action IN ('extend','conflict') AND NOT protected_confirmation_required AND json(edge_snapshot_json)='{}' FROM request")!=1 { return "" }
+        if !exec_sql(db,"INSERT INTO sources SELECT memory_id,memory_hash FROM request UNION ALL SELECT evidence_memory_id,evidence_hash FROM request") { return "" }
+    }
+    let stale=scalar(db,"SELECT count(*) FROM sources s LEFT JOIN memories m USING(id) WHERE m.content_hash IS NOT s.hash OR m.id IS NULL OR m.state NOT IN ('active','cold')")
+    if !undo && stale>0 {
+        if !exec_sql(db,"UPDATE $table SET status='skipped' WHERE proposal_id=(SELECT proposal_id FROM request) AND status='proposed'") || scalar(db,"SELECT changes()")!=1 { return "" }
+        return one_row(select_rows(db,"SELECT json_object('proposal_id',proposal_id,'status','skipped','reason','source changed') FROM request","",false))
+    }
+    if stale!=0 || scalar(db,"SELECT count(*) FROM sources JOIN memories m USING(id) WHERE NOT (${provider_fence()}) OR m.pinned OR m.protected OR m.dirty OR m.id IN (SELECT id FROM guarded)")!=0 { return "" }
+    if schema {
+        if !schema_result(db,undo) { return "" }
+        if !exec_sql(db,"INSERT INTO planned SELECT result_memory_id,id,'abstracts',0.65 FROM sources,request UNION ALL SELECT id,result_memory_id,'example_of',0.65 FROM sources,request") { return "" }
+    } else if !exec_sql(db,"INSERT INTO planned SELECT evidence_memory_id,memory_id,iif(action='extend','extends','contradicts'),iif(action='extend',0.55,0.70) FROM request") { return "" }
+    let expected=scalar(db,"SELECT count(*) FROM planned")
+    let witness=if schema { "reviewed_schema_formation" } else { "reviewed_reconsolidation" }
+    if expected<1 { return "" }
+    if undo {
+        if scalar(db,"SELECT count(*) FROM edge_evidence e JOIN planned ON src_id=src AND dst_id=dst AND relation=rel")!=expected { return "" }
+        if !exec_sql(db,"DELETE FROM edge_evidence WHERE evidence_key=(SELECT proposal_id FROM request) AND evidence_type='$witness' AND (src_id,dst_id,relation) IN (SELECT src,dst,rel FROM planned)") || scalar(db,"SELECT changes()")!=expected { return "" }
+        if !exec_sql(db,"DELETE FROM edges WHERE evidence_count=1 AND (src_id,dst_id,relation,weight) IN (SELECT src,dst,rel,w FROM planned)") || scalar(db,"SELECT changes()")!=expected { return "" }
+        if !exec_sql(db,"UPDATE $table SET status='reversed',reversed_at=(SELECT stamp FROM clock) WHERE proposal_id=(SELECT proposal_id FROM request) AND status='applied'") || scalar(db,"SELECT changes()")!=1 { return "" }
+    } else {
+        if !exec_sql(db,"INSERT INTO edges SELECT src,dst,rel,w,1,stamp,stamp FROM planned,clock") || scalar(db,"SELECT changes()")!=expected { return "" }
+        let detail=if schema { "'schema-proposal:'||proposal_id,NULL,json_object('proposal_id',proposal_id)" } else { "'memory:'||evidence_memory_id,task_id,json_object('proposal_id',proposal_id,'action',action)" }
+        if !exec_sql(db,"INSERT INTO edge_evidence(evidence_id,src_id,dst_id,relation,evidence_type,evidence_key,summary,source_ref,task_id,metadata_json,created_at) SELECT ${storage_uuid()},src,dst,rel,'$witness',proposal_id,reason,$detail,stamp FROM planned,request,clock") || scalar(db,"SELECT changes()")!=expected { return "" }
+        let extra=if schema { ",result_memory_id=(SELECT result_memory_id FROM request)" } else { "" }
+        if !exec_sql(db,"UPDATE $table SET status='applied',applied_at=(SELECT stamp FROM clock),applied_by='cortex-operator:cli'$extra WHERE proposal_id=(SELECT proposal_id FROM request) AND status='proposed'") || scalar(db,"SELECT changes()")!=1 { return "" }
+    }
+    let state=if undo { "'reversed',json('true')" } else { "'status','applied'" }
+    let details=if !schema { "'action',action" } else if undo { "'schema_memory_id',result_memory_id" } else { "'schema_memory_id',result_memory_id,'source_count',(SELECT count(*) FROM sources)" }
+    one_row(select_rows(db,"SELECT json_object('proposal_id',proposal_id,$state,$details) FROM request","",false))
+}
+
+priv fn schema_result(db:u64,undo:bool) -> bool needs { SQLite, CueRegex } {
+    let n=scalar(db,"SELECT count(*) FROM sources")
+    if undo {
+        if !exec_sql(db,r#"INSERT INTO moves SELECT id,state,'archived','undo schema formation '||substr(proposal_id,1,8)
+            FROM request JOIN memories ON id=result_memory_id WHERE kind='schema' AND source_type='schema_formation' AND source_ref='schema-proposal:'||proposal_id
+            AND content=abstract_content AND state='active' AND scope_json='{}' AND NOT protected AND NOT pinned AND correction_count=0"#) || scalar(db,"SELECT changes()")!=1 || !life_apply(db) { return false }
+        return exec_sql(db,"UPDATE memory_dependencies SET active=0 WHERE memory_id=(SELECT result_memory_id FROM request) AND evidence_id IN (SELECT id FROM sources) AND relation='schema_source' AND active=1") && scalar(db,"SELECT changes()")==n
+    }
+    let raw=select_rows(db,"SELECT json_array(${storage_uuid()},abstract_content,reason) FROM request","",false)
+    let items=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return false }
+    if items.len()!=1 { return false }
+    let uid=items[0][0]
+    let text=items[0][1]
+    if !safe_field(text) || text!=compact_query(text) || credential(text) || credential(items[0][2]) || protected_class(text)!="technical" || text.len()>4000 { return false }
+    let hash=body_hash(text,false)
+    if hash.len()!=64 || scalar(db,"SELECT count(*) FROM memories WHERE content_hash='$hash'")!=0 { return false }
+    if !write_step(db,"UPDATE request SET result_memory_id=?1",uid) { return false }
+    let sql=r#"INSERT INTO memories(id,content,content_hash,kind,source_type,source_category,origin_source_category,approval_state,source_ref,
+        created_at,updated_at,observed_at,confidence,importance,uniqueness,volatility,trust,extraction_method,record_role,role_method,role_version)
+        SELECT result_memory_id,abstract_content,?1,'schema','schema_formation','OPERATOR_APPROVED','AGENT_INFERENCE','operator_approved',
+        'schema-proposal:'||proposal_id,stamp,stamp,stamp,max(0.55,min(confidence,0.9)),0.72,0.8,0.25,0.76,'reviewed_schema_formation_v1','canonical','role_classifier','role_classifier_v1'
+        FROM request,clock WHERE NOT EXISTS(SELECT 1 FROM memory_fts WHERE memory_id=result_memory_id) AND NOT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id=result_memory_id)"#
+    if !write_step(db,sql,hash) || scalar(db,"SELECT changes()")!=1 { return false }
+    if !write_step(db,"INSERT INTO memory_context_terms VALUES(?1,'mode','','standalone')",uid) || !version_tx(db,uid,"created",true) || !decision_tx(db,uid,text,false,false) || !reindex_features(db,uid,text) { return false }
+    if !write_step(db,"INSERT INTO memory_fts(memory_id,content) SELECT id,content FROM memories WHERE id=?1",uid) { return false }
+    if !write_step(db,r#"INSERT INTO memory_presentations SELECT id,substr(content,1,100),substr(content,1,360),'Applies everywhere','Operator reviewed abstraction from retained examples.',
+        '[]','deterministic_presentation','presentation_v2',content_hash,created_at,updated_at FROM memories WHERE id=?1"#,uid) { return false }
+    write_step(db,"INSERT INTO memory_dependencies(memory_id,evidence_id,relation,created_at) SELECT ?1,id,'schema_source',stamp FROM sources,clock",uid) && scalar(db,"SELECT changes()")==n
+}

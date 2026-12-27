@@ -1,0 +1,192 @@
+namespace cortex
+
+// Distinct from FTS: keep duplicates for adjacent pairs, and path punctuation.
+priv fn alpha_word(t: str) -> bool {
+    for i in 0..t.len() { if t.byte(i) < 97 || t.byte(i) > 122 { return false } }
+    true
+}
+
+priv fn segment(t: str, start: u64, end: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str_range(t,start,end-start)
+    buf.to_str() ?? ""
+}
+
+priv fn light_stem(t: str) -> str {
+    if t.len() >= 5 && alpha_word(t) {
+        let endings: Vec<str> = ["ingly","edly","ation","ments","ment","ness","ing","ers","ies","ed","es","s"]
+        for suffix in endings {
+            if t.len() >= suffix.len()+3 && t.ends_with(suffix) {
+                let base = segment(t,0,t.len()-suffix.len())
+                if suffix == "ies" { return "${base}y" }
+                return base
+            }
+        }
+    }
+    t.clone()
+}
+
+fn feature_keys(query: str) -> str fails { std.Malformed } {
+    let stop: Vec<str> = ["a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "did", "do", "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "is", "it", "me", "my", "of", "on", "or", "our", "so", "that", "the", "their", "them", "there", "they", "this", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your"]
+    let buf = std.bytes.Bytes.new()
+    for i in 0..query.len() {
+        let c = query.byte(i)
+        if c >= 65 && c <= 90 { buf.push_byte(c+32) }
+        else if c >= 128 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 126 || c == 46 || c == 47 || c == 58 || c == 64 || c == 43 || c == 45 { buf.push_byte(c) }
+        else { buf.push_byte(32) }
+    }
+    let folded = buf.to_str()?
+    let keys: Vec<str> = []
+    let last = ""
+    let count: u64 = 0
+    for word in move folded.split(" ") {
+        if word.len() < 2 { continue }
+        let a: u64 = 0
+        let b = word.len()
+        while a < b && word.byte(a) == 46 { a += 1 }
+        while b > a && word.byte(b-1) == 46 { b -= 1 }
+        let t = segment(word,a,b)
+        if t.is_empty() || stop.contains(t) { continue }
+        let stem = light_stem(t)
+        keys.push("tok:$t")
+        if stem != t { keys.push("stem:$stem") }
+        if !last.is_empty() { keys.push("pair:${last}:$stem") }
+        if t.len() >= 6 && alpha_word(t) {
+            let padded = "^${t}\x24"
+            let tris: Vec<str> = []
+            for i in 0..t.len() {
+                let tri = segment(padded,i,i+3)
+                if !tris.contains(tri) {
+                    keys.push("tri:$tri")
+                    tris.push(tri)
+                    if tris.len() == 10 { break }
+                }
+            }
+        }
+        last = stem
+        count += 1
+        if count == 48 { break }
+    }
+    std.json.encode(keys)
+}
+
+fn weighted_features(source: str, limit: u64) -> str {
+    let sql = ""
+    sql.push(r#"WITH aliases(concept,alias) AS (VALUES ('host','backend'), "#)
+    sql.push(r#"('host','computer'), "#)
+    sql.push(r#"('host','host'), "#)
+    sql.push(r#"('host','machine'), "#)
+    sql.push(r#"('host','node'), "#)
+    sql.push(r#"('host','server'), "#)
+    sql.push(r#"('host','vps'), "#)
+    sql.push(r#"('database','backend'), "#)
+    sql.push(r#"('database','database'), "#)
+    sql.push(r#"('database','datastore'), "#)
+    sql.push(r#"('database','sql'), "#)
+    sql.push(r#"('database','sqlite'), "#)
+    sql.push(r#"('database','storage'), "#)
+    sql.push(r#"('database','store'), "#)
+    sql.push(r#"('location','directory'), "#)
+    sql.push(r#"('location','folder'), "#)
+    sql.push(r#"('location','location'), "#)
+    sql.push(r#"('location','path'), "#)
+    sql.push(r#"('location','runs'), "#)
+    sql.push(r#"('location','stored'), "#)
+    sql.push(r#"('location','where'), "#)
+    sql.push(r#"('preference','default'), "#)
+    sql.push(r#"('preference','favorite'), "#)
+    sql.push(r#"('preference','prefer'), "#)
+    sql.push(r#"('preference','preference'), "#)
+    sql.push(r#"('preference','style'), "#)
+    sql.push(r#"('preference','usually'), "#)
+    sql.push(r#"('decision','approved'), "#)
+    sql.push(r#"('decision','choice'), "#)
+    sql.push(r#"('decision','chose'), "#)
+    sql.push(r#"('decision','chosen'), "#)
+    sql.push(r#"('decision','decide'), "#)
+    sql.push(r#"('decision','decision'), "#)
+    sql.push(r#"('decision','picked'), "#)
+    sql.push(r#"('failure','broken'), "#)
+    sql.push(r#"('failure','error'), "#)
+    sql.push(r#"('failure','exception'), "#)
+    sql.push(r#"('failure','failed'), "#)
+    sql.push(r#"('failure','failure'), "#)
+    sql.push(r#"('failure','issue'), "#)
+    sql.push(r#"('failure','problem'), "#)
+    sql.push(r#"('repair','fix'), "#)
+    sql.push(r#"('repair','fixed'), "#)
+    sql.push(r#"('repair','recovery'), "#)
+    sql.push(r#"('repair','repair'), "#)
+    sql.push(r#"('repair','resolved'), "#)
+    sql.push(r#"('repair','solution'), "#)
+    sql.push(r#"('repair','workaround'), "#)
+    sql.push(r#"('tool','action'), "#)
+    sql.push(r#"('tool','call'), "#)
+    sql.push(r#"('tool','command'), "#)
+    sql.push(r#"('tool','function'), "#)
+    sql.push(r#"('tool','procedure'), "#)
+    sql.push(r#"('tool','tool'), "#)
+    sql.push(r#"('tool','workflow'), "#)
+    sql.push(r#"('research','browse'), "#)
+    sql.push(r#"('research','online'), "#)
+    sql.push(r#"('research','paper'), "#)
+    sql.push(r#"('research','research'), "#)
+    sql.push(r#"('research','search'), "#)
+    sql.push(r#"('research','source'), "#)
+    sql.push(r#"('research','web'), "#)
+    sql.push(r#"('deployment','deploy'), "#)
+    sql.push(r#"('deployment','deployment'), "#)
+    sql.push(r#"('deployment','install'), "#)
+    sql.push(r#"('deployment','production'), "#)
+    sql.push(r#"('deployment','publish'), "#)
+    sql.push(r#"('deployment','release'), "#)
+    sql.push(r#"('current','active'), "#)
+    sql.push(r#"('current','current'), "#)
+    sql.push(r#"('current','currently'), "#)
+    sql.push(r#"('current','latest'), "#)
+    sql.push(r#"('current','now'), "#)
+    sql.push(r#"('current','present'), "#)
+    sql.push(r#"('current','today'), "#)
+    sql.push(r#"('historical','former'), "#)
+    sql.push(r#"('historical','formerly'), "#)
+    sql.push(r#"('historical','historical'), "#)
+    sql.push(r#"('historical','history'), "#)
+    sql.push(r#"('historical','old'), "#)
+    sql.push(r#"('historical','previous'), "#)
+    sql.push(r#"('historical','previously'), "#)
+    sql.push(r#"('identity','identity'), "#)
+    sql.push(r#"('identity','name'), "#)
+    sql.push(r#"('identity','person'), "#)
+    sql.push(r#"('identity','profile'), "#)
+    sql.push(r#"('identity','user'), "#)
+    sql.push(r#"('communication','answer'), "#)
+    sql.push(r#"('communication','chat'), "#)
+    sql.push(r#"('communication','email'), "#)
+    sql.push(r#"('communication','message'), "#)
+    sql.push(r#"('communication','respond'), "#)
+    sql.push(r#"('communication','response')), "#)
+    sql.push("raw AS (SELECT DISTINCT value AS feature FROM json_each($source)), ")
+    sql.push(r#"all_keys AS (SELECT feature FROM raw UNION SELECT 'concept:'||concept FROM aliases "#)
+    sql.push(r#"JOIN raw ON raw.feature='tok:'||alias OR raw.feature='stem:'||alias), "#)
+    sql.push(r#"weighted AS (SELECT feature, CASE substr(feature,1,instr(feature,':')-1) "#)
+    sql.push(r#"WHEN 'tok' THEN 1.0 WHEN 'concept' THEN 0.88 WHEN 'stem' THEN 0.72 WHEN 'pair' THEN 0.58 ELSE 0.10 END AS w "#)
+    sql.push("FROM all_keys ORDER BY w DESC,feature LIMIT $limit) ")
+    sql
+}
+
+fn feature_statement(cap: u64) -> str {
+    let sql = weighted_features("?1",96)
+    sql.push(", ")
+    sql.push(r#"rare AS (SELECT feature,w,1.0+0.035*max(0,document_frequency-1) AS denom FROM weighted JOIN feature_stats USING(feature) "#)
+    sql.push(r#"ORDER BY w/(1.0+0.035*max(0,document_frequency-1)) DESC,w DESC,feature LIMIT 8), "#)
+    sql.push(r#"scored AS (SELECT f.memory_id,sum(min(f.weight,q.w)/q.denom) AS score,count(*) AS hits "#)
+    sql.push(r#"FROM rare q JOIN memory_features f ON f.feature=q.feature GROUP BY f.memory_id) "#)
+    sql.push(r#"SELECT json_object('id',m.id,'feature_score',s.score,'feature_matches',s.hits) "#)
+    sql.push(r#"FROM scored s JOIN memories m ON m.id=s.memory_id "#)
+    sql.push(r#"JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL "#)
+    sql.push(r#"JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' "#)
+    sql.push(r#"WHERE m.state IN ('active','cold') AND rm.eligibility='primary' "#)
+    sql.push(r#"ORDER BY s.score DESC,s.hits DESC,m.pinned DESC LIMIT "#)
+    sql.push("$cap")
+    sql
+}

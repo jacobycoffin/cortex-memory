@@ -1,0 +1,74 @@
+namespace cortex
+
+priv fn directive_end(text:str,periods:bool) -> str {
+    let n=text.len()
+    while n>0 {
+        let b=text.byte(n-1)
+        if periods && b!=46 { break }
+        if !periods && b!=32 && b!=44 && b!=59 { break }
+        n-=1
+    }
+    cut_text(text,0,n)
+}
+
+priv fn imperative(text:str) -> str needs { CueRegex } {
+    let pref=spans_for(text,r#"^()((also[:,]? *)?(jacoby|the user) (prefers?|likes?|wants?|would like) )"#)
+    if pref.len()>=2 && pref[1]<text.len() {
+        let value=directive_end(cut_text(text,pref[1],text.len()),true)
+        return "Prefer $value."
+    }
+    let rule=spans_for(text,r#"^()((jacoby|the user) (should|must|needs? to) )"#)
+    let narration=spans_for(text,r#"()((jarvis|hermes|the assistant|it) should\b)"#)
+    let body=""
+    if rule.len()>=2 && rule[1]<text.len() { body=directive_end(cut_text(text,rule[1],text.len()),true) }
+    else if narration.len()>=2 && narration[0]>0 { body=directive_end(directive_end(cut_text(text,0,narration[0]),false),true) }
+    if !body.is_empty() {
+        let first=body.byte(0)
+        if first>=97 && first<=122 {
+            let cap=std.bytes.Bytes.new()
+            cap.push_byte(first-32)
+            return "${cap.to_str() ?? ""}${cut_text(body,1,body.len())}."
+        }
+        return "$body."
+    }
+    if text.ends_with(".") || text.ends_with("!") || text.ends_with("?") { return text.clone() }
+    "$text."
+}
+
+// A local preview only. Never insert rewritten directives into a prompt.
+fn directive_preview(text:str) -> str needs { CueRegex } {
+    if credential(text) || protected_class(text)!="technical" { return "" }
+    for i in 0..text.len() { if text.byte(i)==0 || text.byte(i)>127 { return "" } }
+    let original=compact_query(text)
+    let body=original.clone()
+    for pattern in [r#"^()(#+ *)"#,r#"^()((vault note|note) *: *)"#] {
+        let prefix=spans_for(body,pattern)
+        if prefix.len()>=2 { body=cut_text(body,prefix[1],body.len()) }
+    }
+    if cue(body,r#"\b(path|section):"#)>0 || body.contains(" - ") { return "" }
+    let exception=""
+    let ex=spans_for(body,r#"()( *([,;] *)?(except|unless|but not|other than) )"#)
+    if ex.len()>=2 {
+        exception=directive_end(cut_text(body,ex[1],body.len()),true)
+        body=cut_text(body,0,ex[0])
+    }
+    let chunks=body.replace(". ",".;").replace("! ","!;").replace("? ","?;").split(";")
+    let out=""
+    let n=0u64
+    for chunk in chunks {
+        let value=chunk.trim()
+        if value.is_empty() { continue }
+        if n>0 { out.push(" ") }
+        out.push(imperative(value))
+        n+=1
+        if n==3 { break }
+    }
+    if out.is_empty() { out=original.clone() }
+    else {
+        if !exception.is_empty() { out="${directive_end(out,true)}. Except: $exception." }
+        if out.len()>220 { out="${cut_text(out,0,219).trim()}…" }
+    }
+    if credential(out) || protected_class(out)!="technical" { return "" }
+    let result:Vec<str>=[out]
+    std.json.encode(result)
+}

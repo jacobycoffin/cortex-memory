@@ -1,0 +1,239 @@
+namespace cortex
+
+extern service Loopback {
+    fn listen(port: u64) -> i32 = "cortex_listen";
+    fn accept(socket: i32) -> i32 = "cortex_accept";
+    fn receive(fd: i32, mut buf: [u8]) -> i32 = "cortex_receive";
+    fn finish(fd: i32, data: [u8]) -> i32 = "cortex_finish";
+}
+
+// Local trusted operator view, not a provider. One WAL snapshot per refresh.
+fn dashboard(path: str, reviews: bool) -> str needs { SQLite, std.os.Libc } {
+    let db = surface_open(path,false)
+    if db == 0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    let stats = one_row(select_rows(db,stats_query(),"[\"\",0]",true))
+    if stats.is_empty() { return "" }
+    let counts = one_row(select_rows(db,"SELECT json_remove(?1,'$$.db_bytes','$$.db_path')",stats,true))
+    let rows = select_rows(db,"SELECT json_object('id',id,'content',content,'kind',kind,'source_category',source_category,'state',state,'pinned',pinned,'observed_at',observed_at,'approval_state',approval_state) FROM memories ORDER BY observed_at DESC LIMIT 1000","",false)
+    let links = select_rows(db,"WITH shown AS MATERIALIZED (SELECT id FROM memories ORDER BY observed_at DESC LIMIT 1000) SELECT json_object('src_id',src_id,'dst_id',dst_id,'relation',relation,'weight',weight,'evidence_count',evidence_count) FROM edges WHERE src_id IN shown AND dst_id IN shown ORDER BY weight DESC,evidence_count DESC LIMIT 4000","",false)
+    let log = select_rows(db,report_sql("decision-log"),"160",true)
+    let attention = one_row(select_rows(db,report_sql("attention-learning"),"100",true))
+    let refinery = one_row(select_rows(db,report_sql("refinery-summary"),"",false))
+    if log.is_empty() || attention.is_empty() || refinery.is_empty() { return "" }
+    let pending = pending_rows(db,"",50)
+    if counts.is_empty() || rows.is_empty() || links.is_empty() || pending.is_empty() { return "" }
+    "{\"stats\":$counts,\"memories\":$rows,\"edges\":$links,\"pending\":$pending,\"decision_log\":$log,\"attention_learning\":$attention,\"refinery\":$refinery,\"review_writes_enabled\":${std.json.encode(reviews)}}"
+}
+
+fn http_reply(status: str, mime: str, body: str) -> str {
+    let head = "HTTP/1.1 $status\r\nContent-Type: $mime; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+    head.push("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n")
+    head.push(body)
+    head
+}
+
+fn http_status(code: str) -> str { http_reply(code,"text/plain",code) }
+
+@derive(std.Json)
+struct TimeRequest { since:str, until:str, entity:str }
+
+// Never put a historical query in the URL. The three version projections
+// and the separate all-time entity trail share one read transaction.
+// Read-only recent view. The snapshot cap is applied before the eligibility
+// fence: never look beyond the existing operator window to fill a page.
+priv fn phone_rows(path:str) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    let db=surface_open(path,false)
+    if db==0 { return http_status("503 Unavailable") }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return http_status("503 Unavailable") }
+    let sql="WITH shown AS MATERIALIZED (SELECT * FROM memories ORDER BY observed_at DESC LIMIT 1000) SELECT json_array(m.id,m.kind,m.state,m.content,substr(m.created_at,1,19),m.approval_state) FROM shown m WHERE ${provider_fence()} AND m.protected=0 ORDER BY m.created_at DESC,m.id DESC"
+    let raw=select_rows(db,sql,"",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return http_status("503 Unavailable") }
+    let result="["
+    let n=0u64
+    for row in rows {
+        if row.len()!=6 || row[3].len()>8192 || cue(row[0],r#"^[a-z0-9_-]{1,128}$"#)!=1 { continue }
+        let malformed=false
+        for field in row {
+            if credential(field) { malformed=true; break }
+            for i in 0..field.len() { if field.byte(i)==0 { malformed=true; break } }
+        }
+        if malformed || protected_class(row[3])!="technical" { continue }
+        let body=compact_query(row[3])
+        let sample=clip_chars(body,140) ?? return http_status("503 Unavailable")
+        let preview=sample.clone()
+        if sample.len()<body.len() {
+            let head=clip_chars(body,139) ?? return http_status("503 Unavailable")
+            preview="${head.trim()}…"
+        }
+        if n<30 {
+            if n>0 { result.push(",") }
+            result.push("{\"id\":${std.json.encode(row[0])},\"kind\":${std.json.encode(row[1])},\"state\":${std.json.encode(row[2])},\"text\":${std.json.encode(preview)},\"created_at\":${std.json.encode(row[4])},\"approval_state\":${std.json.encode(row[5])}}")
+        }
+        n+=1
+    }
+    result.push("]")
+    let more=if n>30 { n-30 } else { 0u64 }
+    http_reply("200 OK","application/json","{\"view\":\"list\",\"kind\":\"\",\"items\":$result,\"total\":$n,\"more\":$more}")
+}
+
+priv fn historical(path:str,body:str) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let req=try { std.json.decode<TimeRequest>(body)? } catch { std.json.Bad { .. } => return http_status("400 Bad Request") }
+    let pattern=r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#
+    if cue(req.since,pattern)!=1 || cue(req.until,pattern)!=1 || req.entity.len()>120 || credential(req.entity) || (!req.entity.is_empty() && !safe_field(req.entity)) { return http_status("400 Bad Request") }
+    let db=surface_open(path,false)
+    if db==0 { return http_status("503 Unavailable") }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return http_status("503 Unavailable") }
+    let range:Vec<str>=[view_instant(req.since),view_instant(req.until)]
+    let input=std.json.encode(range)
+    if select_rows(db,"SELECT date(?1->>0,'+0 days')=substr(?1->>0,1,10) AND date(?1->>1,'+0 days')=substr(?1->>1,1,10) AND (?1->>0)<=(?1->>1)",input,true)!="[1]" { return http_status("400 Bad Request") }
+    let believed=select_rows(db,operator_query("believed"),range[1],true)
+    let learned=select_rows(db,operator_query("learned"),input,true)
+    let retired=select_rows(db,operator_query("retired"),input,true)
+    let timeline="[]"
+    if !req.entity.is_empty() {
+        let names:Vec<str>=[req.entity.trim().clone(),entity_key(req.entity)]
+        let aliases=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='entity_aliases'")
+        if aliases<0 { return http_status("503 Unavailable") }
+        timeline=select_rows(db,entity_query("timeline",aliases==1),std.json.encode(names),true)
+    }
+    if believed.is_empty() || learned.is_empty() || retired.is_empty() || timeline.is_empty() { return http_status("503 Unavailable") }
+    http_reply("200 OK","application/json","{\"believed\":$believed,\"learned\":$learned,\"retired\":$retired,\"timeline\":$timeline}")
+}
+
+@derive(std.Json)
+struct ReviewRequest { proposal_id: str, action: str, confirm: bool, preview: str }
+
+priv fn review_http(path: str, body: str, apply: bool) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let request = try { std.json.decode<ReviewRequest>(body)? } catch { std.json.Bad { .. } => return http_status("400 Bad Request") }
+    let id = request.proposal_id
+    let action = request.action
+    if cue(id,r#"^[a-z0-9_-]{1,80}$"#) != 1 || (action != "remember" && action != "reject") { return http_status("400 Bad Request") }
+    if apply {
+        if !request.confirm || request.preview.len() != 64 { return http_status("403 Forbidden") }
+        let result = review_one(path,id,action,request.preview)
+        if result.is_empty() { return http_status("409 Conflict") }
+        return http_reply("200 OK","application/json",result)
+    }
+    let db = surface_open(path,false)
+    if db == 0 { return http_status("503 Unavailable") }
+    defer SQLite.close(db)
+    let rows = pending_rows(db,id,2)
+    if select_rows(db,"SELECT json_array_length(?1)=1",rows,true) != "[1]" { return http_status("409 Conflict") }
+    let hash = hex_digest(std.bytes.of_str("$action:$rows"),64)
+    http_reply("200 OK","application/json","{\"preview\":\"$hash\",\"rows\":$rows}")
+}
+
+priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc } {
+    let data = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(4096,0)
+    let end: u64 = 0
+    while end == 0 {
+        let n = Loopback.receive(fd,mut chunk.view_of_mut())
+        if n <= 0 { return "" }
+        for i in 0..n.to_u64() {
+            data.push_byte(chunk[i])
+            let k = data.len()
+            if end == 0 && k >= 4 && data.byte(k-4)==13 && data.byte(k-3)==10 && data.byte(k-2)==13 && data.byte(k-1)==10 { end = k }
+        }
+        if end > 8192 || (end == 0 && data.len()>=8192) { return http_status("431 Headers Too Large") }
+    }
+    let header = std.bytes.Bytes.new()
+    for i in 0..end { if data.byte(i)==0 { return http_status("400 Bad Request") }; header.push_byte(data.byte(i)) }
+    let raw = header.to_str() ?? ""
+    let lines = raw.split("\r\n")
+    if lines.len() < 3 { return http_status("400 Bad Request") }
+    let route = lines[0]
+    let length: u64 = 0
+    let found = false
+    let auth = false
+    let origin = false
+    let json = false
+    let seen: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let parts = line.split(":")
+        if parts.len() < 2 || parts[0].trim()!=parts[0] || !safe_field(line) { return http_status("400 Bad Request") }
+        let key = lower_ascii(parts[0])
+        if seen.contains(key) || key == "transfer-encoding" { return http_status("400 Bad Request") }
+        seen.push(key.clone())
+        let value = cut_text(line,key.len()+1,line.len()).trim()
+        if key == "host" { found = value == host }
+        if key == "authorization" { auth = value == "Bearer $token" }
+        if key == "origin" {
+            if value != "http://$host" { return http_status("403 Forbidden") }
+            origin = true
+        }
+        if key == "sec-fetch-site" && value != "same-origin" && value != "none" { return http_status("403 Forbidden") }
+        if key == "content-type" { json = value == "application/json" }
+        if key == "content-length" { length = std.num.parse_u64(value) ?? 4097 }
+    }
+    if !found { return http_status("403 Forbidden") }
+    if length > 4096 { return http_status("413 Payload Too Large") }
+    if route == "GET / HTTP/1.1" { return http_reply("200 OK","text/html",viewer_html()) }
+    if route == "GET /viewer.js HTTP/1.1" { return http_reply("200 OK","text/javascript",viewer_js()) }
+    if !auth { return http_status("401 Unauthorized") }
+    if route=="GET /health HTTP/1.1" {
+        let result=viewer_health(path)
+        if result.is_empty() { return http_status("503 Unavailable") }
+        return http_reply("200 OK","application/json",result)
+    }
+    if route.len() >= 23 && route.starts_with("GET /api/pulse") && route.ends_with(" HTTP/1.1") {
+        let tail = cut_text(route,14,route.len()-9)
+        if tail.is_empty() || tail.starts_with("?") {
+            let query = if tail.is_empty() { "" } else { cut_text(tail,1,tail.len()) }
+            let result = pulse_http(path,query)
+            if result.is_empty() { return http_status("503 Unavailable") }
+            return http_reply("200 OK","application/json",result)
+        }
+    }
+    if cue(route,r#"^GET /api/memory[?]id=[a-z0-9_-]{1,128} HTTP/1[.]1$"#)==1 {
+        let result = explain_record(path,cut_text(route,19,route.len()-9))
+        if result.is_empty() { return http_status("503 Unavailable") }
+        if result=="null" { return http_reply("404 Not Found","application/json",r#"{"error":"memory not found"}"#) }
+        return http_reply("200 OK","application/json",result)
+    }
+    if route == "GET /api/attention-learning HTTP/1.1" {
+        let result = operator_report(["--db",path.clone(),"attention-learning"])
+        if result.is_empty() { return http_status("503 Unavailable") }
+        return http_reply("200 OK","application/json",result)
+    }
+    if route == "GET /api/phone HTTP/1.1" { return phone_rows(path) }
+    if route == "GET /api/snapshot HTTP/1.1" {
+        let result = dashboard(path,reviews)
+        if result.is_empty() { return http_status("503 Unavailable") }
+        return http_reply("200 OK","application/json",result)
+    }
+    let apply = route == "POST /api/review/creation HTTP/1.1"
+    let history=route=="POST /api/history HTTP/1.1"
+    if !history && !apply && route != "POST /api/review/preview HTTP/1.1" { return http_status("404 Not Found") }
+    if (!history && !reviews) || !origin || !json { return http_status("403 Forbidden") }
+    while data.len() < end+length {
+        let n = Loopback.receive(fd,mut chunk.view_of_mut())
+        if n <= 0 { return http_status("400 Bad Request") }
+        for i in 0..n.to_u64() { data.push_byte(chunk[i]) }
+    }
+    let text = data.to_str() ?? ""
+    if text.len() != end+length { return http_status("400 Bad Request") }
+    if history { return historical(path,cut_text(text,end,text.len())) }
+    review_http(path,cut_text(text,end,text.len()),apply)
+}
+
+fn viewer(path: str, port: u64, token: str, reviews: bool) needs { Loopback, SQLite, CueRegex, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    if token.len()<32 || token.len()>128 || cue(token,r#"^[a-z0-9_-]+$"#)!=1 || dashboard(path,reviews).is_empty() { std.os.exit(2) }
+    let server = Loopback.listen(port)
+    if server < 0 { std.os.exit(2) }
+    let host = "127.0.0.1:$port"
+    std.sys.Stdio.write_out("http://$host/\n")?
+    while true {
+        let fd = Loopback.accept(server)
+        if fd == -2 { return }
+        if fd < 0 { std.os.exit(1) }
+        let response = answer_http(fd,path,host,token,reviews)
+        let _ = Loopback.finish(fd,std.bytes.of_str(response))
+    }
+}

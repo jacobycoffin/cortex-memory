@@ -1,0 +1,50 @@
+namespace prefprobe
+
+fn vote(id:u64, rev:u64, v:u64) -> Event {
+    Event { scope:1, task:2, episode:id, rev:rev, value:v, explicit:false }
+}
+
+test "all seven-choice histories tolerate repeated final observations" {
+    for mask in 0..128 {
+        let rows:Vec<Event> = []
+        let bits=mask
+        let ones:u64=0
+        for j in 0..7 {
+            let bit=bits%2
+            bits=bits/2
+            ones=ones+bit
+            rows.push(vote(j+1,1,bit+1))
+        }
+        let want:u64=0
+        if ones<=1 { want=1 }
+        if ones>=6 { want=2 }
+        let last=rows[6]
+        for k in 0..11 { rows.push(last.clone()) }
+        let s=prepare(rows,1,2,3)
+        assert s.count==7
+        assert resolve(s,1,2,3,true,0)==want
+        assert resolve(s,1,2,4,true,1)==0
+        assert resolve(s,1,2,3,false,0)==0
+    }
+}
+
+test "one copied choice cannot become a habit and incomplete windows fail closed" {
+    let rows:Vec<Event> =[]
+    for i in 0..128 { rows.push(vote(1,1,1)) }
+    let s=prepare(rows,1,2,1)
+    assert s.count==1
+    assert s.value==0
+    rows.push(vote(2,1,1))
+    assert resolve(prepare(rows,1,2,1),1,2,1,true,2)==0
+}
+
+test "a retracted episode stops counting and conflicting copies invalidate the view" {
+    let rows:Vec<Event> = []
+    for i in 0..6 { rows.push(vote(i+1,1,2)) }
+    assert prepare(rows,1,2,1).value==2
+    rows.push(vote(2,2,0))
+    rows.push(vote(2,1,2))
+    assert prepare(rows,1,2,2).value==0
+    rows.push(vote(2,2,2))
+    assert prepare(rows,1,2,3).epoch==0
+}

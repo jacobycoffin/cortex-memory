@@ -1,0 +1,45 @@
+namespace cortex
+
+// No envelopes, query log, tombstones, or connected-only expansion. The counts
+// refer only to visible records and cannot authorize a later mutation.
+fn period_impact(db:u64,spec:str) -> str needs { SQLite,CueRegex } {
+    let parts=spec.trim().split("..")
+    if parts.is_empty() || parts.len()>2 { return "" }
+    let start=parts[0].trim()
+    let last=parts[parts.len()-1].trim()
+    let step="+1 day"
+    if parts.len()==1 && cue(start,r#"^[0-9]{4}-[0-9]{2}$"#)==1 {
+        start.push("-01"); last=start.clone(); step="+1 month"
+    }
+    let suffix="T00:00:00+00:00"
+    if !expiry_instant(db,"$start$suffix") || !expiry_instant(db,"$last$suffix") { return "" }
+    let sql="WITH dates AS (SELECT ?1->>0 first,date(?1->>1,'$step')||'$suffix' stop), picked AS (SELECT kind FROM memories m,dates WHERE ${provider_fence()} AND coalesce(observed_at,created_at)>=first AND coalesce(observed_at,created_at)<stop ORDER BY coalesce(observed_at,created_at),id LIMIT 500), grouped AS (SELECT coalesce(nullif(kind,''),'unknown') label,count(*) n FROM picked GROUP BY label) SELECT json_object('start',first,'end',stop,'matches',(SELECT count(*) FROM picked),'kinds',(SELECT json_group_object(label,n) FROM grouped)) FROM dates WHERE first<stop AND NOT EXISTS(SELECT 1 FROM grouped WHERE label GLOB '*[^a-z_]*' OR length(label)>40)"
+    let args:Vec<str>=["$start$suffix",last]
+    let result=select_rows(db,sql,std.json.encode(args),true)
+    if result=="[]" { return "" }
+    result
+}
+
+fn entity_impact(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let term=arg.trim()
+    if cue(term,r#"^[a-z0-9_ -]{1,128}$"#)!=1 || credential(term) || protected_class(term)!="technical" { return "" }
+    let sql="WITH structured AS (SELECT m.id,json_array(m.id,m.content,'structured') item FROM memories m,json_each(m.entities_json) e WHERE ${provider_fence()} AND e.value=?1 LIMIT 200), mentions AS (SELECT m.id,json_array(m.id,m.content,'mention') item FROM memories m WHERE ${provider_fence()} AND content LIKE '%'||?1||'%' LIMIT 800) SELECT item FROM structured UNION ALL SELECT item FROM mentions WHERE id NOT IN (SELECT id FROM structured)"
+    let raw=select_rows(db,sql,term,true)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let pattern="(^|[^a-z0-9_-])$term([^a-z0-9_-]|$$)"
+    let keys:Vec<str>=[]
+    for row in rows {
+        if row.len()!=3 || row[1].len()>8192 || credential(row[1]) || protected_class(row[1])!="technical" { return "" }
+        if row[2]=="structured" || cue(row[1],pattern)>0 {
+            if !keys.contains(row[0]) { keys.push(row[0].clone()) }
+        }
+    }
+    "[{\"matches\":${std.num.min(200u64,keys.len())}}]"
+}
+
+fn preview_history(db:u64,at:str) -> str needs { SQLite,CueRegex } {
+    if !expiry_instant(db,at) { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='forget_previews'")==0 { return "[]" }
+    let sql="SELECT json_object('previewed',json_array_length(ids_json),'applied',json_array_length(coalesce(nullif(applied_ids_json,''),'[]')),'expired',json(CASE WHEN julianday(?1)<=julianday(created_at,'+30 minutes') THEN 'false' ELSE 'true' END)) FROM forget_previews ORDER BY created_at DESC LIMIT 20"
+    select_rows(db,sql,at,true)
+}

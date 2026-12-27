@@ -1,0 +1,79 @@
+namespace cortex
+
+// Only explicit operator decisions. No agent-controlled grants or implicit approvals.
+fn proposal_key(hash: str) -> str needs { SQLite } {
+    candidate_key(hash,"semantic")
+}
+
+fn candidate_key(hash: str, kind: str) -> str needs { SQLite } {
+    let raw = r#"{"applicable_systems":[],"applicable_versions":[],"candidate_hash":""#
+    raw.push(hash)
+    raw.push(r#"","context_mode":"standalone","kind":""#)
+    raw.push(kind)
+    raw.push(r#"","preconditions":{},"scope":{},"source_category":"AGENT_INFERENCE","source_ref":"","source_type":"conversation"}"#)
+    hex_digest(std.bytes.of_str(raw),64)
+}
+
+fn stage_reason(text: str) -> str needs { CueRegex } {
+    let role = classify_input("conversation",text)
+    if role.record_role != "canonical" { return "reference" }
+    if !role.readability_flags.is_empty() { return role.readability_flags[0].clone() }
+    if text.len() < 16 { return "sparse" }
+    "pending"
+}
+
+fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, CueRegex } {
+    if cue(uid,r#"^[a-z0-9_-]{1,80}$"#) != 1 || value.len() > 8192 { return false }
+    let now = "strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    if op == "stage" {
+        let text = compact_query(value)
+        if !safe_field(text) { return false }
+        let verdict = try { std.json.decode<DuplicateCheck>(preflight(db,text))? } catch { std.json.Bad { .. } => return false }
+        if verdict.action != "insert" { return false }
+        let hash = body_hash(text,false)
+        if hash.is_empty() || select_rows(db,"SELECT 1 FROM memories WHERE content_hash=?1 AND state IN ('active','cold') LIMIT 1",hash,true) != "[]" { return false }
+        let key = proposal_key(hash)
+        if !write_step(db,"UPDATE memory_creation_proposals SET recurrence_count=recurrence_count+1,last_seen_at=$now WHERE proposal_key=?1 AND status='pending' AND json_extract(candidate_json,'$$.blood_local')=1",key) { return false }
+        if scalar(db,"SELECT changes()") == 1 { return true }
+        let args: Vec<str> = [uid.clone(),key,hash,text]
+        let sql = "INSERT INTO memory_creation_proposals(proposal_id,proposal_key,candidate_hash,content,candidate_json,first_seen_at,last_seen_at) SELECT ?1->>0,?1->>1,?1->>2,?1->>3,json_object('blood_local',1,'content',?1->>3,'kind','semantic'),$now,$now WHERE NOT EXISTS(SELECT 1 FROM memory_creation_proposals WHERE proposal_key=(?1->>1))"
+        return write_step(db,sql,std.json.encode(args)) && scalar(db,"SELECT changes()") == 1
+    }
+    let local = "proposal_id=?1 AND json_extract(candidate_json,'$$.blood_local')=1 AND quarantine_reason IS NULL AND source_type='conversation' AND kind='semantic' AND context_mode='standalone'"
+    if value == "undo" {
+        let reviewed = "$local AND status IN ('remembered','rejected') AND actor='blood-operator' AND review_id IN (SELECT review_id FROM operator_review_decisions WHERE reversed_at IS NULL AND item_key='creation:'||?1)"
+        let rows = select_rows(db,"SELECT json_quote(coalesce(result_memory_id,'')) FROM memory_creation_proposals WHERE $reviewed",uid,true)
+        let ids = try { std.json.decode<Vec<str>>(rows)? } catch { std.json.Bad { .. } => return false }
+        if ids.len() != 1 { return false }
+        if !ids[0].is_empty() {
+            let fence = if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'") == 0 { "" } else { " AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)" }
+            let allowed = "id=(SELECT result_memory_id FROM memory_creation_proposals WHERE $reviewed AND candidate_hash=memories.content_hash) AND approval_state='operator_approved' AND source_type='blood_local' AND pinned=0 AND state='active'$fence"
+            if !write_step(db,"UPDATE memories SET state='archived',updated_at=$now WHERE $allowed",uid) || scalar(db,"SELECT changes()") != 1 || !version_tx(db,ids[0],"creation review undone by blood-operator",false) { return false }
+            if !write_step(db,"INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) VALUES(?1,'active','archived','creation review undone by blood-operator',$now)",ids[0]) { return false }
+        }
+        return write_step(db,"UPDATE operator_review_decisions SET reversed_at=$now WHERE review_id=(SELECT review_id FROM memory_creation_proposals WHERE $reviewed)",uid) && scalar(db,"SELECT changes()") == 1 &&
+            write_step(db,"UPDATE memory_creation_proposals SET status='pending',decision_action=NULL,decision_note=NULL,result_memory_id=NULL,review_id=NULL,actor=NULL,decided_at=NULL WHERE $local",uid) && scalar(db,"SELECT changes()") == 1
+    }
+    if value != "remember" && value != "reject" { return false }
+    // Only the exact locally staged envelope is scope-free. A local marker
+    // cannot authorize dropping a later audience or provenance restriction.
+    let pending = "$local AND status='pending' AND review_started_at IS NULL AND source_category='AGENT_INFERENCE' AND source_ref IS NULL AND session_id IS NULL AND redacted=0 AND candidate_json=json_object('blood_local',1,'content',content,'kind','semantic')"
+    let result = "NULL"
+    let state = "rejected"
+    if value == "remember" {
+        let rows = select_rows(db,"SELECT json_array(content,candidate_hash,proposal_key,${storage_uuid()}) FROM memory_creation_proposals WHERE $pending AND NOT EXISTS(SELECT 1 FROM memories WHERE content_hash=candidate_hash AND state IN ('active','cold'))",uid,true)
+        let data = try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return false }
+        if data.len() != 1 { return false }
+        let text = data[0][0].clone()
+        let id = data[0][3].clone()
+        if credential(text) || protected_class(text) != "technical" || stage_reason(text) != "pending" || body_hash(text,false) != data[0][1] || proposal_key(data[0][1]) != data[0][2] { return false }
+        let verdict = try { std.json.decode<DuplicateCheck>(preflight(db,text))? } catch { std.json.Bad { .. } => return false }
+        if verdict.action != "insert" { return false }
+        if !change_tx(db,"remember",id,text,"technical") || !write_step(db,"UPDATE memories SET approval_state='operator_approved' WHERE id=?1",id) || scalar(db,"SELECT changes()") != 1 { return false }
+        result = "'$id'"
+        state = "remembered"
+    }
+    let decision = "UPDATE memory_creation_proposals SET status='$state',decision_action='$value',result_memory_id=$result,review_id=${storage_uuid()},actor='blood-operator',decided_at=$now WHERE $pending"
+    let audit = "INSERT INTO operator_review_decisions(review_id,item_type,item_key,proposal_id,src_id,action,reason_code,prior_json,effect_json,actor,created_at) SELECT review_id,'creation','creation:'||proposal_id,proposal_id,result_memory_id,decision_action,decision_action,json_object('status','pending'),json_object('memory_id',result_memory_id,'memory_created',result_memory_id IS NOT NULL),actor,decided_at FROM memory_creation_proposals WHERE $local"
+    write_step(db,decision,uid) && scalar(db,"SELECT changes()") == 1 && write_step(db,audit,uid) && scalar(db,"SELECT changes()") == 1
+}

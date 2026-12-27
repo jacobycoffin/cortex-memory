@@ -1,0 +1,87 @@
+namespace cortex
+
+// Match the original, unexpanded question. Adding synonyms before finding
+// an exclusion can change its final term and silently cancel the demotion.
+priv fn cue_alnum(c:u8) -> bool { (c>=97 && c<=122) || (c>=48 && c<=57) }
+priv fn cue_word(c:u8) -> bool { cue_alnum(c) || c==95 || c==45 || c==39 }
+
+priv fn cue_terms(value:str) -> Vec<str> {
+    let words:Vec<str>=[]
+    let i:u64=0
+    while i<value.len() {
+        if !cue_alnum(value.byte(i)) { i+=1;continue }
+        let start=i
+        while i<value.len() && cue_word(value.byte(i)) { i+=1 }
+        words.push(cut_text(value,start,i))
+    }
+    words
+}
+
+fn excluded_terms(query:str) -> Vec<str> {
+    let text=lower_ascii(compact_query(query))
+    let found:Vec<str>=[]
+    if !text.contains("not ") && !text.contains("other than ") && !text.contains("except ") && !text.contains("besides ") && !text.contains("instead of ") && !text.contains("anything but ") && !text.contains("without ") && !text.contains("exclud") && !text.contains("don't ") && !text.contains("dont ") { return found }
+    let rules:Vec<str>=["not ","other than ","except ","besides ","instead of ","anything but ","without ","exclud","don't ","dont "]
+    let endings:Vec<str>=["one","ones","version","entry","memory","item"]
+    let filler:Vec<str>=["one","ones","version","entry","memory","item","thing","please","thanks"]
+    for rule in rules {
+        let i:u64=0
+        while i+rule.len()<=text.len() {
+            if (i>0 && (cue_alnum(text.byte(i-1)) || text.byte(i-1)==95)) || cut_text(text,i,i+rule.len())!=rule { i+=1;continue }
+            i+=rule.len()
+            if rule=="exclud" {
+                while i<text.len() && (cue_alnum(text.byte(i)) || text.byte(i)==95) { i+=1 }
+                if i==text.len() || text.byte(i)!=32 { continue }
+                i+=1
+            }
+            let rest=cut_text(text,i,text.len())
+            if rule=="except " && rest.starts_with("for ") { i+=4 }
+            if rule=="don't " || rule=="dont " {
+                let verb=false
+                for prefix in ["include ","mention ","show ","use "] {
+                    if rest.starts_with(prefix) { verb=true;i+=prefix.len();break }
+                }
+                if !verb { continue }
+            }
+            if cut_text(text,i,text.len()).starts_with("the ") { i+=4 }
+            if i>=text.len() || !cue_alnum(text.byte(i)) { continue }
+            let start=i
+            while i<text.len() && (cue_word(text.byte(i)) || text.byte(i)==32) { i+=1 }
+            if i<text.len() && !",.?!;:)]".contains(cut_text(text,i,i+1)) { continue }
+            let words=cut_text(text,start,i).split(" ")
+            let count=words.len()
+            if rule=="not " {
+                for j in 1..words.len() { if endings.contains(words[j]) { count=j;break } }
+            }
+            while count>0 && (words[count-1].is_empty() || filler.contains(words[count-1])) { count-=1 }
+            let term=""
+            for j in 0..count { if j>0 { term.push(" ") };term.push(words[j]) }
+            if term.len()>=3 && term.len()<=41 && !found.contains(term) { found.push(term) }
+            if found.len()==4 { return found }
+        }
+    }
+    found
+}
+
+fn apply_exclusions(mut pool:Vec<Scored>, candidates:Vec<Candidate>, query:str, threshold:f64) {
+    let terms=excluded_terms(query)
+    for i in 0..pool.len() {
+        // Graph and semantic boosts come before the final score gate.
+        if pool[i].rejection==4 && pool[i].hit.score>=threshold { pool[i].rejection=0 }
+        if terms.is_empty() { continue }
+        for c in candidates {
+            if c.id!=pool[i].hit.id { continue }
+            let words=cue_terms(lower_ascii(c.body))
+            for term in terms {
+                let match_all=true
+                for word in cue_terms(term) { if !words.contains(word) { match_all=false;break } }
+                if !match_all { continue }
+                pool[i].before=pool[i].hit.score
+                pool[i].hit.score*=0.2
+                if pool[i].hit.score<threshold && c.pin==0 && pool[i].rejection!=5 { pool[i].rejection=4 }
+                break
+            }
+            break
+        }
+    }
+}

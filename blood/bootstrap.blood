@@ -1,0 +1,140 @@
+namespace cortex
+
+fn mix_word(x: u64) -> u64 {
+    (x ^ (x >> 30)) & 4294967295
+}
+// MT19937 integer seeding and high-bit rejection sampling as used by
+// random.Random(seed).randrange(n). Only for deterministic paired resampling.
+struct Resampler { words: Vec<u64>, pos: u64 }
+fn sampler(input: str) -> Option<Resampler> needs { SQLite } {
+    let bytes: Vec<u8> = Vec.filled(32,0)
+    if SQLite.digest(std.bytes.of_str(input),mut bytes.view_of_mut()) != 1 { return .None }
+    let keys: Vec<u64> = [0,0]
+    for i in 0..8 {
+        let k = 1-i/4
+        keys[k] = keys[k]*256+bytes[i].to_u64()
+    }
+    sampler_words(keys)
+}
+
+priv fn sampler_words(keys:Vec<u64>) -> Option<Resampler> {
+    let width: u64 = if keys[1] == 0 { 1 } else { 2 }
+    let mt: Vec<u64> = Vec.filled(624,0)
+    mt[0] = 19650218
+    for j in 1..624 { mt[j] = (1812433253*mix_word(mt[j-1])+j) & 4294967295 }
+    let i: u64 = 1
+    for j in 0..624 {
+        let k = j % width
+        mt[i] = ((mt[i] ^ (mix_word(mt[i-1])*1664525))+keys[k]+k) & 4294967295
+        i += 1
+        if i == 624 { mt[0] = mt[623]; i = 1 }
+    }
+    for j in 0..623 {
+        mt[i] = ((mt[i] ^ (mix_word(mt[i-1])*1566083941))+4294967296-i) & 4294967295
+        i += 1
+        if i == 624 { mt[0] = mt[623]; i = 1 }
+    }
+    mt[0] = 2147483648
+    .Some(Resampler { words:mt,pos:624 })
+}
+
+fn sample_index(mut rng: Resampler, n: u64, shift: u64) -> u64 {
+    let draw = n
+    while draw >= n {
+        if rng.pos == 624 {
+            for i in 0..624 {
+                let y = (rng.words[i] & 2147483648) + (rng.words[(i+1)%624] & 2147483647)
+                let twist: u64 = if y%2 == 0 { 0 } else { 2567483615 }
+                rng.words[i] = rng.words[(i+397)%624] ^ (y >> 1) ^ twist
+            }
+            rng.pos = 0
+        }
+        let x = rng.words[rng.pos]
+        rng.pos += 1
+        x = x ^ (x >> 11)
+        x = x ^ ((x << 7) & 2636928640)
+        x = x ^ ((x << 15) & 4022730752)
+        draw = (x ^ (x >> 18)) >> shift
+    }
+    draw
+}
+
+@derive(std.Json)
+struct PairedGate { decision: str, cases: u64, mean_delta: f64, lower: f64, upper: f64, resamples: u64, alpha: f64, reason: str }
+
+// ab_policy uses seed 7, no minimum size and index 1950, not the
+// governance gate's content-derived seed, minimum size and index 1949.
+fn ab_coverage(left:str,right:str) -> str {
+    let n=left.len()
+    if n==0 || n>4096 || n!=right.len() { return "" }
+    let keys:Vec<u64>=[7,0]
+    let .Some(rng)=sampler_words(keys) else { return "" }
+    let deltas:Vec<u64>=[]
+    let wins=0u64
+    let losses=0u64
+    for i in 0..n {
+        let a=left.byte(i).to_u64()
+        let b=right.byte(i).to_u64()
+        if a<48 || b<48 || a>49 || b>49 { return "" }
+        deltas.push(1+b-a)
+        if b>a { wins+=1 }
+        if b<a { losses+=1 }
+    }
+    let shift=32u64
+    let bits=n
+    while bits>0 { shift-=1; bits=bits/2 }
+    let totals:Vec<u64>=[]
+    for i in 0..2000 {
+        let sum=0u64
+        for j in 0..n { sum+=deltas[sample_index(mut rng,n,shift)] }
+        totals.push(sum)
+    }
+    totals.sort_by { a,b => a.cmp(b) }
+    let low=(totals[50].to_f64()-n.to_f64())/n.to_f64()
+    let high=(totals[1950].to_f64()-n.to_f64())/n.to_f64()
+    let mean=(wins.to_f64()-losses.to_f64())/n.to_f64()
+    let decisive=low>0.0 || high<0.0
+    "{\"wins\":$wins,\"losses\":$losses,\"ties\":${n-wins-losses},\"mean_delta\":$mean,\"ci\":[$low,$high],\"decisive\":$decisive}"
+}
+
+// Binary hit@k inputs, one ASCII 0/1 per case. Never activate anything.
+fn paired_hits(left: str, right: str) -> str needs { SQLite } {
+    let n = std.num.min(left.len(),right.len())
+    if left.len() > 4096 || right.len() > 4096 { return "" }
+    let gate = PairedGate {decision:"undecided",cases:n,mean_delta:0.0,lower:0.0,upper:0.0,resamples:0,alpha:0.05,reason:"no paired cases"}
+    let seed = ""
+    let deltas: Vec<u64> = []
+    let sum: u64 = 0
+    for i in 0..n {
+        let a = left.byte(i).to_u64()
+        let b = right.byte(i).to_u64()
+        if a < 48 || a > 49 || b < 48 || b > 49 { return "" }
+        seed.push("${a-48}.000000000,${b-48}.000000000;")
+        deltas.push(1+b-a)
+        sum += 1+b-a
+    }
+    if n > 0 { gate.mean_delta = (sum.to_f64()-n.to_f64())/n.to_f64() }
+    if left.len() != right.len() { gate.reason = "the two measurements must cover the same cases"; gate.mean_delta = 0.0 }
+    else if n > 0 && n < 30 { gate.reason = "$n paired case(s), need 30 to decide" }
+    else if n >= 30 && left == right { gate.reason = "every case is identical, so the policies are the same" }
+    else if n >= 30 {
+        let .Some(rng) = sampler(seed) else { return "" }
+        let shift: u64 = 32
+        let bits = n
+        while bits > 0 { shift -= 1; bits = bits/2 }
+        let totals: Vec<u64> = []
+        for i in 0..2000 {
+            let total: u64 = 0
+            for j in 0..n { total += deltas[sample_index(mut rng,n,shift)] }
+            totals.push(total)
+        }
+        totals.sort_by { a,b => a.cmp(b) }
+        gate.resamples = 2000
+        gate.lower = (totals[50].to_f64()-n.to_f64())/n.to_f64()
+        gate.upper = (totals[1949].to_f64()-n.to_f64())/n.to_f64()
+        if gate.lower > 0.0 { gate.decision = "better"; gate.reason = "the whole interval is above zero" }
+        else if gate.upper < 0.0 { gate.decision = "worse"; gate.reason = "the whole interval is below zero" }
+        else { gate.reason = "the interval spans zero, so this change is not distinguishable from noise" }
+    }
+    std.json.encode(gate)
+}

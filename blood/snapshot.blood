@@ -1,0 +1,43 @@
+namespace cortex
+
+priv fn open_existing(path: str, write: bool) -> u64 needs { SQLite } {
+    let buf = terminated(path)
+    let handle: Vec<u64> = [0]
+    let flags: i32 = if write { DB_WRITE } else { DB_READ }
+    if SQLite.open(buf.view_of(),mut handle.view_of_mut(),flags,0) != 0 {
+        if handle[0] != 0 { let _ = SQLite.close(handle[0]) }
+        return 0
+    }
+    handle[0]
+}
+
+priv fn copy_pages(src: u64, dst: u64) -> bool needs { SQLite } {
+    let job = SQLite.backup_init(dst,c"main",src,c"main")
+    if job == 0 { return false }
+    let rc = SQLite.backup_step(job,-1)
+    let done = SQLite.backup_finish(job)
+    if rc != 101 || done != 0 { return false }
+    scalar(dst,"SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1 &&
+        scalar(dst,"SELECT count(*) FROM pragma_foreign_key_check") == 0 &&
+        scalar(dst,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1
+}
+
+// Snapshot and restore both materialize a new database, never overwrite one.
+fn snapshot(source: str, dest: str) -> bool needs { std.os.Libc, SQLite } fails { std.os.Errno } {
+    if !source.starts_with("/") || !dest.starts_with("/") || !safe_field(source) || !safe_field(dest) { return false }
+    let fd = std.os.open(source,std.os.o_nofollow() | (if std.os.macos() { 4 } else { 2048 }),0)?
+    defer std.os.close(move fd)?
+    let st = fd.fstat()?
+    let .Some(uid) = std.os.current_euid() else { return false }
+    if (std.sys.stat_mode(st) & 61503) != 32768 || std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 { return false }
+    let flags: i32 = std.os.o_nofollow() | (if std.os.macos() { 2562 } else { 194 })
+    let out = std.os.open(dest,flags,384)?
+    std.os.close(move out)?
+    let src = open_existing(source,false)
+    let dst = open_existing(dest,true)
+    let ok = src != 0 && dst != 0 && copy_pages(src,dst)
+    if dst != 0 && SQLite.close(dst) != 0 { ok = false }
+    if src != 0 && SQLite.close(src) != 0 { ok = false }
+    if !ok { std.os.unlink_quiet(dest) }
+    ok
+}

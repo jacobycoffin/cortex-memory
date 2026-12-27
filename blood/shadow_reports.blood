@@ -1,0 +1,31 @@
+namespace cortex
+
+// Read only the latest 200 traces. Never emit candidate IDs or examples.
+fn replay_counts(db:u64,op:str) -> str needs { SQLite } {
+    if op=="counterfactual-counts" {
+        if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='counterfactual_links'")==0 { return r#"[{"pairs":0,"traces":0,"chosen":0,"rejected":0,"mean_gap":0.0}]"# }
+        return select_rows(db,"SELECT json_object('pairs',count(*),'traces',count(DISTINCT trace_id),'chosen',count(DISTINCT chosen_id),'rejected',count(DISTINCT rejected_id),'mean_gap',coalesce(round(avg(abs(score_gap)),6),0.0)) FROM counterfactual_links","",false)
+    }
+    let traces=r#"WITH traces AS MATERIALIZED (SELECT rowid tid,candidate_memories_json candidates,selected_memory_ids_json chosen,rejected_memory_ids_json rejected FROM memory_traces ORDER BY created_at DESC LIMIT 200),
+        candidates AS MATERIALIZED (SELECT tid,j.key seq,j.value v,CAST(j.value->>'memory_id' AS TEXT) id,CAST(coalesce(j.value->>'rank',0) AS INTEGER) pos,CAST(coalesce(j.value->>'score',0) AS REAL) score FROM traces t JOIN json_each(t.candidates) j WHERE j.type='object' AND nullif(j.value->>'memory_id','') IS NOT NULL),"#
+    if op=="counterfactual-preview" {
+        let query=r#" indexed AS (SELECT *,row_number() OVER(PARTITION BY tid,id ORDER BY seq DESC) slot FROM candidates),
+            declined AS (SELECT t.tid,i.id,i.score,row_number() OVER(PARTITION BY t.tid ORDER BY i.pos,j.key) n FROM traces t JOIN json_each(t.rejected) j JOIN indexed i ON i.tid=t.tid AND i.id=j.value AND i.slot=1),
+            matches AS (SELECT t.tid,i.score-d.score gap FROM traces t JOIN json_each(t.chosen) j JOIN indexed i ON i.tid=t.tid AND i.id=j.value AND i.slot=1 JOIN declined d ON t.tid=d.tid AND d.n<=3 AND d.id<>i.id)
+            SELECT json_object('traces',(SELECT count(*) FROM traces),'paired',count(*),'skipped_no_rejections',(SELECT count(*) FROM traces)-count(DISTINCT tid),'mean_gap',coalesce(round(avg(abs(gap)),6),0.0)) FROM matches"#
+        return select_rows(db,"$traces$query","",false)
+    }
+    // Preserve Python's sequential subtraction and ID tie-break. One selected
+    // item uses top six, but two or more retain the recorded selection size.
+    let query=r#" policies(p,name) AS (VALUES(1,'no_usage_boost'),(2,'no_entity_boost'),(3,'no_session_boost'),(4,'no_association_boost'),(5,'no_boost_at_all')),
+        terms AS (SELECT *,coalesce(v->>'selected',0) sel,count(*) OVER(PARTITION BY tid) population,
+            coalesce(json_extract(v,'$.components.use_boost'),0)*1.0 u,coalesce(json_extract(v,'$.components.entity_boost'),0)*1.0 e,
+            coalesce(json_extract(v,'$.components.session_boost'),0)*1.0 s,coalesce(json_extract(v,'$.components.association_boost'),0)*1.0 a FROM candidates),
+        scores AS (SELECT *,CASE p WHEN 1 THEN score-u WHEN 2 THEN score-e WHEN 3 THEN score-s WHEN 4 THEN score-a ELSE score-u-e-s-a END adjusted,
+            CASE p WHEN 1 THEN u WHEN 2 THEN e WHEN 3 THEN s WHEN 4 THEN a ELSE max(u,e,s,a) END>0 touched FROM terms CROSS JOIN policies WHERE population>=2),
+        ranked AS (SELECT *,sum(sel) OVER(PARTITION BY p,tid) n,row_number() OVER(PARTITION BY p,tid ORDER BY sel DESC,pos,id,seq) recorded,
+            row_number() OVER(PARTITION BY p,tid ORDER BY adjusted DESC,id,seq) shadow FROM scores),
+        compared AS (SELECT r.p,r.tid,r.n,sum(r.touched) touched,max((r.n=1 AND r.population>1) OR (r.sel AND r.id<>s.id)) changed,max(r.recorded=1 AND r.id<>s.id) first_changed FROM ranked r JOIN ranked s ON s.tid=r.tid AND s.p=r.p AND s.shadow=r.recorded GROUP BY r.p,r.tid)
+        SELECT json_object('policy',name,'traces',(SELECT count(*) FROM traces),'compared',count(*) FILTER(WHERE n>0),'changed',count(*) FILTER(WHERE n>0 AND changed),'top1_changed',count(*) FILTER(WHERE n>0 AND first_changed),'touched',coalesce(sum(touched),0)) FROM policies LEFT JOIN compared USING(p) GROUP BY p ORDER BY p"#
+    select_rows(db,"$traces$query","",false)
+}

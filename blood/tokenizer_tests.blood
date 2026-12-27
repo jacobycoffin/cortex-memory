@@ -1,0 +1,78 @@
+namespace cortex
+
+@derive(std.Json)
+struct FixtureRow {
+    text: str,
+    tokens: Vec<str>,
+    ids: Vec<u64>
+}
+
+priv fn model_file() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("CORTEX_BLOOD_TOKENIZER") ?? "models/bge-small-en-v1.5/tokenizer.json"
+}
+
+test "missing tokenizer file returns none" {
+    provide { std.sys.Host } {
+        assert Tokenizer.load("/no/such/tokenizer.json").is_none()
+    }
+}
+
+test "tokenize splits lowercase words punctuation and whitespace" {
+    provide { std.sys.Host } {
+        let loaded = Tokenizer.load(model_file())
+        if loaded is .Some(tok) {
+            let pieces = Tokenizer.tokenize(tok, "Hello, WORLD!\tfoo-bar")
+            assert pieces.len() == 7
+            assert pieces[0] == "hello"
+            assert pieces[1] == ","
+            assert pieces[2] == "world"
+            assert pieces[3] == "!"
+            assert pieces[4] == "foo"
+            assert pieces[5] == "-"
+            assert pieces[6] == "bar"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "CLS SEP empty input and 256-token truncation" {
+    provide { std.sys.Host } {
+        let loaded = Tokenizer.load(model_file())
+        if loaded is .Some(tok) {
+            let empty = Tokenizer.encode(tok, "")
+            assert empty.len() == 2
+            assert empty[0] == 101
+            assert empty[1] == 102
+            let one = Tokenizer.encode(tok, "hello")
+            assert one.len() == 3
+            assert one[0] == 101 && one[1] == 7592 && one[2] == 102
+            let long = ""
+            for i in 0..300 { long.push("hello ") }
+            let ids = Tokenizer.encode(tok, long)
+            assert ids.len() == 256
+            assert ids[0] == 101 && ids[255] == 102
+            assert ids[1] == 7592 && ids[254] == 7592
+        } else {
+            assert false
+        }
+    }
+}
+
+test "differential fixture matches Python tokenizers" {
+    provide { std.sys.Host } {
+        let loaded = Tokenizer.load(model_file())
+        if loaded is .Some(tok) {
+            let raw = std.sys.Fs.read_text("tokenizer_fixture.json") ?? ""
+            assert !raw.is_empty()
+            let rows = try { std.json.decode<Vec<FixtureRow>>(raw)? } catch { std.json.Bad { .. } => return }
+            assert rows.len() >= 30
+            for row in rows {
+                let got = Tokenizer.encode(tok, row.text)
+                assert got == row.ids
+            }
+        } else {
+            assert false
+        }
+    }
+}

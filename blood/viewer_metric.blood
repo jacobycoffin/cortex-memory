@@ -1,0 +1,37 @@
+namespace cortex
+
+fn viewer_metric(db:u64,op:str,arg:str) -> str needs { SQLite,CueRegex } {
+    if op=="prefix-coverage" {
+        let sql=r#"WITH counts AS (SELECT count(*) n FROM memories GROUP BY substr(id,1,10)),
+            totals AS (SELECT coalesce(sum(n),0) memories,count(*) FILTER(WHERE n>1) collisions FROM counts)
+            SELECT json_object('memories',memories,'prefix',10,'collisions',collisions,'note',CASE WHEN collisions>0 THEN
+            'a collision is refused, not guessed; widen the prefix when this stops being zero' ELSE 'every prefix identifies exactly one memory' END) FROM totals"#
+        return select_rows(db,sql,"",false)
+    }
+    if op=="rank-factors" {
+        if !arg.is_empty() && (!safe_field(arg) || credential(arg)) { return "" }
+        // Preserve rank order and numeric factors. Do not return keys,
+        // subject IDs, timestamps or raw component strings.
+        let sql=r#"WITH selected AS (SELECT * FROM recall_score_breakdown WHERE task_id=coalesce(nullif(?1,''),
+            (SELECT DISTINCT task_id FROM recall_score_breakdown ORDER BY created_at DESC LIMIT 1)))
+            SELECT json_object('rank',rank,'score',score,'factors',(SELECT json_group_array(value) FROM
+            (SELECT value FROM json_each(components_json) WHERE type IN ('real','integer') ORDER BY abs(value) DESC,id LIMIT 5)))
+            FROM selected ORDER BY rank"#
+        return select_rows(db,sql,arg,true)
+    }
+    // Accept explicit 3/6-digit hex pairs and size/weight, never guess a
+    // background, font or unresolved colour. WCAG uses linear-light channels.
+    let sql=r#"WITH colors(k,code) AS (VALUES(0,lower(trim(?1->>0))),(1,lower(trim(?1->>1)))),
+        channels(i,w) AS (VALUES(0,0.2126),(1,0.7152),(2,0.0722)),
+        component AS (SELECT k,w,substr(code,2+i*((length(code)-1)/3),1) hi,substr(code,1+(i+1)*((length(code)-1)/3),1) lo
+            FROM colors CROSS JOIN channels WHERE length(code) IN (4,7) AND substr(code,1,1)='#' AND substr(code,2) NOT GLOB '*[^0-9a-f]*'),
+        rgb AS (SELECT k,w,((instr('0123456789abcdef',hi)-1)*16+instr('0123456789abcdef',lo)-1)/255.0 x FROM component),
+        levels AS (SELECT k,sum(w*CASE WHEN x<=0.03928 THEN x/12.92 ELSE pow((x+0.055)/1.055,2.4) END) lum FROM rgb GROUP BY k),
+        thresholds AS (SELECT CASE WHEN count(*)=2 THEN round((max(lum)+0.05)/(min(lum)+0.05),2) END ratio,
+            CASE WHEN ?1->>2>=24 OR (?1->>3 AND ?1->>2>=18.66) THEN 3.0 ELSE 4.5 END threshold FROM levels)
+        SELECT json_object('ratio',ratio,'threshold',threshold,'verdict',CASE WHEN ratio IS NULL THEN 'unknown' WHEN ratio>=threshold THEN 'pass' ELSE 'fail' END)
+        FROM thresholds WHERE json_array_length(?1)=4 AND json_type(?1,'$[2]') IN ('integer','real') AND json_type(?1,'$[3]') IN ('true','false')"#
+    let out=select_rows(db,sql,arg,true)
+    if out=="[]" { return "" }
+    out
+}

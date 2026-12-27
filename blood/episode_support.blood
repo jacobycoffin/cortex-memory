@@ -1,0 +1,58 @@
+namespace cortex
+
+// Derive reason counts without exposing caller text, session names, or ids.
+priv fn episode_refusal(raw:str) -> str needs { CueRegex } {
+    let text=raw.trim()
+    let boiler=r#"\[[[:space:]]*(important|system note)|you are running as a|you are hermes|^(deliver|reply|respond|say|send|print|output|answer)\b|scheduled cron job|^\[|(can|could|would|will) you\b"#
+    if cue(text,boiler)!=0 { return "scaffolding or an instruction, not a statement: this is the harness or a request aimed at the assistant, not something the person knows" }
+    if compact_query(text).split(" ").len()<4 { return "fewer than 4 words: not enough to assert" }
+    if text.ends_with("?") { return "question-shaped: a promoted fact must not assert the question" }
+    ""
+}
+
+struct RepetitionGroup { count:u64=0, sessions:Vec<str>=[], why:str="", key:str }
+
+fn episode_summary(db:u64) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let total=scalar(db,"SELECT count(DISTINCT session_id) FROM episodes")
+    if total<0 { return "" }
+    let past=select_rows(db,"SELECT json_quote(content) FROM memories WHERE source_type='episode_promotion' AND coalesce(state,'')!='tombstoned'","",false)
+    let promoted=try { std.json.decode<Vec<str>>(past)? } catch { std.json.Bad { .. } => return "" }
+    let known:Map<str,bool>=Map.new()
+    for body in promoted {
+        if body.len()>8192 { return "" }
+        known.insert(entity_phrase(body)?,true)
+    }
+    let sql="SELECT json_array(coalesce(session_id,''),user_content) FROM episodes ORDER BY created_at DESC LIMIT 5000"
+    let raw=select_rows(db,sql,"",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let groups:Vec<RepetitionGroup>=[]
+    let positions:Map<str,u64>=Map.new()
+    let episodes:u64=0
+    for row in rows {
+        if row.len()!=2 || row[1].len()>8192 { return "" }
+        let key=entity_phrase(row[1])?
+        if key.is_empty() { continue }
+        let at=positions.get(key) ?? groups.len()
+        if at==groups.len() {
+            positions.insert(key.clone(),at)
+            groups.push(RepetitionGroup { key:key.clone() })
+        }
+        episodes+=1
+        groups[at].count+=1
+        if !row[0].is_empty() && !groups[at].sessions.contains(row[0]) { groups[at].sessions.push(row[0].clone()) }
+        if groups[at].why.is_empty() { groups[at].why=episode_refusal(row[1]) }
+    }
+    let reasons:Vec<str>=[]
+    let eligible:u64=0
+    for g in groups.view_of() {
+        let n=g.sessions.len()
+        if known.get(g.key) ?? false { reasons.push("already promoted") }
+        else if !g.why.is_empty() { reasons.push(g.why.clone()) }
+        else if n>std.num.max(3u64,total.to_u64()/10) { reasons.push("appears in $n of $total sessions: that is a broadcast or a template, not something a person keeps saying") }
+        else if g.count<3 { reasons.push("seen once or twice") }
+        else if n<2 { reasons.push("one session only") }
+        else { reasons.push("eligible"); eligible+=1 }
+    }
+    let report="SELECT json_object('episodes',$episodes,'clusters',${groups.len()},'eligible',$eligible,'reasons',json_group_object(value,n),'bar',json_object('min_episodes',3,'min_sessions',2,'min_words',4)) FROM (SELECT value,count(*) n FROM json_each(?1) GROUP BY value)"
+    select_rows(db,report,std.json.encode(reasons),true)
+}

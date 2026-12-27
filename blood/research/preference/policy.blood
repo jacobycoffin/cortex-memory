@@ -1,0 +1,47 @@
+namespace prefprobe
+
+// Complete authorized history of one style dimension. Zero is abstention.
+fn prepare(rows:Vec<Event>, scope:u64, task:u64, epoch:u64) -> Snapshot {
+    let blank = Snapshot { scope:0, task:0, epoch:0, value:0, count:0 }
+    if scope==0 || task==0 || epoch==0 || rows.len()>128 { return blank }
+    let s = Snapshot { scope:scope, task:task, epoch:epoch, value:0, count:0 }
+    let latest:u64 = 0
+    let shorts:u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.scope==scope && r.task==task {
+            if r.episode==0 || r.rev==0 || r.value>2 { return blank }
+            let active = true
+            for j in 0..rows.len() {
+                let q = rows[j]
+                if q.scope==scope && q.task==task {
+                    if q.explicit && r.explicit && q.rev==r.rev && q.value!=r.value { return blank }
+                    if q.episode==r.episode {
+                        if q.explicit!=r.explicit || (q.rev==r.rev && q.value!=r.value) { return blank }
+                        if q.rev>r.rev || (q.rev==r.rev && j<i) { active=false }
+                    }
+                }
+            }
+            if active && r.explicit && r.rev>latest {
+                latest=r.rev
+                s.value=r.value
+            }
+            if active && !r.explicit && r.value!=0 {
+                s.count=s.count+1
+                if r.value==1 { shorts=shorts+1 }
+            }
+        }
+    }
+    if latest==0 && s.count>=6 {
+        if shorts*7>=s.count*6 { s.value=1 }
+        if (s.count-shorts)*7>=s.count*6 { s.value=2 }
+    }
+    return s
+}
+
+// Caller must supply the current trusted epoch, never the cached epoch.
+fn resolve(s:Snapshot, scope:u64, task:u64, epoch:u64, certain:bool, once:u64) -> u64 {
+    if !certain || scope==0 || task==0 || epoch==0 || s.scope!=scope || s.task!=task || s.epoch!=epoch || once>2 || s.value>2 { return 0 }
+    if once!=0 { return once }
+    return s.value
+}

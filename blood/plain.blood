@@ -1,0 +1,61 @@
+namespace cortex
+
+// The text CLI deliberately distinguishes empty measurements from zero.
+priv fn phrase(db: u64, sql: str, id: str, fallback: str) -> str needs { SQLite } {
+    let raw = select_rows(db,sql,id,!id.is_empty())
+    let rows = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return fallback.clone() }
+    if rows.len()==1 { rows[0].clone() } else { fallback.clone() }
+}
+
+priv fn relative_date() -> str {
+    "CASE WHEN julianday(t) IS NULL THEN '' WHEN julianday('now')-julianday(t)<1 THEN 'today' WHEN julianday('now')-julianday(t)<2 THEN 'yesterday' ELSE cast(julianday('now')-julianday(t) AS INTEGER)||' days ago' END"
+}
+
+priv fn plain_status(db: u64) -> str needs { SQLite } {
+    let missing = "not measurable yet"
+    let none = "not measurable yet (no proposal table)"
+    let memories = phrase(db,"SELECT json_quote(CASE WHEN count(*)=0 THEN '0 (the store is empty)' ELSE printf('%,d (%,d active)',count(*),sum(state='active')) END) FROM memories","",missing)
+    let recent = phrase(db,"SELECT json_quote(printf('%,d ',n)||CASE WHEN n=1 THEN 'memory' ELSE 'memories' END) FROM (SELECT count(distinct memory_id) n FROM access_log WHERE event IN ('retrieved','selected','injected') AND datetime(created_at)>=datetime('now','-7 days')) WHERE n>0","",missing)
+    let graded = phrase(db,"SELECT json_quote(printf('%,d',count(distinct task_id))) FROM usage_records WHERE outcome IN ('helpful','harmful','validated','corrected') HAVING count(distinct task_id)>0","",missing)
+    let procedures = phrase(db,"SELECT json_quote(printf('%,d',count(distinct procedure_id))) FROM procedure_outcomes HAVING count(distinct procedure_id)>0","",missing)
+    let stamp = "SELECT json_quote(coalesce(${relative_date()}||' ('||date(t)||')','unknown')) FROM (SELECT max(created_at) t FROM "
+    let last = phrase(db,"${stamp}recall_runs) WHERE t IS NOT NULL","","")
+    if last.is_empty() { last = phrase(db,"${stamp}access_log) WHERE t IS NOT NULL","",missing) }
+    let waiting = phrase(db,"WITH counts AS (SELECT kind,count(*) n FROM sleep_proposals WHERE status='proposed' GROUP BY kind ORDER BY n DESC) SELECT json_quote(CASE WHEN count(*)=0 THEN '0 - nothing is waiting' ELSE sum(n)||' proposals ('||(SELECT group_concat(kind||' '||n,', ') FROM (SELECT * FROM counts LIMIT 3))||') - run `cortex-memory proposals` to see them' END) FROM counts","",none)
+    let expired = phrase(db,"SELECT json_quote(count(*)||' in the last 30 days'||CASE WHEN count(*)=0 THEN '' ELSE ' - they timed out without a decision; review sooner to keep them' END) FROM sleep_proposals WHERE status='expired' AND substr(created_at,1,10)>=date('now','-30 days')","",none)
+    "Cortex, in plain numbers:\n  memories: $memories\n  recalled in the last 7 days: $recent\n  answers graded: $graded\n  procedures graded: $procedures\n  last recall: $last\n  waiting for review: $waiting\n  expired unreviewed: $expired"
+}
+
+fn plain_command(path: str, why: bool, key: str) -> str needs { SQLite, std.os.Libc, CueRegex } {
+    let db = surface_open(path,false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") { return "" }
+    if !why { return plain_status(db) }
+    if key.is_empty() { return "Give a memory id, or the first few characters of one." }
+    if credential(key) || cue(key,r#"^[a-z0-9_-]{1,128}$"#)!=1 { return "" }
+    let id = phrase(db,"SELECT json_quote(id) FROM memories WHERE id=?1",key,"")
+    if id.is_empty() {
+        let matches = select_rows(db,"SELECT json_quote(id) FROM memories WHERE instr(lower(id),lower(?1))=1 LIMIT 2",key,true)
+        if matches=="[]" { return "No memory matches '$key'. Try `cortex-memory status` first." }
+        id = phrase(db,"SELECT json_quote(id) FROM memories WHERE instr(lower(id),lower(?1))=1 LIMIT 2",key,"")
+        if id.is_empty() { return "'$key' matches more than one memory. Give a longer prefix." }
+    }
+    let title = phrase(db,r#"SELECT json_quote('Memory '||substr(id,1,8)||' - '||CASE kind WHEN 'semantic' THEN 'a fact' WHEN 'preference' THEN 'a preference' WHEN 'procedure' THEN 'a procedure' WHEN 'episode' THEN 'something that happened' WHEN 'identity' THEN 'who someone is' WHEN 'operational' THEN 'how your system is set up' WHEN 'decision' THEN 'a decision' WHEN 'constraint' THEN 'a rule' WHEN 'prospective' THEN 'something to do later' WHEN 'schema' THEN 'a shared pattern' WHEN 'tool_workflow' THEN 'a tool workflow' WHEN 'tool_preference' THEN 'which tool works best' ELSE 'a '||replace(kind,'_',' ')||' memory' END||', '||CASE source_type WHEN 'user_turn' THEN 'from a conversation' WHEN 'assistant_turn' THEN 'from a conversation' WHEN 'builtin_memory' THEN 'from your agent''s memory file' WHEN 'vault_markdown' THEN 'from your notes' WHEN 'cli' THEN 'added at the command line' WHEN 'explicit_tool' THEN 'added by a tool' WHEN 'agent_tool_proposal' THEN 'proposed by an agent' ELSE 'from '||replace(source_type,'_',' ') END||'.') FROM memories WHERE id=?1"#,id,"")
+    let text = compact_query(phrase(db,"SELECT json_quote(content) FROM memories WHERE id=?1",id,""))
+    if text.len()>160 {
+        let start = phrase(db,"SELECT json_quote(substr(?1,1,160))",text,"")
+        let last: u64 = 0
+        for i in 0..start.len() { if start.byte(i)==32 { last=i } }
+        if last>0 { text=cut_text(start,0,last) } else { text=start }
+        text.push("…")
+    }
+    let facts = phrase(db,r#"SELECT json_quote('saved '||coalesce(date(created_at),'unknown')||', '||CASE state WHEN 'active' THEN 'still active' WHEN 'cold' THEN 'cooled but kept' WHEN 'archived' THEN 'archived (kept, no longer recalled)' WHEN 'quarantined' THEN 'quarantined' WHEN 'tombstoned' THEN 'tombstoned' ELSE 'state '||state END||printf(', confidence %.2f.',confidence)) FROM memories WHERE id=?1"#,id,"")
+    let recall = phrase(db,"SELECT json_quote(CASE WHEN n=0 THEN 'never, since it was saved' ELSE ${relative_date()}||' ('||date(t)||'), '||CASE WHEN n=1 THEN 'once' ELSE printf('%,d times',n) END||' in total' END) FROM (SELECT count(*) n,max(created_at) t FROM access_log WHERE memory_id=?1 AND event IN ('retrieved','selected','injected'))",id,"not measurable yet")
+    let used = phrase(db,"SELECT json_quote(CASE WHEN count(*)=0 THEN 'no, never credited in an answer' ELSE 'yes, '||CASE WHEN count(*)=1 THEN 'once' ELSE printf('%,d times',count(*)) END||', most recently on '||date(max(created_at)) END) FROM usage_records WHERE memory_id=?1 AND (used=1 OR outcome IN ('helpful','harmful','validated','corrected'))",id,"not measurable yet")
+    let signals = r#"WITH latest AS (SELECT rank,score,components_json,created_at t FROM recall_score_breakdown WHERE memory_id=?1 ORDER BY created_at DESC LIMIT 1), parts AS (SELECT CASE key WHEN 'semantic' THEN 'wording match' WHEN 'semantic_similarity' THEN 'wording match' WHEN 'lexical' THEN 'wording match' WHEN 'keyword' THEN 'keyword match' WHEN 'bm25' THEN 'keyword match' WHEN 'semantic_fusion' THEN 'found by meaning' WHEN 'recency' THEN 'recency' WHEN 'importance' THEN 'importance' WHEN 'trust' THEN 'trust' WHEN 'confidence' THEN 'confidence' WHEN 'currentness' THEN 'up-to-dateness' WHEN 'usage' THEN 'past usefulness' WHEN 'usage_weight' THEN 'past usefulness' WHEN 'activation' THEN 'how often it comes up' WHEN 'graph' THEN 'connected memories' WHEN 'graph_expansion' THEN 'connected memories' WHEN 'association' THEN 'connected memories' WHEN 'entity_anchored' THEN 'named-entity match' WHEN 'entity_boost' THEN 'named-entity match' WHEN 'project_match' THEN 'same project' WHEN 'scope_match' THEN 'same scope' WHEN 'goal_match' THEN 'same goal' WHEN 'system_match' THEN 'same system' WHEN 'version_match' THEN 'same version' WHEN 'precondition_match' THEN 'preconditions match' ELSE replace(key,'_',' ') END||printf(' %.2f',value) item FROM latest,json_each(components_json) WHERE type IN ('integer','real') AND abs(value)>0.0005 ORDER BY value DESC,key DESC LIMIT 4) "#
+    signals.push("SELECT json_quote(printf('#%d (score %.2f) in its most recent recall',rank,score)||', '||${relative_date()}||coalesce(', because:'||char(10)||'    '||(SELECT group_concat(item,', ') FROM parts),'; the breakdown stored no signal values.')) FROM latest")
+    let reason = phrase(db,signals,id,"not recorded yet - Cortex keeps a score breakdown only for the top results of a recall.")
+    if title.is_empty() || facts.is_empty() { return "" }
+    "$title\n  \"$text\"\n  $facts\n  Last recalled: $recall.\n  Used in an answer: $used.\n  Why it ranked: $reason"
+}
