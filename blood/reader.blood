@@ -171,6 +171,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     let bind_value = true
     let report = op == "core-members" || op == "vault-headers" || op == "backfill-plan"
     if op == "replay" && !arg.is_empty() { bind_value = true }
+    else if op.starts_with("observe-") { bind_value=false }
     else if op == "timings" && arg.is_empty() {
         sql = timings_sql()
         bind_value = false
@@ -342,6 +343,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         else if op=="write-rubric" { result=write_rubric(db,arg) }
         else if op=="pruning-preview" { result=prune_preview(db,arg) }
         else if op=="triage" { result=triage_preview(db,arg) }
+        else if op.starts_with("observe-") { result=observation_report(db,op,arg,size) }
         else if op == "replay" { result = verified_replay(db,arg) }
         else if op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts" { result=replay_counts(db,op) }
         else if learning_report(op) { result=learning_counts(db,op) }

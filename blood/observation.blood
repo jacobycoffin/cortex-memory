@@ -1,0 +1,125 @@
+namespace cortex
+
+// The caller has already filtered the pool to this launch's audience.
+// Retain the scoring inputs at decision time, even if a fact changes later.
+fn observed_candidates(db:u64,raw_safe:str,pool:Vec<Scored>,picks:str) -> str needs { SQLite } {
+    let scored = score_explanations(pool)
+    let decisions = r#"SELECT json_object('memory_id',j.value->>'id','kind',j.value->>'kind','estimated_tokens',j.value->>'cost',
+        'source',coalesce(nullif(m.origin_source_category,''),m.source_category),'scope',m.context_mode,
+        'confidence',round(m.confidence,6),'corrects',json(CASE WHEN m.supersedes_id IS NULL THEN 'false' ELSE 'true' END),
+        'prior_uses',m.used_count,'prior_helpful',m.helpful_count,'prior_harmful',m.harmful_count,
+        'components',json_patch(json_object('base',j.value->>'base','semantic',round(j.value->>'semantic',6),'bm',j.value->>'bm'),coalesce(json_remove(e.value,'$.id','$.reason','$.score'),'{}')),
+        'score',round(e.value->>'score',6),'selected',json(CASE WHEN p.value IS NULL THEN 'false' ELSE 'true' END),
+        'reason',coalesce(e.value->>'reason','failed direct relevance or score threshold'))
+        FROM json_each(?1->0) j JOIN memories m ON m.id=j.value->>'id' LEFT JOIN json_each(?1->1) e ON e.value->>'id'=j.value->>'id' LEFT JOIN json_each(?1->2) p ON p.value->>'id'=j.value->>'id'
+        ORDER BY e.value->>'score' DESC,j.key"#
+    let rows=select_rows(db,decisions,"[$raw_safe,${std.json.encode(scored)},$picks]",true)
+    if rows.is_empty() { return "" }
+    // Keep selected entries and the first ten at full precision.
+    let compact=r#"WITH candidates AS (SELECT key pos,value c FROM json_each(?1))
+        SELECT CASE WHEN pos<10 OR c->>'selected' THEN c ELSE
+          json_set(json_remove(c,'$.components'),
+            '$.components_omitted',json('true'),
+            '$.components_graded',(SELECT json_group_object(key,round(value,4)) FROM json_each(c->'components')
+                WHERE key IN ('lexical','semantic','activation','importance','confidence','currentness') AND type IN ('real','integer')),
+            '$.components_dropped_count',(SELECT count(*) FROM json_each(c->'components')
+                WHERE key NOT IN ('lexical','semantic','activation','importance','confidence','currentness') OR type NOT IN ('real','integer')),
+            '$.components_dropped_sample',(SELECT json_group_array(key) FROM (SELECT key FROM json_each(c->'components')
+                WHERE key NOT IN ('lexical','semantic','activation','importance','confidence','currentness') OR type NOT IN ('real','integer') ORDER BY key LIMIT 4)))
+          END FROM candidates ORDER BY pos"#
+    select_rows(db,compact,rows,true)
+}
+
+fn observed_stages(search:u64,scoring:u64,selection:u64,render:u64) -> str {
+    "{\"fts\":${search}e-3,\"scoring\":${scoring}e-3,\"select\":${selection}e-3,\"render\":${render}e-3}"
+}
+
+fn persist_observation(db:u64) -> bool needs { SQLite } {
+    exec_sql(db,r#"INSERT INTO recall_runs(recall_id,task_id,session_id,query,mode,reason,requested_limit,token_budget,candidate_count,selected_count,estimated_tokens,prepare_ms,stage_ms_json,rendered_count,withheld_count,rendered_tokens,abstained,created_at)
+SELECT lower(hex(randomblob(16))),task,session,'[redacted]',mode,'adapter requested bounded memory retrieval',cap,budget,json_array_length(candidates),json_array_length(picks),coalesce((SELECT sum(value->>'cost') FROM json_each(picks)),0),elapsed,json_patch(stages,json_object('candidate_count',json_array_length(candidates),'selected_count',json_array_length(picks))),json_array_length(shown),json_array_length(picks)-json_array_length(shown),tokens,json_array_length(picks)=0,stamp FROM batch;
+INSERT INTO memory_traces(trace_id,task_id,session_id,goal,context_summary,retrieval_context_json,task_type,recall_mode,retrieval_used,retrieval_reason,queries_json,candidate_memories_json,selected_memory_ids_json,rejected_memory_ids_json,outcome,created_at,updated_at)
+SELECT lower(hex(randomblob(16))),task,session,'[redacted]',summary,json_object('active_project',NULL,'applicable_systems',json('[]'),'applicable_versions',json('[]'),'entities',json('[]'),'scope',json_object('task_type',category),'system_state',json('{}'),'task_type',category),category,mode,json_array_length(picks)>0,'adapter requested bounded memory retrieval; '||CASE WHEN json_array_length(picks)>0 THEN 'candidates selected' ELSE 'Cortex abstained' END,'[]',candidates,(SELECT json_group_array(value->>'id') FROM json_each(picks)),(SELECT json_group_array(value->>'memory_id') FROM json_each(candidates) WHERE NOT value->>'selected'),'pending',stamp,stamp FROM batch;
+INSERT INTO memory_trace_events(event_id,task_id,event_type,payload_json,created_at)
+SELECT lower(hex(randomblob(16))),task,'retrieval_decision',json_object('context_summary',context_summary,'goal',goal,'queries',json(queries_json),'recall_mode',recall_mode,'rejected_memory_ids',json(rejected_memory_ids_json),'retrieval_context',json(retrieval_context_json),'retrieval_reason',retrieval_reason,'retrieval_used',json(CASE WHEN retrieval_used THEN 'true' ELSE 'false' END),'selected_memory_ids',json(selected_memory_ids_json),'task_type',task_type),stamp FROM batch JOIN memory_traces ON task_id=task;
+CREATE TABLE IF NOT EXISTS blood_observation_scope(task_id TEXT PRIMARY KEY REFERENCES memory_traces(task_id) ON DELETE CASCADE,channel TEXT NOT NULL,session TEXT NOT NULL,stamp TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS blood_observation_recent ON blood_observation_scope(channel,session,stamp);
+INSERT INTO blood_observation_scope SELECT task,channel,session,stamp FROM batch;
+CREATE TABLE IF NOT EXISTS recall_score_breakdown(task_id TEXT NOT NULL,rank INTEGER NOT NULL,memory_id TEXT NOT NULL,score REAL NOT NULL,components_json TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL,PRIMARY KEY(task_id,rank));
+CREATE TABLE IF NOT EXISTS recall_events(event_id TEXT PRIMARY KEY,turn_id TEXT NOT NULL,session_id TEXT,memory_id TEXT NOT NULL,event_type TEXT NOT NULL,rank INTEGER,score REAL,components_json TEXT,retriever TEXT,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_recall_events_turn ON recall_events(turn_id,event_type);
+CREATE INDEX IF NOT EXISTS idx_recall_events_memory ON recall_events(memory_id,created_at);
+CREATE TRIGGER IF NOT EXISTS recall_events_no_update BEFORE UPDATE ON recall_events BEGIN SELECT RAISE(ABORT,'recall events are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS recall_events_no_delete BEFORE DELETE ON recall_events BEGIN SELECT RAISE(ABORT,'recall events are immutable'); END;
+INSERT INTO recall_events
+SELECT lower(hex(randomblob(12))),task,session,p.value->>'id','ranked',p.key+1,p.value->>'score',
+ (SELECT json_group_object(key,round(value,6)) FROM json_each(c.value->'components') WHERE type IN ('real','integer')),mode,stamp
+ FROM batch,json_each(picks) p JOIN json_each(candidates) c ON c.value->>'memory_id'=p.value->>'id';
+INSERT INTO recall_score_breakdown SELECT task,rank,memory_id,round(score,6),components_json,stamp
+ FROM batch JOIN recall_events ON turn_id=task WHERE event_type='ranked' AND rank<=5;"#)
+}
+
+// Provider returns structured evidence. It cannot know what a downstream model rendered.
+fn provider_observation(db:u64,packet:str) -> bool needs { SQLite } {
+    let sql=r#"CREATE TEMP TABLE batch AS SELECT lower(hex(randomblob(16))) task,?1->0->>0 channel,?1->0->>1 session,
+        ?1->1 picks,?1->2 candidates,?1->>3 cap,?1->>4 budget,(?1->>5)/1000.0 elapsed,?1->6 stages,
+        ?1->>7 category,'provider' mode,'adapter=provider' summary,
+        (SELECT json_group_array(value->>'id') FROM json_each(?1->1)) shown,
+        coalesce((SELECT sum(value->>'cost') FROM json_each(?1->1)),0) tokens,
+        strftime('%Y-%m-%dT%H:%M:%f+00:00','now') stamp"#
+    select_rows(db,sql,packet,true)=="[]" && persist_observation(db)
+}
+
+// Only the launch owner can enable this private, exact-text cache. Never
+// prune imported rows. The ownership table keeps retention local to Blood.
+fn store_replay(db:u64,block:str) -> bool needs { SQLite } {
+    let digest=hex_digest(std.bytes.of_str(block),64)
+    if digest.len()!=64 { return false }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS recall_replay(task_id TEXT PRIMARY KEY,session_id TEXT,block_sha256 TEXT NOT NULL,block_text TEXT NOT NULL,memory_ids_json TEXT NOT NULL DEFAULT '[]',tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS blood_replay_owner(task_id TEXT PRIMARY KEY REFERENCES recall_replay(task_id) ON DELETE CASCADE,channel TEXT NOT NULL);
+        DELETE FROM recall_replay WHERE task_id IN (SELECT task_id FROM blood_replay_owner JOIN batch USING(channel)) AND session_id=(SELECT session FROM batch) AND created_at<datetime('now','-30 days');"#) { return false }
+    write_step(db,"INSERT INTO recall_replay SELECT task,session,'$digest',?1,shown,(length(?1)+3)/4,datetime('now') FROM batch",block) &&
+        exec_sql(db,"INSERT INTO blood_replay_owner SELECT task,channel FROM batch")
+}
+
+// Separate from explicit usage feedback. Only visible, unchanged rows are
+// compared with the answer. Retry may confirm but never rewrite a receipt.
+fn record_attribution(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    let fields=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if fields.len()!=2 || fields[0].len()!=32 || credential(fields[1]) { return "" }
+    let stage=r#"CREATE TEMP TABLE offered AS SELECT u.memory_id mid,u.task_id task,b.shown visible
+        FROM usage_records u JOIN blood_batch_labels b USING(usage_id) JOIN memories m ON u.memory_id=m.id
+        WHERE u.task_id=?1 AND b.channel=(SELECT ctx->>0 FROM launch) AND u.session_id=(SELECT ctx->>1 FROM launch)
+        AND m.updated_at=b.revision ORDER BY u.rowid"#
+    if select_rows(db,stage,fields[0],true)!="[]" || select_rows(db,"SELECT count(*)>0 AND count(*)=(SELECT count(*) FROM usage_records WHERE task_id=?1) FROM offered",fields[0],true)!="[1]" { return "" }
+    let flat=one_row(select_rows(db,"SELECT json_group_array(value) FROM (SELECT ?1 value UNION ALL SELECT mid FROM offered WHERE visible)",fields[1],true))
+    let detected=citation_detect(db,flat)
+    if detected.is_empty() || select_rows(db,"CREATE TEMP TABLE detected AS SELECT value->>0 mid,value->>1 method FROM json_each(?1->0->'cited')",detected,true)!="[]" { return "" }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS recall_receipts(turn_id TEXT PRIMARY KEY,offered INTEGER NOT NULL DEFAULT 0,used INTEGER NOT NULL DEFAULT 0,cited_ids TEXT NOT NULL DEFAULT '',unused_ids TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS memory_citations(memory_id TEXT NOT NULL,turn_id TEXT NOT NULL,method TEXT NOT NULL,phrase TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,PRIMARY KEY(memory_id,turn_id));
+        CREATE TEMP TABLE receipt AS SELECT task turn_id,count(*) offered,count(method) used,
+            coalesce(group_concat(o.mid) FILTER(WHERE method IS NOT NULL),'') cited_ids,
+            coalesce(group_concat(o.mid) FILTER(WHERE method IS NULL),'') unused_ids,
+            strftime('%Y-%m-%dT%H:%M:%f+00:00','now') created_at
+            FROM offered o LEFT JOIN detected USING(mid) GROUP BY task;
+        INSERT INTO recall_receipts SELECT * FROM receipt WHERE NOT EXISTS(SELECT 1 FROM recall_receipts JOIN receipt USING(turn_id));
+        INSERT INTO memory_citations SELECT mid,turn_id,method,'',created_at FROM detected,receipt WHERE changes()=1;
+        INSERT INTO recall_events SELECT lower(hex(randomblob(12))),turn_id,NULL,mid,'citation',NULL,NULL,NULL,NULL,created_at FROM detected,receipt
+            WHERE NOT EXISTS(SELECT 1 FROM recall_events WHERE turn_id=receipt.turn_id AND memory_id=mid AND event_type='citation');"#) { return "" }
+    one_row(select_rows(db,"SELECT json_object('offered',offered,'used',used,'unused',offered-used) FROM receipt JOIN recall_receipts USING(turn_id,offered,used,cited_ids,unused_ids)","",false))
+}
+
+// A private write receipt is distinct from telemetry. Only return handles
+// for this launch's own unchanged writes. A handle is never mutation authority.
+fn observed_writes(db:u64,arg:str,ctx:str) -> str needs { SQLite,CueRegex } {
+    let ids=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if ids.is_empty() || ids.len()>3 { return "" }
+    for id in ids { if cue(id,r#"^[0-9a-f-]{32,36}$"#)!=1 { return "" } }
+    let sql=r#"WITH owned AS (SELECT j.key pos,m.id,substr(replace(m.id,'-',''),1,6) token
+        FROM json_each(?1->0) j JOIN blood_turn_origin o ON o.mid=j.value JOIN memories m ON m.id=o.mid
+        WHERE o.ctx=?1->>1 AND o.body=m.content_hash AND o.born=m.created_at AND m.state='active'
+          AND m.approval_state='unreviewed' AND m.source_type='agent' ORDER BY j.key),
+        unique_handles AS (SELECT token FROM owned WHERE (SELECT count(*) FROM memories WHERE substr(lower(replace(id,'-','')),1,6)=token)=1 ORDER BY pos)
+        SELECT json_object('version',1,'remembered',count(*),'handles',json_group_array(token)) FROM unique_handles
+        HAVING count(DISTINCT token)=json_array_length(?1->0)"#
+    one_row(select_rows(db,sql,"[${std.json.encode(ids)},${std.json.encode(ctx)}]",true))
+}

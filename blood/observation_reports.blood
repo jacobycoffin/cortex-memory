@@ -1,0 +1,190 @@
+namespace cortex
+
+// v1 projections. Never forward arbitrary JSON, labels, text, keys or IDs.
+// Return the same JSON array shape to the operator CLI and embedded readers.
+fn observation_report(db:u64,op:str,arg:str,size:i64) -> str needs { SQLite } {
+    if op=="observe-turn" && !arg.is_empty() { return select_rows(db,turn_projection(db),arg,true) }
+    if op=="observe-phases" { return select_rows(db,phase_projection(),arg,true) }
+    if !arg.is_empty() { return "" }
+    if op=="observe-events" { return event_projection(db) }
+    if op=="observe-health" { return select_rows(db,health_projection(db),"$size",true) }
+    if op=="observe-storage" {
+        let eligible=triage_preview(db,"100000")
+        if eligible.is_empty() { return "" }
+        return select_rows(db,cost_projection(),"[$size,$eligible]",true)
+    }
+    if op=="observe-timing" { return timing_projection(db) }
+    if op=="observe-effects" { return select_rows(db,effect_projection(),"",false) }
+    if op=="observe-receipts" {
+        let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_receipts'")==1 {
+            "SELECT offered,used FROM recall_receipts ORDER BY created_at DESC,rowid DESC LIMIT 200"
+        } else { "SELECT 0 offered,0 used WHERE 0" }
+        return select_rows(db,"WITH r AS ($source) SELECT json_object('version',1,'turns',count(*),'offered',coalesce(sum(cast(offered AS INTEGER)),0),'used',coalesce(sum(cast(used AS INTEGER)),0),'used_share',coalesce(round(1.0*sum(used)/sum(offered),4),0.0),'turns_with_no_use',coalesce(sum(used=0),0)) FROM r","",false)
+    }
+    ""
+}
+
+priv fn turn_projection(db:u64) -> str needs { SQLite } {
+    let events=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_events'")==1 {
+        "SELECT memory_id,rank FROM recall_events WHERE turn_id=?1 AND event_type='ranked'"
+    } else { "SELECT NULL memory_id,NULL rank WHERE 0" }
+    let citations=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_receipts'")==1 {
+        "SELECT cited_ids FROM recall_receipts WHERE turn_id=?1"
+    } else { "SELECT NULL cited_ids WHERE 0" }
+    let sql="WITH ranked AS ($events), receipt AS ($citations), "
+    sql.push(r#"trace AS (SELECT task_id,outcome,CASE WHEN json_valid(candidate_memories_json) THEN candidate_memories_json ELSE '[]' END items FROM memory_traces WHERE task_id=?1),
+        candidates AS (SELECT j.key pos,j.value c,j.value->>'memory_id' mid FROM trace,json_each(items) j
+            WHERE json_type(items)='array' AND j.type='object' ORDER BY j.key LIMIT 1000),
+        rows AS (SELECT pos,json_object('position',pos+1,'rank',cast(rank AS INTEGER),
+            'selected',json(CASE WHEN c->>'selected'=1 THEN 'true' ELSE 'false' END),
+            'why',CASE c->>'reason'
+                WHEN 'selected by score, context budget, and diversity constraints' THEN 'score_budget_diversity'
+                WHEN 'near-duplicate of a stronger selected memory' THEN 'duplicate'
+                WHEN 'same claim family already has enough evidence' THEN 'claim_family'
+                WHEN 'insufficient direct relevance for focused recall' THEN 'direct_relevance'
+                WHEN 'score below the active retrieval threshold' THEN 'threshold'
+                WHEN 'would exceed the task context budget' THEN 'budget'
+                WHEN 'lower diversified rank than the selected result limit' THEN 'rank_limit'
+                WHEN 'failed direct relevance or score threshold' THEN 'relevance_or_threshold' ELSE 'unknown' END,
+            'source',CASE WHEN c->>'source' IN ('TOOL_VERIFIED','USER_EXPLICIT','USER_STATED','USER_CORRECTION','DOCUMENT_EXTRACTED','OPERATOR_APPROVED','AUTOMATIC_APPROVED','REFLECTION','AGENT_INFERENCE','AGENT_PROPOSED') THEN c->>'source' ELSE 'unknown' END,
+            'scope',CASE WHEN c->>'scope' IN ('standalone','context_dependent') THEN c->>'scope' ELSE 'unknown' END,
+            'confidence',CASE WHEN c->>'confidence' BETWEEN 0 AND 1 THEN round(c->>'confidence',6) END,
+            'corrects',CASE WHEN json_type(c,'$.corrects') IN ('true','false') THEN json(c->'corrects') END,
+            'prior_uses',cast(c->>'prior_uses' AS INTEGER),'prior_helpful',cast(c->>'prior_helpful' AS INTEGER),'prior_harmful',cast(c->>'prior_harmful' AS INTEGER),
+            'score',CASE WHEN abs(c->>'score')<1e100 AND json_type(c,'$.score') IN ('integer','real') THEN round(c->>'score',6) END,
+            'components',(SELECT json_group_object(key,round(value,6)) FROM json_each(coalesce(c->'components',c->'components_graded','{}'))
+                WHERE key IN ('base','bm','direct','lexical','phrase','graph','fusion','lift','semantic','activation','importance','confidence','currentness','use_boost')
+                    AND type IN ('integer','real') AND abs(value)<1e100),
+            'used',CASE WHEN u.resolved_at IS NOT NULL THEN cast(u.used AS INTEGER) END,
+            'cited',(SELECT instr(','||cited_ids||',',','||mid||',')>0 FROM receipt),
+            'outcome',CASE WHEN u.outcome IN ('ignored','used','withheld','validated','corrected','helpful','harmful') THEN u.outcome END) item
+            FROM candidates LEFT JOIN ranked r ON r.memory_id=mid LEFT JOIN usage_records u ON u.task_id=?1 AND u.memory_id=mid ORDER BY pos)
+        SELECT json_object('version',1,'outcome',CASE WHEN outcome IN ('pending','completed_unlabeled','helpful','validated','corrected','harmful') THEN outcome ELSE 'unknown' END,
+            'candidates',(SELECT json_group_array(json(item)) FROM rows),'truncated',json(CASE WHEN json_array_length(items)>1000 THEN 'true' ELSE 'false' END)) FROM trace"#)
+    sql
+}
+
+priv fn effect_projection() -> str {
+    r#"WITH recent AS (SELECT memory_id,sum(event='used') used,sum(event='injected') injected FROM access_log
+        WHERE julianday(created_at)>=julianday('now','-90 days') GROUP BY memory_id),
+        totals AS (SELECT count(memory_id) memories,coalesce(sum(used),0) used,coalesce(sum(injected),0) injected,
+            coalesce(sum(injected>=5 AND used=0),0) repeated_unused FROM recent),
+        usage AS (SELECT memory_id,min(0.09,0.03*ln(1+count(*))) boost FROM access_log WHERE event='used' AND memory_id IS NOT NULL GROUP BY memory_id),
+        history AS (SELECT count(*) decisions,count(*) FILTER(WHERE used=1) attributed,
+            count(*) FILTER(WHERE used=1 AND outcome IN ('helpful','validated')) positive,
+            count(*) FILTER(WHERE used=1 AND outcome='corrected') corrected,
+            count(*) FILTER(WHERE used=1 AND outcome='harmful') harmful FROM usage_records WHERE resolved_at IS NOT NULL)
+        SELECT json_object('version',1,'days',90,'memories',memories,'used',used,'injected',injected,'use_share',coalesce(round(1.0*used/injected,4),0.0),
+            'repeated_unused',repeated_unused,'lifetime_max_use_boost',(SELECT coalesce(max(boost),0) FROM usage),
+            'lifetime_resolved',decisions,'attributed',attributed,'positive',positive,'corrected',corrected,'harmful',harmful) FROM totals,history"#
+}
+
+priv fn health_projection(db:u64) -> str needs { SQLite } {
+    let queue=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='consolidation_queue'")==1 {
+        "SELECT sum(state='queued') queued,sum(state='parked') parked FROM consolidation_queue"
+    } else { "SELECT NULL queued,NULL parked" }
+    let sql="WITH queue AS ($queue), "
+    sql.push(r#"recent AS (SELECT prepare_ms v FROM recall_runs WHERE prepare_ms BETWEEN 0 AND 1e100 ORDER BY created_at DESC,recall_id DESC LIMIT 500),
+        ranks AS (SELECT v,row_number() OVER(ORDER BY v)-1 i,count(*) OVER()-1 n FROM recent),
+        q AS (SELECT *,n*0.5 a,n*0.95 b FROM ranks),
+        latency AS (SELECT max(v) FILTER(WHERE i=round(a)-(a%2=0 AND a-cast(a AS INT)=0.5)) p50,
+            max(v) FILTER(WHERE i=round(b)-(b%2=0 AND b-cast(b AS INT)=0.5)) p95 FROM q),
+        abstain AS (SELECT round(100.0*avg(abstained!=0),1) abstention FROM (SELECT abstained FROM recall_runs ORDER BY created_at DESC LIMIT 500)),
+        missing AS (SELECT round(100.0*avg(retrieval_used=0),1) skipped FROM memory_traces),
+        quality AS (SELECT round(100.0*avg(content LIKE 'Vault note:%'),1) template,count(*) FILTER(WHERE pinned=1) pins FROM memories WHERE state='active'),
+        growth AS (SELECT round(cast(?1 AS REAL)/1048576/max(1,julianday(max(created_at))-julianday(min(created_at))),2) rate FROM memories),
+        checks(name,value,unit,severity) AS (
+            SELECT 'latency',json_object('p50',p50,'p95',p95),'ms',CASE WHEN p95 IS NULL THEN 1 WHEN p95>1000 THEN 3 WHEN p95>250 OR p50>150 THEN 2 ELSE 0 END FROM latency
+            UNION ALL SELECT 'storage',rate,'MB/day',CASE WHEN rate IS NULL THEN 1 WHEN rate>15 THEN 3 WHEN rate>5 THEN 2 ELSE 0 END FROM growth
+            UNION ALL SELECT 'abstention',abstention,'%',CASE WHEN abstention IS NULL THEN 1 WHEN abstention>85 THEN 3 WHEN abstention>60 THEN 2 ELSE 0 END FROM abstain
+            UNION ALL SELECT 'turns without retrieval',skipped,'%',CASE WHEN skipped IS NULL THEN 1 WHEN skipped>5 THEN 2 ELSE 0 END FROM missing
+            UNION ALL SELECT 'consolidation queue',json_object('parked',parked,'queued',queued),'rows',CASE WHEN parked IS NULL THEN 1 WHEN parked>0 THEN 3 WHEN queued>500 THEN 2 ELSE 0 END FROM queue
+            UNION ALL SELECT 'template text',template,'%',CASE WHEN template IS NULL THEN 1 WHEN template>50 THEN 3 WHEN template>5 THEN 2 ELSE 0 END FROM quality
+            UNION ALL SELECT 'pinned facts',pins,'rows',CASE WHEN pins<3 THEN 2 ELSE 0 END FROM quality)
+        SELECT json_object('version',1,'verdict',json_extract('["ok","unknown","warn","fail"]','$['||max(severity)||']'),
+            'checks',json_group_array(json_object('name',name,'value',json(value),'unit',unit,'status',json_extract('["ok","unknown","warn","fail"]','$['||severity||']')))) FROM checks"#)
+    sql
+}
+
+// Share the existing nearest-rank calculations. Unknown counter names are
+// private data and are omitted.
+priv fn timing_projection(db:u64) -> str needs { SQLite } {
+    let stages=select_rows(db,timings_sql(),"",false)
+    if stages.is_empty() { return "" }
+    let sql=r#"WITH sample AS (SELECT prepare_ms,CASE WHEN json_valid(stage_ms_json) THEN stage_ms_json ELSE '{}' END j
+            FROM recall_runs WHERE prepare_ms IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 512),
+        real AS (SELECT j FROM sample WHERE json_type(j,'$.cache_lookup') IS NULL AND prepare_ms BETWEEN 0 AND 1e300),
+        counters AS (SELECT key,value,row_number() OVER(PARTITION BY key ORDER BY value)-1 i,count(*) OVER(PARTITION BY key)-1 n
+            FROM real,json_each(j) WHERE type IN ('integer','real','true','false') AND value BETWEEN 0 AND 1e300
+            AND key IN ('reranked','abstained','abstained_top_score','reranked_count','candidate_count','selected_count','rendered_count','withheld_count','semantic_count','fts_count','feature_count')),
+        summary AS (SELECT key,n+1 runs,round(max(value),1) peak,round(max(value) FILTER(WHERE i=n/2+(n%4=3)),1) median FROM counters GROUP BY key ORDER BY key)
+        SELECT json_object('version',1,'window',512,'runs',coalesce(?1->0->>'runs',0),
+            'cached_runs',(SELECT count(*) FROM sample WHERE json_type(j,'$.cache_lookup') IS NOT NULL),
+            'prepare_ms',json_object('p50',coalesce(?1->0->>'p50',0),'p95',coalesce(?1->0->>'p95',0),'max',coalesce(?1->0->>'max',0)),
+            'stages',json_remove(?1,'$[0]'),'counters',(SELECT json_group_array(json_object('counter',key,'p50',median,'max',peak,'runs',runs)) FROM summary),
+            'note',CASE WHEN NOT EXISTS(SELECT 1 FROM sample) THEN 'no timed recalls recorded'
+                WHEN NOT EXISTS(SELECT 1 FROM real) THEN 'every run in the window was a cache hit or unreadable: no pipeline stage was measured' ELSE '' END)"#
+    select_rows(db,sql,stages,true)
+}
+
+priv fn cost_projection() -> str {
+    let sql=r#"WITH pages AS (SELECT coalesce(s.tbl_name,d.name) owner,sum(d.pgsize) bytes FROM dbstat d
+        LEFT JOIN sqlite_schema s ON d.name=s.name AND s.type='index' GROUP BY 1),
+        costs AS (SELECT CASE WHEN owner IN ('memories','edges','access_log','episodes','memory_features','memory_traces','memory_trace_events','usage_records',
+            'memory_embeddings','recall_score_breakdown','recall_events','recall_runs','recall_receipts','recall_replay','memory_versions','memory_fts_data','memory_fts_idx','memory_fts_content')
+            THEN owner ELSE 'other' END name,sum(bytes) bytes FROM pages GROUP BY 1 ORDER BY bytes DESC,name),
+        counts AS ("#
+    for table in ["memories","edges","access_log","episodes"] {
+        if table!="memories" { sql.push(" UNION ALL ") }
+        sql.push("SELECT '$table' name,count(*) n,count(*) FILTER(WHERE substr(created_at,1,10) BETWEEN date('now','-29 days') AND date('now')) recent,coalesce(max(1,min(30,1+julianday(date('now'))-julianday(min(substr(created_at,1,10))))),30) days FROM $table")
+    }
+    sql.push(r#"), rates AS (SELECT name,n,recent,days,bytes,1.0*recent/days per_day,coalesce(1.0*bytes/n,0) per_row FROM counts JOIN costs USING(name)),
+        forecast AS (SELECT coalesce(sum(per_day*per_row),0) daily FROM rates),
+        content AS (SELECT coalesce(sum(length(content)),0) characters,count(*) FILTER(WHERE state IN ('archived','tombstoned','suppressed')) deletable,
+            coalesce(sum(length(content)+320) FILTER(WHERE state IN ('archived','tombstoned','suppressed')),0) estimate FROM memories)
+        SELECT json_object('version',1,'file_bytes',?1->>0,'total_bytes',total,'free_bytes',free,
+            'archiveable',json_array_length(?1->1),'archive_bytes',(SELECT coalesce(sum(length(content)+320),0) FROM memories WHERE id IN (SELECT value FROM json_each(?1->1))),'allocated_bytes',(SELECT sum(bytes) FROM costs),
+            'content_bytes',characters,'deletable',deletable,'delete_bytes',estimate,
+            'tables',(SELECT json_group_array(json_object('table',name,'bytes',bytes)) FROM costs),
+            'growth',(SELECT json_group_array(json_object('table',name,'rows',n,'rows_in_window',recent,'window_days',days,'rows_per_day',per_day,
+                'bytes_per_row',per_row,'bytes_per_day',per_day*per_row)) FROM rates),
+            'bytes_per_day',daily,'projections',(SELECT json_group_array(json_object('days',value,'bytes',cast(round(total+daily*value) AS INTEGER))) FROM json_each('[30,90,365]')))
+        FROM forecast,content,(SELECT page_size*page_count total,page_size*freelist_count free FROM pragma_page_size,pragma_page_count,pragma_freelist_count)"#)
+    sql
+}
+
+// Local evaluation accepts bounded, already-recorded phase samples. This
+// projection deliberately drops timestamps, run IDs and arbitrary counters.
+priv fn phase_projection() -> str {
+    r#"WITH budgets(phase,budget) AS (VALUES('recall',250),('write',500),('prune',5000),('consolidate',60000)),
+        records AS MATERIALIZED (SELECT key seq,value item FROM json_each(?1) WHERE type='object'),
+        samples AS (SELECT seq,phase,budget,item->>'duration_ms' ms FROM records JOIN budgets ON phase=item->>'phase'
+            WHERE json_type(item,'$.duration_ms') IN ('integer','real') AND item->>'duration_ms' BETWEEN 0 AND 1e100),
+        ranked AS (SELECT *,row_number() OVER(PARTITION BY phase ORDER BY ms) i,count(*) OVER(PARTITION BY phase) n FROM samples),
+        rollup AS (SELECT phase,n,budget,max(ms) peak,max(ms) FILTER(WHERE i=(n+1)/2) median,max(ms) FILTER(WHERE i=(95*n+99)/100) tail
+            FROM ranked GROUP BY phase ORDER BY phase)
+        SELECT json_object('version',1,'runs',(SELECT count(*) FROM samples),
+            'skipped',json_array_length(?1)-(SELECT count(*) FROM samples),
+            'phases',(SELECT json_group_array(json_object('phase',phase,'count',n,'p50_ms',median,'p95_ms',tail,'max_ms',peak,'budget_ms',budget)) FROM rollup),
+            'breaches',(SELECT json_group_array(json_object('phase',phase,'duration_ms',ms,'budget_ms',budget)) FROM samples WHERE ms>budget))
+            WHERE json_type(?1)='array'"#
+}
+
+priv fn event_projection(db:u64) -> str needs { SQLite } {
+    let source=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='recall_events'")==1 {
+        "SELECT turn_id,event_type FROM recall_events"
+    } else { "SELECT NULL turn_id,NULL event_type WHERE 0" }
+    let sql="WITH events AS ($source), "
+    sql.push(r#"recent AS (SELECT CASE WHEN json_valid(candidate_memories_json) THEN candidate_memories_json ELSE '[]' END items
+            FROM memory_traces ORDER BY created_at DESC,rowid DESC LIMIT 200),
+        candidates AS MATERIALIZED (SELECT value c FROM recent,json_each(items) WHERE json_type(items)='array' AND type='object'),
+        classified AS (SELECT CASE
+            WHEN json_type(c,'$.components')='object' AND EXISTS(SELECT 1 FROM json_each(c->'components')) THEN 1
+            WHEN json_type(c,'$.components_graded')='object' AND EXISTS(SELECT 1 FROM json_each(c->'components_graded')) THEN 2 ELSE 0 END detail FROM candidates),
+        coverage AS (SELECT count(*) n,count(*) FILTER(WHERE detail=1) full_n,count(*) FILTER(WHERE detail=2) graded FROM classified)
+        SELECT json_object('version',1,'events',count(*),'turns',count(DISTINCT turn_id),
+            'ranked',count(*) FILTER(WHERE event_type='ranked'),'citations',count(*) FILTER(WHERE event_type='citation'),
+            'coverage',(SELECT json_object('candidates',n,'full_dump',full_n,'graded_only',graded,'unexplained',n-full_n-graded,
+                'explainable',full_n+graded,'explainable_pct',coalesce(round(100.0*(full_n+graded)/n,1),0.0),'graded_signals',6) FROM coverage)) FROM events"#)
+    select_rows(db,sql,"",false)
+}

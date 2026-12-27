@@ -28,6 +28,11 @@ fn erase_request(path: str, subject: str, confirm: str, token: str, salt: str) -
         let condition = pair[1]
         if !exec_sql(db,"INSERT INTO totals SELECT '$table',count(*) FROM main.\"$table\" WHERE $condition") { return "" }
     }
+    // Include private replay copies in the preview, confirmation and rollback.
+    let replay=scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='recall_replay'")==1
+    if replay && !exec_sql(db,r#"CREATE TEMP TABLE replay_targets AS SELECT task_id FROM recall_replay
+        WHERE EXISTS(SELECT 1 FROM json_each(memory_ids_json) WHERE value IN targets);
+        INSERT INTO totals SELECT 'recall_replay',count(*) FROM replay_targets"#) { return "" }
     let counts = one_row(select_rows(db,"SELECT json_group_object(t,n) FROM totals WHERE n>0","",false))
     let records = select_rows(db,"SELECT json_array(id,content,updated_at,entities_json,state) FROM memories JOIN targets USING(id) ORDER BY id","",false)
     if counts.is_empty() || records.is_empty() { return "" }
@@ -39,7 +44,12 @@ fn erase_request(path: str, subject: str, confirm: str, token: str, salt: str) -
     }
     if blocked!=0 || token!=pin { return "" }
     // A delete trigger can mutate unrelated or held records outside the plan.
-    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND NOT (name='cortex_recall_membership_on_memory_insert' AND tbl_name='memories' AND upper(sql) LIKE '%AFTER INSERT ON MEMORIES%')")!=0 { return "" }
+    if scalar(db,r#"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND NOT
+        (name='cortex_recall_membership_on_memory_insert' AND tbl_name='memories' AND upper(sql) LIKE '%AFTER INSERT ON MEMORIES%')
+        AND NOT (tbl_name='recall_events' AND sql IN (
+          'CREATE TRIGGER recall_events_no_update BEFORE UPDATE ON recall_events BEGIN SELECT RAISE(ABORT,''recall events are immutable''); END',
+          'CREATE TRIGGER recall_events_no_delete BEFORE DELETE ON recall_events BEGIN SELECT RAISE(ABORT,''recall events are immutable''); END'))"#)!=0 { return "" }
+    if replay && !exec_sql(db,"DELETE FROM recall_replay WHERE task_id IN replay_targets") { return "" }
     if !exec_sql(db,"PRAGMA defer_foreign_keys=ON; CREATE TABLE IF NOT EXISTS rtbf_certificates(certificate_id TEXT PRIMARY KEY,subject_hash TEXT NOT NULL,matched INTEGER NOT NULL,purged_json TEXT NOT NULL,note TEXT,created_at TEXT NOT NULL)") { return "" }
     for pair in tables {
         let table = pair[0]

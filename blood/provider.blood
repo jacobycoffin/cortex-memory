@@ -125,6 +125,7 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
             return result
         }
     }
+    let searching=SQLite.micros()
     let raw = rank_pool(s,expanded)?
     if raw.is_empty() { return "" }
     let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE ${provider_fence()} ORDER BY j.key",raw,true)
@@ -135,9 +136,12 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
         pool.push(c.clone())
     }
     let clean = std.json.encode(pool)
+    let scoring=SQLite.micros()
     let scored=score_candidates(pool,expanded,plan.threshold,plan.graph_depth>1)?
     apply_exclusions(mut scored,pool,query,plan.threshold)
+    let selecting=SQLite.micros()
     let rows=select_hits(mut scored,plan.limit,plan.token_budget,false)
+    let selected=SQLite.micros()
     let inputs=select_rows(s.db,"SELECT json_object('id',j.value->>'id','direct',s.value->>'direct') FROM json_each(?1->0) j JOIN json_each(?1->1) s ON j.value->>'id'=s.value->>'id' ORDER BY j.key","[$rows,${std.json.encode(score_explanations(scored))}]",true)
     if rows.is_empty() || inputs.is_empty() { return "" }
     let task = task_class(s.db,query)
@@ -154,8 +158,14 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
             if rows.is_empty() { return "" }
         }
     }
+    let rendering=SQLite.micros()
     let evidence = select_rows(s.db,"SELECT json_object('id',m.id,'content',m.content,'kind',m.kind) FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') ORDER BY j.key",rows,true)
     if logging && protected_class(query) == "technical" {
+        let now=SQLite.micros()
+        let stages=observed_stages(scoring-searching,selecting-scoring,selected-selecting,now-rendering)
+        let trace=observed_candidates(s.db,clean,scored,rows)
+        let packet="[$ctx,$rows,$trace,${plan.limit},${plan.token_budget},${now-searching},$stages,${std.json.encode(task)}]"
+        if trace.is_empty() || !provider_observation(s.db,packet) { return "" }
         let input = "[$ctx,${std.json.encode(query)},$rows]"
         let sql = "INSERT INTO access_log(memory_id,event,query,created_at,blood_channel,session_id) SELECT value->>'id','retrieved',?1->>1,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),?1->0->>0,?1->0->>1 FROM json_each(?1->2)"
         if !write_step(s.db,sql,input) { return "" }
