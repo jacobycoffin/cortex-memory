@@ -72,7 +72,8 @@ fn core_restore_plan(db:u64,input:str) -> str needs { SQLite,CueRegex } {
     sql.push(fence)
     // A full ID with changed text cannot silently authorize a different row.
     sql.push(r#"), candidates AS (SELECT e.pos,u.id FROM entries e JOIN usable u ON u.body=e.body
-        WHERE u.id=e.uid OR length(e.uid)<=8 OR NOT EXISTS(SELECT 1 FROM usable v WHERE v.id=e.uid)),
+        WHERE u.id=e.uid OR (NOT EXISTS(SELECT 1 FROM memories v WHERE v.id=e.uid)
+            AND (SELECT count(*) FROM memories v WHERE v.state='active' AND lower(v.content)=e.body)=1)),
         matches AS (SELECT pos,min(id) id FROM candidates GROUP BY pos HAVING count(*)=1)
         SELECT json_object('matched',count(*),'missing',(SELECT count(*) FROM entries)-count(*),
         'would_pin',count(DISTINCT CASE WHEN json_extract(?1->1,'$.entries['||pos||'].pinned') IS 1 THEN id END)) FROM matches"#)

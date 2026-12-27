@@ -45,7 +45,8 @@ fn terminated(s: str) -> std.bytes.Bytes {
     buf
 }
 
-fn init_store(path: str) -> bool needs { std.os.Libc, SQLite } fails { std.os.Errno } {
+fn init_store(input_path: str) -> bool needs { std.os.Libc, SQLite } fails { std.os.Errno } {
+    let path=sqlite_path(input_path)
     if !path.starts_with("/") || !safe_field(path) { return false }
     // Reserve a new owner-only file. Never run fresh DDL against an existing path.
     let flags: i32 = std.os.o_nofollow() | (if std.os.macos() { 2562 } else { 194 })

@@ -50,10 +50,13 @@ priv fn migrate_tx(db: u64, name: str, undo: bool) -> bool needs { SQLite, CueRe
     } else {
         "INSERT INTO schema_migrations(name,applied_at,reversed_at) VALUES('$name',$stamp,NULL) ON CONFLICT(name) DO UPDATE SET applied_at=excluded.applied_at,reversed_at=NULL"
     }
-    exec_sql(db,ledger) && exec_sql(db,"COMMIT")
+    exec_sql(db,ledger) && scalar(db,"SELECT changes()")==1 &&
+    scalar(db,"SELECT count(*) FROM schema_migrations WHERE name='$name' AND reversed_at IS NULL")== (if undo { 0 } else { 1 }) &&
+    exec_sql(db,"COMMIT")
 }
 
-fn migrate_copy(path: str, name: str, undo: bool) -> bool needs { std.os.Libc, SQLite, CueRegex } fails { std.os.Errno } {
+fn migrate_copy(input_path: str, name: str, undo: bool) -> bool needs { std.os.Libc, SQLite, CueRegex } fails { std.os.Errno } {
+    let path=sqlite_path(input_path)
     let names: Vec<str> = ["schema","0001_memory_embeddings_created_index","0002_memory_retention_classes","0003_memories_retention_class_column"]
     if !names.contains(name) || !path.starts_with("/") || !safe_field(path) { return false }
     let fd = std.os.open(path,std.os.o_nofollow() | (if std.os.macos() { 4 } else { 2048 }),0)?

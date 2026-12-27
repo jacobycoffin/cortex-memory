@@ -1,6 +1,7 @@
 namespace cortex
 
-priv fn open_existing(path: str, write: bool) -> u64 needs { SQLite } {
+priv fn open_existing(input_path: str, write: bool) -> u64 needs { SQLite } {
+    let path=sqlite_path(input_path)
     let buf = terminated(path)
     let handle: Vec<u64> = [0]
     let flags: i32 = if write { DB_WRITE } else { DB_READ }
@@ -17,9 +18,7 @@ priv fn copy_pages(src: u64, dst: u64) -> bool needs { SQLite } {
     let rc = SQLite.backup_step(job,-1)
     let done = SQLite.backup_finish(job)
     if rc != 101 || done != 0 { return false }
-    scalar(dst,"SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1 &&
-        scalar(dst,"SELECT count(*) FROM pragma_foreign_key_check") == 0 &&
-        scalar(dst,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1
+    exec_sql(dst,"PRAGMA trusted_schema=OFF") && storage_shape(dst)
 }
 
 // Snapshot and restore both materialize a new database, never overwrite one.

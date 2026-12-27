@@ -1,0 +1,62 @@
+namespace cortex
+
+// Check the materialized copy, never the live source. SQLite page integrity
+// alone cannot detect an orphan posting or a missing audience restriction.
+fn storage_shape(db:u64) -> bool needs { SQLite } {
+    scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")==1 &&
+    scalar(db,"SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'")==1 &&
+    scalar(db,"SELECT count(*) FROM pragma_foreign_key_check")==0 &&
+    scalar(db,r#"SELECT count(*) FROM memories WHERE context_mode IS NULL OR context_mode NOT IN ('standalone','context_dependent')
+        OR json_type(scope_json) IS NOT 'object' OR json_type(preconditions_json) IS NOT 'object'
+        OR json_type(entities_json) IS NOT 'array' OR json_type(applicable_systems_json) IS NOT 'array'
+        OR json_type(applicable_versions_json) IS NOT 'array'
+        OR EXISTS(SELECT 1 FROM json_each(scope_json) GROUP BY key HAVING count(*)>1)
+        OR EXISTS(SELECT 1 FROM json_each(preconditions_json) GROUP BY key HAVING count(*)>1)"#)==0 &&
+    scalar(db,"SELECT count(*) FROM memory_fts")==scalar(db,"SELECT count(*) FROM memories") &&
+    scalar(db,"SELECT count(DISTINCT memory_id)=(SELECT count(*) FROM memories) FROM memory_fts")==1 &&
+    scalar(db,"SELECT count(*) FROM memory_fts f LEFT JOIN memories m ON m.id=f.memory_id WHERE m.id IS NULL OR f.content IS NOT m.content")==0 &&
+    scalar(db,"SELECT count(*) FROM memories m WHERE NOT EXISTS(SELECT 1 FROM memory_context_terms t WHERE t.memory_id=m.id AND t.term_type='mode' AND t.term_value=m.context_mode)")==0 &&
+    scalar(db,r#"WITH expected AS (SELECT feature,count(*) n FROM memory_features GROUP BY feature)
+        SELECT (SELECT count(*) FROM expected)=(SELECT count(*) FROM feature_stats)
+        AND NOT EXISTS(SELECT 1 FROM expected e LEFT JOIN feature_stats s USING(feature) WHERE e.n IS NOT s.document_frequency)"#)==1
+}
+
+// Consume a bounded page of raw terms. A persistent trigger that ignores
+// even one insert must roll back the entire schema transaction.
+fn restore_context_terms(db:u64) -> bool needs { SQLite } {
+    // Legacy callers sometimes changed the audience columns without rebuilding
+    // the derived mode. Drop only those postings, never the scope itself.
+    if !exec_sql(db,r#"DELETE FROM memory_context_terms WHERE memory_id IN (
+        SELECT m.id FROM memories m JOIN memory_context_terms t ON t.memory_id=m.id
+        GROUP BY m.id HAVING sum(t.term_type='mode')<>1 OR sum(t.term_type='mode' AND t.term_value=m.context_mode)<>1);
+        CREATE TEMP TABLE raw_terms AS
+        SELECT id,'mode' kind,'' k,context_mode v FROM memories m WHERE NOT EXISTS
+        (SELECT 1 FROM memory_context_terms t WHERE t.memory_id=m.id);
+        CREATE TEMP TABLE missing_context AS SELECT id FROM raw_terms;"#) { return false }
+    let kinds:Vec<str>=["scope","precondition","entity","system","version"]
+    let cols:Vec<str>=["scope_json","preconditions_json","entities_json","applicable_systems_json","applicable_versions_json"]
+    for i in 0..kinds.len() {
+        let key=if i<2 { "j.key" } else { "''" }
+        let value="CASE j.type WHEN 'true' THEN 'True' WHEN 'false' THEN 'False' WHEN 'null' THEN 'None' WHEN 'object' THEN NULL WHEN 'array' THEN NULL ELSE cast(j.value AS text) END"
+        if !exec_sql(db,"INSERT INTO raw_terms SELECT m.id,'${kinds[i]}',$key,$value FROM missing_context x JOIN memories m ON m.id=x.id,json_each(m.${cols[i]}) j") { return false }
+    }
+    let cursor="0"
+    while true {
+        let raw=select_rows(db,"SELECT json_array(cast(rowid AS text),id,kind,k,v) FROM raw_terms WHERE rowid>$cursor ORDER BY rowid LIMIT 128","",false)
+        let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return false }
+        if rows.is_empty() { break }
+        let page:Vec<Vec<str>>=[]
+        for row in rows {
+            if row.len()!=5 { return false }
+            cursor=row[0].clone()
+            let key=storage_text(row[3],true)
+            let value=storage_text(row[4],true)
+            if value.is_empty() || (key.is_empty() && (row[2]=="scope" || row[2]=="precondition")) { continue }
+            page.push([row[1].clone(),row[2].clone(),key,value])
+        }
+        let insert="INSERT INTO memory_context_terms SELECT DISTINCT value->>0,value->>1,value->>2,value->>3 FROM json_each(?1) EXCEPT SELECT * FROM memory_context_terms WHERE memory_id IN (SELECT value->>0 FROM json_each(?1))"
+        let data=std.json.encode(page)
+        if !write_step(db,insert,data) || select_rows(db,"SELECT count(*) FROM json_each(?1) j WHERE NOT EXISTS(SELECT 1 FROM memory_context_terms WHERE memory_id=j.value->>0 AND term_type=j.value->>1 AND term_key=j.value->>2 AND term_value=j.value->>3)",data,true)!="[0]" { return false }
+    }
+    exec_sql(db,"DROP TABLE temp.raw_terms; DROP TABLE temp.missing_context")
+}

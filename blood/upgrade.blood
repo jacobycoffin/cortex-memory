@@ -23,16 +23,8 @@ priv fn backfill_indexes(db: u64) -> bool needs { SQLite } {
         }
         if !exec_sql(db,"DELETE FROM temp.missing WHERE rowid IN (SELECT rowid FROM temp.missing ORDER BY rowid LIMIT 64)") { return false }
     }
-    if !exec_sql(db,"DROP TABLE temp.missing; CREATE TEMP TABLE missing AS SELECT * FROM memories m WHERE NOT EXISTS(SELECT 1 FROM memory_context_terms t WHERE t.memory_id=m.id)") { return false }
-    if !exec_sql(db,"INSERT INTO memory_context_terms SELECT id,'mode','',lower(trim(context_mode)) FROM temp.missing") { return false }
-    let kinds: Vec<str> = ["scope","precondition","entity","system","version"]
-    let cols: Vec<str> = ["scope_json","preconditions_json","entities_json","applicable_systems_json","applicable_versions_json"]
-    for i in 0..kinds.len() {
-        let key = if i < 2 { "lower(trim(j.key))" } else { "''" }
-        let guard = if i < 2 { " AND trim(j.key)<>''" } else { "" }
-        if !exec_sql(db,"INSERT INTO memory_context_terms SELECT DISTINCT m.id,'${kinds[i]}',$key,lower(trim(j.value)) FROM temp.missing m,json_each(m.${cols[i]}) j WHERE trim(j.value)<>''$guard") { return false }
-    }
-    exec_sql(db,"DROP TABLE temp.missing")
+    exec_sql(db,"DROP TABLE temp.missing") && restore_context_terms(db) &&
+    exec_sql(db,"INSERT INTO memory_fts(memory_id,content) SELECT id,content FROM memories WHERE id NOT IN (SELECT memory_id FROM memory_fts WHERE memory_id IS NOT NULL)")
 }
 
 // Recover proof, never create an edge or infer a reason from similarity.
@@ -106,6 +98,8 @@ priv fn backfill_edge_reasons(db:u64) -> bool needs { SQLite, CueRegex } {
 fn upgrade_schema(db: u64) -> bool needs { SQLite, CueRegex } {
     if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value=printf('%d',CAST(value AS INTEGER)) AND CAST(value AS INTEGER) BETWEEN 1 AND 34") != 1 { return false }
     if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='memories' AND type='table'") != 1 { return false }
+    if scalar(db,"SELECT count(*) FROM pragma_table_info('memories') WHERE name='context_mode'")!=0 &&
+        scalar(db,"SELECT count(*) FROM memories WHERE context_mode IS NULL OR context_mode NOT IN ('standalone','context_dependent')")!=0 { return false }
     if !exec_sql(db,"DROP TRIGGER IF EXISTS cortex_revision_memory_insert; DROP TRIGGER IF EXISTS cortex_revision_memory_delete; DROP TRIGGER IF EXISTS cortex_revision_memory_material_update; DROP TRIGGER IF EXISTS cortex_revision_edge_insert; DROP TRIGGER IF EXISTS cortex_revision_edge_update; DROP TRIGGER IF EXISTS cortex_revision_edge_delete; DROP TRIGGER IF EXISTS cortex_revision_tool_stats_insert; DROP TRIGGER IF EXISTS cortex_revision_tool_stats_update; DROP TRIGGER IF EXISTS cortex_revision_tool_stats_delete; DROP TRIGGER IF EXISTS cortex_revision_workflow_stats_insert; DROP TRIGGER IF EXISTS cortex_revision_workflow_stats_update; DROP TRIGGER IF EXISTS cortex_revision_workflow_stats_delete;") { return false }
     if !ensure_column(db,"memories","source_category","TEXT NOT NULL DEFAULT 'AGENT_INFERENCE'") { return false }
     if !ensure_column(db,"memories","origin_source_category","TEXT NOT NULL DEFAULT 'AGENT_INFERENCE'") { return false }
@@ -179,5 +173,5 @@ fn upgrade_schema(db: u64) -> bool needs { SQLite, CueRegex } {
     }
     if !backfill_indexes(db) || !backfill_edge_reasons(db) { return false }
     if !exec_sql(db,"DELETE FROM feature_stats; INSERT INTO feature_stats(feature,document_frequency) SELECT feature,count(*) FROM memory_features GROUP BY feature; INSERT OR REPLACE INTO meta VALUES('feature_stats_backfill_version','2026-09-12'); UPDATE meta SET value='34' WHERE key='schema_version'") { return false }
-    scalar(db,"SELECT count(*) FROM pragma_foreign_key_check") == 0 && scalar(db,"SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1 && exec_sql(db,"COMMIT")
+    scalar(db,"SELECT changes()")==1 && storage_shape(db) && exec_sql(db,"COMMIT")
 }

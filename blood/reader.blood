@@ -236,6 +236,9 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     else if op=="fact-answer" || op=="constraint-check" || op=="context-fit" || op=="fact-chain" || op=="provenance-report" || op=="abstention-summary" || op=="abstention-check" || op=="latency-profile" || op=="project-plan" || op=="project-preview" || op=="pruning-preview" || op=="triage" || op=="procedure-report" { bind_value=false }
     else if report && arg.is_empty() {
         bind_value = false
+    } else if (op=="missing-embedding-count" || op=="missing-short-embedding-count") && !arg.is_empty() {
+        if op=="missing-short-embedding-count" && !arg.ends_with("#short") { value.push("#short") }
+        sql="SELECT count(*) FROM memories m WHERE m.state IN ('active','cold') AND NOT EXISTS(SELECT 1 FROM memory_embeddings e WHERE e.memory_id=m.id AND e.model_id=?1)"
     } else if (op == "missing-embeddings" || op == "missing-short-embeddings") && !arg.is_empty() {
         if op == "missing-short-embeddings" && !arg.ends_with("#short") { value.push("#short") }
         sql = "SELECT json_quote(m.id) FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id=m.id AND e.model_id=?1 WHERE m.state IN ('active','cold') AND e.memory_id IS NULL ORDER BY m.updated_at DESC,m.id LIMIT 500"
@@ -243,6 +246,9 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         let ids = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
         value = std.json.encode(ids)
         sql = storage_texts(op == "short-texts")
+    } else if op=="profile" && arg.is_empty() {
+        sql="SELECT json_object('owner',value->>0,'profile',value->>1) FROM meta WHERE key='blood.profile.v1'"
+        bind_value=false
     } else if op == "get" && !arg.is_empty() {
         // Resolve the optional registry column under the same read snapshot.
         bind_value = true
