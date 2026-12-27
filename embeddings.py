@@ -81,6 +81,38 @@ _MODEL_FILE = "model_optimized.onnx"
 _TOKENIZER_FILE = "tokenizer.json"
 
 
+def _configure_tokenizer(tokenizer: Any) -> Any:
+    """Apply truncation + dynamic right padding, across tokenizers 0.15–1.x.
+
+    Returns the object that owns ``encode_batch`` — which is the tokenizer itself on
+    0.15–0.x but the ``CompiledTokenizer`` returned by ``compile()`` on 1.0, where the
+    ``enable_truncation``/``enable_padding`` setters no longer exist. ``tokenizers>=0.15``
+    in pyproject.toml has no upper bound, so ``pip install -e '.[embeddings]'`` resolves
+    to 1.0 and the old calls left `_load_error` set, `embed()` returning [] and the
+    embeddings CI job red.
+    """
+    legacy_truncate = getattr(tokenizer, "enable_truncation", None)
+    legacy_pad = getattr(tokenizer, "enable_padding", None)
+    if callable(legacy_truncate) and callable(legacy_pad):
+        legacy_truncate(max_length=MAX_LEN)
+        legacy_pad(length=None)          # dynamic padding per call, direction=right
+        return tokenizer
+
+    import tokenizers as _tokenizers
+
+    # 1.0+: options are value objects assigned to properties, and encoding happens on
+    # a compiled copy. Same semantics as the legacy calls: truncate longest-first to
+    # MAX_LEN, pad the batch to its longest member on the right.
+    tokenizer.truncation = _tokenizers.Truncation(max_length=MAX_LEN)
+    tokenizer.padding = _tokenizers.Padding(direction="right")
+    compiled = tokenizer.compile() if callable(getattr(tokenizer, "compile", None)) else tokenizer
+    if not callable(getattr(compiled, "encode_batch", None)):
+        raise TypeError(
+            f"tokenizers {_tokenizers.__version__}: configured tokenizer has no encode_batch()"
+        )
+    return compiled
+
+
 def pack_vector(vector: Sequence[float]) -> bytes:
     """Serialise a vector to little-endian float32 bytes for SQLite BLOB storage."""
     return struct.pack(f"<{len(vector)}f", *[float(x) for x in vector])
@@ -158,9 +190,9 @@ class Embedder:
                     providers=["CPUExecutionProvider"],
                     sess_options=opts,
                 )
-                tokenizer = Tokenizer.from_file(str(self.model_dir / _TOKENIZER_FILE))
-                tokenizer.enable_truncation(max_length=MAX_LEN)
-                tokenizer.enable_padding(length=None)   # dynamic padding per call
+                tokenizer = _configure_tokenizer(
+                    Tokenizer.from_file(str(self.model_dir / _TOKENIZER_FILE))
+                )
             except Exception as exc:                    # noqa: BLE001
                 self._load_error = f"{type(exc).__name__}: {exc}"
                 self._session = None
