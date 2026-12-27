@@ -95,9 +95,13 @@ class BridgeTests(unittest.TestCase):
         try:
             for _ in range(4):
                 self.graded_task(procedure_id, "validated")
+            # Read under the same clock: the runs are stamped 2026-11-26 and confidence decays
+            # by idle days, so restoring the real clock before the read made the verdict depend
+            # on today's date (it turned 'learning' once the fixture was 21+ days old).
+            verdict = pc.confidence(self.store, procedure_id).verdict
         finally:
             pc._now = original
-        self.assertEqual(pc.confidence(self.store, procedure_id).verdict, "trusted")
+        self.assertEqual(verdict, "trusted")
 
     def test_two_runs_in_the_same_moment_are_one_run(self) -> None:
         """Record idsempotently on (procedure, outcome, moment); the bridge inherits that rather than inflating evidence."""
