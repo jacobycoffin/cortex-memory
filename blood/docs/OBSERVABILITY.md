@@ -157,3 +157,11 @@ events, breakdowns, replay and receipts. It compares the seven health
 statuses, cache exclusion, counters, component coverage, write handles and
 phase budgets, and exercises transaction rollback, erasure, corrupt rows,
 receipt conflicts, retention, audience separation and activity limits.
+
+On the shared arm64 Mac the type check, release build and all six focused
+scripts above passed. The first batch attempt used a /var temporary path
+and failed on the greeting before retrieval. It passed on /private/tmp,
+including retry and rollback. The numeric stream regression exercised 23
+traces. The provider regression used the macOS network-denial sandbox.
+The erase regression covered held successors, rollback, restart and ID
+reuse. No full system suite, installed service or live history was tested.
