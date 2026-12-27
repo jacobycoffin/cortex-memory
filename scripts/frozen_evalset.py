@@ -6,9 +6,12 @@
 The labels and baseline stay outside the repository (private queries). The
 runner refuses to score a set whose bytes no longer match its manifest, so a
 "frozen" number cannot silently change under a moving case file. Cases whose
-expected memories were archived or deleted since the freeze are retired and
-counted, not scored as misses; if too few cases survive, the run fails instead
-of reporting a shrunken, flattering number.
+expected memories became unreachable since the freeze (deleted, tombstoned,
+quarantined or archived) are retired and counted, not scored as misses; cold
+memories are not retired, because retrieval still serves them with a ranking
+penalty, so a cooled case has to be scored as a possibly weaker hit rather than
+quietly deleted from the set. If too few cases survive, the run fails instead of
+reporting a shrunken, flattering number.
 
 Exit codes: 0 = within tolerance (or baseline first pinned), 1 = regression,
 2 = frozen set unusable (hash mismatch, too few cases, missing files).
@@ -127,14 +130,29 @@ def load_frozen_set(set_dir: Path, set_id: str) -> tuple[list[RetrievalLabel], d
     return labels, manifest, labels_path
 
 
+# States the retriever can still return. Cold is a ranking penalty, not an
+# unreachable state (the store serves `state IN ('active','cold')`), so retiring
+# a cooled case would delete it from the set exactly when forgetting started
+# working: the eval would shrink as the ladder succeeded (#233).
+RECALLABLE_STATES = frozenset({"active", "cold"})
+
+
 def retire_unretrievable(store: CortexStore, labels: list[RetrievalLabel]) -> tuple[list[RetrievalLabel], int]:
-    """Drop cases whose expected memories are gone, archived, or not active."""
+    """Drop cases whose expected memories cannot be retrieved at all.
+
+    Missing, deleted, tombstoned, quarantined and archived targets are retired.
+    Cold targets are kept: the store still serves them, so whether the cold
+    penalty costs the hit is a measurement, not a reason to drop the case.
+    """
 
     kept: list[RetrievalLabel] = []
     retired = 0
     for label in labels:
         targets = [store.get_memory(memory_id) for memory_id in label.relevant_memory_ids]
-        if any(target is None or str(target.get("state")) != "active" for target in targets):
+        if any(
+            target is None or str(target.get("state")) not in RECALLABLE_STATES
+            for target in targets
+        ):
             retired += 1
             continue
         kept.append(label)

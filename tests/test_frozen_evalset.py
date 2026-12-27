@@ -193,6 +193,43 @@ class BaselineComparisonTests(unittest.TestCase):
             self.assertEqual([label.case_id for label in kept], ["case-active"])
             self.assertEqual(retired, 2)
 
+    def test_retirement_keeps_cold_targets_because_the_store_still_serves_them(self) -> None:
+        """#233: a cooled memory is recallable, so its case must stay scoreable.
+
+        The ladder demoting a memory is the L3 work succeeding. If retirement
+        treats `cold` as gone, every demotion silently deletes eval cases and
+        the frozen set decays toward zero exactly as forgetting improves.
+        """
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cortex.db"
+            store = CortexStore(db)
+            try:
+                active_id, _ = store.add_memory("Active memory for cold retention.", kind="semantic")
+                cold_id, _ = store.add_memory("Cooled memory for cold retention.", kind="semantic")
+                store.set_state(cold_id, "cold", reason="cold-retention-test")
+                tombstoned_id, _ = store.add_memory(
+                    "Tombstoned memory for cold retention.", kind="semantic"
+                )
+                store.set_state(tombstoned_id, "tombstoned", reason="cold-retention-test")
+                labels = [
+                    RetrievalLabel("case-active", "active question for cold test", (active_id,)),
+                    RetrievalLabel("case-cold", "cooled question for cold test", (cold_id,)),
+                    RetrievalLabel(
+                        "case-mixed", "mixed question for cold test", (active_id, cold_id)
+                    ),
+                    RetrievalLabel(
+                        "case-tombstoned", "tombstoned question for cold test", (tombstoned_id,)
+                    ),
+                ]
+                kept, retired = retire_unretrievable(store, labels)
+            finally:
+                store.close()
+            self.assertEqual(
+                [label.case_id for label in kept], ["case-active", "case-cold", "case-mixed"]
+            )
+            self.assertEqual(retired, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
