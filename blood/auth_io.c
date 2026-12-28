@@ -68,3 +68,27 @@ int32_t cortex_auth_swap(const unsigned char *path,size_t len,const unsigned cha
 done:
     close(dir);return ok;
 }
+
+#ifdef __APPLE__
+#include <CommonCrypto/CommonHMAC.h>
+#else
+#include <openssl/hmac.h>
+#endif
+int32_t cortex_session_mac(const unsigned char *key,size_t k,const unsigned char *data,size_t n,unsigned char *out,size_t size) {
+    if(k!=32 || !n || size!=32) return 0;
+#ifdef __APPLE__
+    CCHmac(kCCHmacAlgSHA256,key,k,data,n,out);
+    return 1;
+#else
+    unsigned int len=0;
+    return HMAC(EVP_sha256(),key,32,data,n,out,&len)!=NULL && len==32;
+#endif
+}
+int32_t cortex_fixed_equal(const unsigned char *a,size_t n,const unsigned char *b,size_t m) {
+    if(!n || n!=m) return 0;
+    volatile unsigned char diff=0;
+    for(size_t i=0;i<n;i++) diff|=a[i]^b[i];
+    return diff==0;
+}
+#include <time.h>
+uint64_t cortex_session_now(void) { return (uint64_t)time(NULL); }

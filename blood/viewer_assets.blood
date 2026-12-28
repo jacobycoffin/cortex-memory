@@ -1,22 +1,28 @@
 namespace cortex
 
-fn viewer_html() -> str {
+fn viewer_html(password:bool) -> str {
+    let auth=if password { "password" } else { "bearer" }
     r#"<!doctype html>
-<html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Cortex · Local library</title>
+<html lang=en data-auth=MODE><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Cortex · Local library</title>
 <style>
 [hidden]{display:none}*{box-sizing:border-box}body{background:#121918;color:#eff4ed;font:17px/1.55 system-ui;margin:0 auto;padding:5vh 5vw;max-width:900px}header,form,nav{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid #40524a}h1{font-size:1.6rem;margin:.6rem 0}small,label,#summary{color:#adccbd}input,button{background:#20302c;color:inherit;border:1px solid #516a5e;border-radius:8px;font:inherit;padding:.6rem .8rem;min-height:46px;overflow-wrap:anywhere}button{text-align:left;cursor:pointer}button:hover,button:focus-visible{background:#354f44}form{margin:1rem 0}input{min-width:0;flex:1}button[type=submit]{background:#b8eccb;color:#132b22;font-weight:600}#rows button{width:100%;display:block;margin:.55rem 0}small{display:block}article{border-top:1px solid #40524a;margin-top:1rem;padding:1rem 0;overflow-wrap:anywhere}#period label{max-width:100%}#period input{display:block;width:100%}#rows small{overflow-wrap:anywhere}#status{color:#f5c488}
-</style><script defer src=/viewer.js></script></head><body>
+#brainMap{display:block;width:100%;background:radial-gradient(ellipse at center,#172d31,#0b1317);border:1px solid #38585b;border-radius:18px;touch-action:pan-y;cursor:crosshair;margin:1rem 0}
+#brainPanel{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem}#brainHits{max-height:19rem;overflow:auto}#brainInfo{overflow-wrap:anywhere}#brainHits button[aria-pressed=true]{border-color:#f4bf76;color:#f4bf76}
+a{color:#a3e7da}button:focus-visible,input:focus-visible{outline:3px solid #f4bf76} @media(max-width:620px){#brainPanel{display:flex;flex-direction:column-reverse}body{padding-top:1rem}}
+</style><script defer src=/brain.js></script><script defer src=/viewer.js></script></head><body>
 <header><h1>Cortex</h1><small>Local operator library</small></header>
-<form id=unlock><label for=key>Viewer token</label><input id=key type=password autocomplete=off required><button type=submit>Unlock</button></form>
+<form id=unlock><label id=userLabel hidden>Username <input id=user autocomplete=username maxlength=64></label><label for=key>Viewer token</label><input id=key type=password autocomplete=off required><button type=submit>Unlock</button></form>
+<form hidden id=rotate><label>Current password <input id=current type=password autocomplete=current-password required></label><label>New password <input type=password id=fresh required minlength=12 maxlength=256 autocomplete=new-password></label><button type=submit>Change password</button><button id=cancel type=button>Sign out</button></form>
 <p role=status id=status></p>
-<main hidden><p id=summary></p><nav><button id=refresh>Refresh</button><button id=inbox>Review</button><button id=timeline>Decisions</button><button id=history>History</button><button id=recent>Recent</button><button id=health>Reports</button><button id=lock>Lock</button></nav>
+<main hidden><p id=summary></p><nav><button id=brain>Brain</button><button id=refresh>Refresh</button><button id=inbox>Review</button><button id=timeline>Decisions</button><button id=history>History</button><button id=recent>Recent</button><button id=health>Reports</button><a id=pulse hidden href=/pulse>Pulse</a><a id=mobile hidden href=/phone>Phone</a><button id=lock>Lock</button></nav>
 <form id=search><input id=query aria-label="Filter memories" placeholder="Search this snapshot"><button type=submit>Find</button></form>
-<div id=rows></div></main></body></html>"#
+<div id=rows></div></main></body></html>"#.replace("MODE",auth)
 }
 
 fn viewer_js() -> str {
     r#"'use strict';
 const el = id => document.getElementById(id), rows = el('rows'), main = document.querySelector('main');
+const passwordMode=document.documentElement.dataset.auth==='password';
 let key = '', data, trail = [], generation = 0;
 function add(tag, text, parent=rows) {
   const node = document.createElement(tag); node.textContent = text; parent.append(node); return node;
@@ -25,17 +31,20 @@ function button(label, run) {
   const b = add('button', label); b.onclick = run; return b;
 }
 function lock() {
+  el('rotate').hidden=true;el('rotate').reset();el('unlock').reset();
   generation++; data = null; key = ''; trail = []; rows.replaceChildren(); main.hidden = true;
   el('inbox').textContent='Review';
   el('summary').textContent = el('query').value = el('status').textContent = ''; el('unlock').hidden = false;
 }
 async function api(route, payload) {
   const current = ++generation;
-  const opts = {headers:{Authorization:'Bearer '+key}, cache:'no-store', redirect:'error'};
-  if (payload) { opts.method='POST'; opts.headers['Content-Type']='application/json'; opts.body=JSON.stringify(payload); }
+  const opts = {headers:passwordMode?{}:{Authorization:'Bearer '+key}, cache:'no-store', redirect:'error'};
+  if (payload) { opts.method='POST'; opts.headers['X-Cortex-Request']='1'; opts.headers['Content-Type']='application/json'; opts.body=JSON.stringify(payload); }
   try {
     const res = await fetch('/api/'+route,opts);
-    if (res.status===401) throw Error('Token rejected.');
+    if (res.status===401) { if(current===generation){lock();el('status').textContent='Sign-in required. Check your credentials.';}return; }
+    if (res.status===429) throw Error('Too many attempts. Try again in five minutes.');
+    if (res.status===400 && route==='auth/change-password') throw Error('Use a different password of 12–256 characters without your username.');
     if (res.status===409) throw Error('Review changed. Refresh before deciding.');
     if (!res.ok) throw Error('Request refused.');
     const result=await res.json(); if(current===generation) return result;
@@ -122,6 +131,12 @@ el('history').onclick=()=>{
 el('timeline').onclick=()=>{
   rows.replaceChildren(); trail=[];
   add('small',data.decision_log.length+' recent decisions · newest first');
+  if(data.review_writes_enabled) for(const item of data.reversible){
+    add('article',item.content);
+    button('Undo '+item.action,async()=>{
+      if(confirm('Reverse this review and return the proposal to the queue?') && await api('review/undo',{review_id:item.review_id,confirm:true})) await refresh();
+    });
+  }
   for(const event of data.decision_log){
     add('article',event.summary);
     add('small',[event.created_at,event.category,event.action,event.actor,event.reversed_at?'reversed':''].filter(Boolean).join(' · '));
@@ -135,6 +150,15 @@ el('health').onclick=()=>{
   rows.replaceChildren();trail=[];
   const a=data.attention_learning,r=data.refinery;
   if(!a||!r){add('p','Full reports are unavailable in this view.');return;}
+  for(const [path,label,paused] of [['provider','provider recall',data.provider_recall_paused],['capture','proposal capture',data.proposal_capture_paused]]){
+    add('p',label+' · '+(paused?'paused':'active'));
+    if(data.review_writes_enabled){
+      const action=(paused?'Resume ':'Pause ')+label;
+      button(action,async()=>{
+        if(confirm(action+'? Direct writes and external services are unaffected.') && await api(path+'/pause',{paused:!paused,confirm:true}))await refresh();
+      });
+    }
+  }
   add('article','Library · '+r.view_counts.all+' records');
   add('p',r.view_counts.readable+' readable · '+r.view_counts.reference+' reference · '+r.needs_clarity_count+' need clarity');
   add('small',r.presentations.stale+' stale presentations · '+r.presentations.missing+' missing');
@@ -153,19 +177,53 @@ async function refresh(){
 // authentication. Do not reuse the result across lock or unlock cycles.
 let polling=false;
 setInterval(async()=>{
-  if(!key||!data||polling)return;
+  if((!passwordMode&&!key)||!data||polling)return;
   polling=true;
   const current=generation;
   try{
-    const res=await fetch('/api/snapshot',{headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(4000)});
+    const res=await fetch('/api/snapshot',{headers:passwordMode?{}:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(4000)});
     const fresh=res.ok?await res.json():null;
     if(current===generation&&(!fresh||JSON.stringify(fresh)!==JSON.stringify(data)))lock();
   }catch(e){if(current===generation)lock();}
   finally{polling=false;}
 },5000);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)lock();});
-el('unlock').onsubmit=e=>{e.preventDefault();key=el('key').value;el('key').value='';refresh();};
-el('lock').onclick=lock;el('inbox').onclick=inbox;el('refresh').onclick=refresh;
+async function signedIn(state){
+  if(!state?.authenticated)return;
+  if(state.must_change_password){el('unlock').hidden=true;el('rotate').hidden=false;el('current').focus();return;}
+  el('rotate').hidden=true;await refresh();
+}
+if(passwordMode){
+  el('userLabel').hidden=false;el('user').required=true;el('mobile').hidden=el('pulse').hidden=false;
+  document.querySelector('label[for=key]').textContent='Password';el('key').autocomplete='current-password';
+  api('auth/status').then(signedIn);
+  async function checkSession(){
+    if(main.hidden)return;
+    const stamp=generation;
+    try {
+      const response=await fetch('/api/auth/status',{cache:'no-store',redirect:'error'});
+      const state=await response.json();
+      if(stamp===generation && (!state.authenticated || state.must_change_password)) lock();
+    } catch {if(stamp===generation) lock();}
+  }
+  setInterval(checkSession,15000);
+  document.addEventListener('visibilitychange',checkSession);
+}
+el('unlock').onsubmit=async e=>{
+  e.preventDefault();const password=el('key').value;el('key').value='';
+  if(passwordMode)await signedIn(await api('auth/login',{username:el('user').value,password}));
+  else {key=password;await refresh();}
+};
+el('rotate').onsubmit=async e=>{
+  e.preventDefault();const body={current_password:el('current').value,new_password:el('fresh').value};
+  el('rotate').reset();await signedIn(await api('auth/change-password',body));
+};
+async function signOut(){
+  lock();if(passwordMode && !await api('auth/logout',{}))el('status').textContent='Local view locked. Could not confirm session logout.';
+}
+el('cancel').onclick=signOut;
+el('brain').onclick=()=>showBrain(data);
+el('lock').onclick=signOut;el('inbox').onclick=inbox;el('refresh').onclick=refresh;
 el('search').onsubmit=e=>{e.preventDefault();list();};window.addEventListener('pagehide',lock);
 "#
 }

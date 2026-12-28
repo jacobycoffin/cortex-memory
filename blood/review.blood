@@ -26,6 +26,7 @@ fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, C
     if cue(uid,r#"^[a-z0-9_-]{1,80}$"#) != 1 || value.len() > 8192 { return false }
     let now = "strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
     if op == "stage" {
+        if proposal_capture_paused(db) { return false }
         let text = compact_query(value)
         if !safe_field(text) { return false }
         let verdict = try { std.json.decode<DuplicateCheck>(preflight(db,text))? } catch { std.json.Bad { .. } => return false }

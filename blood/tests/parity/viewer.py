@@ -25,20 +25,20 @@ def request(route, code, payload=None, auth=True, origin=None, extra=None):
     return json.loads(text)
 
 
-def browser():
+def browser(password=None):
     from websockets.sync.client import connect
     import time
-    folder=Path(tmp)/'browser'
+    folder=Path(tmp)/('browser-auth' if password else 'browser')
     executable=shutil.which('google-chrome') or '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-    chrome=subprocess.Popen([str(Path(executable).resolve()),'--headless','--no-sandbox','--disable-gpu',
+    chrome=subprocess.Popen([str(Path(executable).resolve()),'--headless','--use-mock-keychain','--password-store=basic','--disable-gpu',
         '--disable-background-networking','--disable-sync','--disable-extensions','--no-first-run',
         '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        '--remote-debugging-port=0','--user-data-dir='+str(folder),'about:blank'],
+        '--remote-debugging-port=0','--user-data-dir='+str(folder),url+'/'],
         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={'PATH':os.defpath,'HOME':tmp,'TMPDIR':os.environ['TMPDIR']})
     try:
         info=folder/'DevToolsActivePort'
         # Chromium creates DevToolsActivePort before filling it or registering the tab.
-        for _ in range(150):
+        for _ in range(400):
             if chrome.poll() is not None: raise RuntimeError('Chrome exited at startup')
             try:
                 endpoint=info.read_text().splitlines()
@@ -55,17 +55,35 @@ def browser():
             def send(method,**params):
                 ws.send(json.dumps(dict(id=1,method=method,params=params)))
                 while True:
-                    response=json.loads(ws.recv(timeout=5))
+                    response=json.loads(ws.recv(timeout=25))
                     if 'id' in response: return response['result']
             def js(expr):
                 return send('Runtime.evaluate',expression=expr,returnByValue=True)['result'].get('value')
             def wait(expr):
-                for _ in range(150):
+                for _ in range(400):
                     if js(expr): return
                     time.sleep(.04)
                 raise AssertionError((expr,js('document.body.innerText')))
-            send('Page.navigate',url=url+'/')
             wait('document.readyState==="complete" && !!document.querySelector("#key")')
+            if password:
+                js('el("user").value="viewer";el("key").value='+json.dumps(password)+';el("unlock").requestSubmit()')
+                wait('!main.hidden')
+                js('el("mobile").click()')
+                wait('location.pathname==="/phone" && !!document.querySelector("#out a")')
+                js('document.querySelector("#out a").click()')
+                wait('document.getElementById("sheet-prov").textContent.includes("confidence")')
+                js('document.getElementById("sheet-close").click();document.querySelector("[data-view=timeline]").click()')
+                wait('!!document.querySelector(".day")')
+                js('document.querySelector("a[href=\'/\']").click()')
+                wait('location.pathname==="/" && !document.querySelector("main").hidden')
+                js('el("pulse").click()')
+                wait('location.pathname==="/pulse" && !!document.getElementById("pulse-memories") && !document.getElementById("status").hidden')
+                js('location.assign("/")')
+                wait('location.pathname==="/" && !document.querySelector("main").hidden')
+                js('el("lock").click()')
+                wait('main.hidden && !el("unlock").hidden')
+                print('Chrome cookie sign-in, phone sheet, timeline, pulse and lock passed')
+                return
             js('document.querySelector("#key").value='+json.dumps(token)+';document.querySelector("#unlock").requestSubmit()')
             wait('document.querySelector("#summary").innerText==="3 memories · 2 links"')
             send('Emulation.setDeviceMetricsOverride',width=390,height=844,deviceScaleFactor=1,mobile=False)
@@ -109,6 +127,24 @@ def browser():
             assert '1 linked' in js('rows.innerText')
             js('rows.querySelector("button").click()')
             assert '2 linked' in js('rows.innerText')
+            send('Emulation.setEmulatedMedia',features=[dict(name='prefers-reduced-motion',value='reduce')])
+            js('el("brain").click()')
+            wait('!!el("brainMap")')
+            assert 'No recorded recall trace' in js('rows.innerText')
+            assert 'Resume motion' in js('rows.innerText')
+            assert 'lantern' not in js('rows.innerText')
+            js('el("brainQuery").value="lantern";el("brainQuery").dispatchEvent(new Event("input"))')
+            assert js('el("brainHits").children.length')==1
+            js('Array.from(rows.querySelectorAll("button")).find(b=>b.textContent==="Show text").click()')
+            assert 'lantern' in js('el("brainInfo").innerText')
+            js('Array.from(rows.querySelectorAll("button")).find(b=>b.textContent==="+").click()')
+            assert js('el("brainMap").getContext("2d").getTransform().a')>2
+            js('el("brainInfo").querySelector("button").click()')
+            wait('el("brainInfo").innerText.includes("confidence")')
+            assert js('!rows.querySelector("b")')
+            for width in (390,1200):
+                send('Emulation.setDeviceMetricsOverride',width=width,height=844,deviceScaleFactor=1,mobile=False)
+                assert js('document.documentElement.scrollWidth<=innerWidth')
             js('el("lock").click()')
             assert 'lantern' not in js('document.body.textContent')
             print('Chrome unlock, history, reports, decisions, count, filter, link, back, lock, 390 and 1200px widths passed')
@@ -118,7 +154,7 @@ def browser():
 
 with tempfile.TemporaryDirectory() as tmp:
     Store=isolate(tmp)
-    db=Path(tmp)/'viewer.db'
+    db=Path(tmp).resolve()/'viewer.db'
     store=Store(db);db.chmod(0o600)
     binary=ROOT/'cortex-bin'
     token=secrets.token_hex(32)
@@ -172,6 +208,18 @@ with tempfile.TemporaryDirectory() as tmp:
                     store._conn.execute("UPDATE memories SET approval_state='operator_approved'")
             assert request('/api/memory?id='+a,200)==store.explain(a)
             recent=phone_surface.recent(store)
+            from _cortex_bench_src import voice_summary, watch_surface
+            for suffix,kwargs in [('view=list',{}),('view=search&query=violet+light',{'query':'violet light'}),
+                                  ('view=timeline&limit=2',{'limit':2}),('view=detail&memory_id='+a,{'memory_id':a}),
+                                  ('view=sheet&memory_id='+a,{'memory_id':a})]:
+                view=suffix.split('&')[0].split('=')[1]
+                assert request('/api/phone?'+suffix,200)==phone_surface.payload(store,view,**kwargs),view
+            assert request('/api/watch',200)==watch_surface.glance(store).as_dict()
+            sample=phone_surface.search(store,'violet')
+            assert request('/api/phone?view=voice&query=violet',200)==voice_summary.for_voice(sample['items'])
+            assert request('/api/voice',200)['chars']<=280
+            request('/api/phone?view=sheet&limit=bad',400)
+            request('/api/phone?view=list&view=detail',400)
             observed=request('/api/phone',200)
             for record in recent['items']:
                 del record['confidence']
@@ -188,6 +236,9 @@ with tempfile.TemporaryDirectory() as tmp:
             for endpoint in ('/api/attention-learning','/api/pulse','/health','/api/memory?id='+a,'/api/trace'):
                 request(endpoint,403)
             request('/api/history',403,dict(since='1900-01-01',until='2099-01-01',entity='Beacon'))
+            assert not request('/api/phone?view=sheet&memory_id='+a,200)['found']
+            assert a not in json.dumps(request('/api/phone?view=detail&memory_id='+b,200))
+            assert request('/api/phone?view=voice&query=violet',200)['items']==[]
             assert scoped['total']==2 and all(row['id']!=a for row in scoped['items'])
             with store._conn:
                 store._conn.execute("UPDATE memories SET scope_json='{}' WHERE id=?",(a,))
@@ -257,6 +308,19 @@ with tempfile.TemporaryDirectory() as tmp:
             with store._conn:
                 store._conn.execute('UPDATE memories SET protected=1 WHERE id=?',(page['items'][0]['id'],))
             assert request('/api/phone',200)['total']==page['total']-1
+        finally:
+            server.terminate();server.wait(timeout=5)
+    if '--browser' in sys.argv:
+        from _cortex_bench_src.dashboard_auth import DashboardAuth
+        password=secrets.token_hex(24)
+        DashboardAuth(db.parent/'dashboard-auth.json').ensure('viewer',password)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        url='http://127.0.0.1:'+str(port)
+        server=subprocess.Popen([binary,'--db',db,'dashboard','--port',str(port)],env={'HOME':tmp,'PATH':''},text=True,stdout=-1)
+        try:
+            assert server.stdout.readline().strip()==url+'/'
+            browser(password)
         finally:
             server.terminate();server.wait(timeout=5)
     store.close()

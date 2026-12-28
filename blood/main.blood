@@ -362,7 +362,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
                 else if args[i] != "--no-open" { std.os.exit(2) }
                 i += 1
             }
-            viewer(args[1],port,std.sys.Env.var("CORTEX_VIEW_TOKEN") ?? "",review)?
+            viewer(args[1],port,std.sys.Env.var("CORTEX_VIEW_TOKEN") ?? "",review,std.sys.Env.var("CORTEX_DASHBOARD_AUTH_FILE") ?? "")?
         }
         return
     }

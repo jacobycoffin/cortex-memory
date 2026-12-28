@@ -112,6 +112,10 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
     let expanded = expand_terms(query)?
     if !exec_sql(s.db,if trial || logging { "BEGIN IMMEDIATE" } else { "BEGIN" }) { return "" }
     if scalar(s.db,"SELECT ${privacy_open()}")!=1 { return "" }
+    if provider_paused(s.db) {
+        result.push(r#"[],"evidence":[],"shadow":[],"receipt":"","paused":true}"#)
+        return result
+    }
     if logging {
         if !access_schema(s.db) { return "" }
         if !p.resumed {
@@ -184,6 +188,7 @@ fn queue_prefetch(p: Provider, query: str) -> bool needs { SQLite, CueRegex, std
     let .Some(s) = prepare_rank(p.path,plan.limit) else { return false }
     defer release_rank(s)
     if !exec_sql(s.db,"BEGIN") || scalar(s.db,"SELECT ${privacy_open()}")!=1 { return false }
+    if provider_paused(s.db) { return false }
     let rows = rank_pool(s,expand_terms(query)?)?
     exec_sql(s.db,"ROLLBACK") && !rows.is_empty()
 }
