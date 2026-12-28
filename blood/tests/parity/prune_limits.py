@@ -8,7 +8,7 @@ with fixture() as (s,db,c):
     for i in range(4):
         add(s, f'The red pavilion uses wooden shutter number {i}.')
     with c:
-        c.execute("update memories set importance=.1,confidence=.3,created_at='2000-01-01',updated_at='2000-01-01'")
+        c.execute("update memories set approval_state='operator_approved',importance=.1,confidence=.3,created_at='2000-01-01',updated_at='2000-01-01'")
     c.backup(ref._conn)
     cli=module('cli')
     err=module('autojudge').AutoJudgeError

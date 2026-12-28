@@ -31,12 +31,7 @@ fn builtin_stage(path:str,session:str,action:str,target:str,raw:str) -> str need
     if select_rows(db,"SELECT 1 FROM memories WHERE content_hash=?1 LIMIT 1",hash,true)!="[]" { return "" }
     let words=try { query_words(text,false)? } catch { std.Malformed { .. } => return "" }
     let kind=if target=="user" { "preference" } else { "semantic" }
-    let material=r#"{"applicable_systems":[],"applicable_versions":[],"candidate_hash":""#
-    material.push(hash)
-    material.push(r#"","context_mode":"standalone","kind":""#)
-    material.push(kind)
-    material.push(r#"","preconditions":{},"scope":{},"source_category":"AGENT_PROPOSED","source_ref":"","source_type":"builtin_memory"}"#)
-    let key=hex_digest(std.bytes.of_str(material),64)
+    let key=builtin_key(hash,kind)
     let unresolved=verdict.reason=="unresolved_reference"
     let fields:Vec<str>=[key,hash,text,kind,session.clone(),if unresolved { "false" } else { "true" }]
     let args=std.json.encode(fields)
@@ -46,10 +41,9 @@ fn builtin_stage(path:str,session:str,action:str,target:str,raw:str) -> str need
     if scalar(db,"SELECT changes()") == 0 {
         let sql="INSERT INTO memory_creation_proposals(proposal_id,proposal_key,candidate_hash,content,kind,source_type,source_category,session_id,candidate_json,assessment_json,storage_policy,first_seen_at,last_seen_at) SELECT ${storage_uuid()},"
         sql.push(r#"?1->>0,?1->>1,?1->>2,k,'builtin_memory','AGENT_PROPOSED',?1->>4,
-          json_object('applicable_systems',json_array(),'applicable_versions',json_array(),'confidence',0.9,'context_mode','standalone','currentness_confidence',0.75,
-          'entities',json_array(),'evidence_ids',json_array(),'extraction_method','hermes_builtin_memory','importance',0.88,'kind',k,'object_value',NULL,'observed_at',NULL,
-          'preconditions',json_object(),'predicate',NULL,'scope',json_object(),'source_context','agent-generated Hermes built-in memory write','subject',NULL,
-          'supersedes_id',NULL,'trust',0.55,'uniqueness',1.0,'valid_from',NULL,'valid_to',NULL,'volatility',0.4),
+          "#)
+        sql.push(builtin_candidate("k"))
+        sql.push(r#",
           json_object('candidate_hash',?1->>1,'context_mode','standalone','contradiction_ids',json_array(),'decision','created','duplicate_memory_id',NULL,
           'durability','durable','independently_understandable',json(?1->>5),'kind',k,'likely_useful_again',json('true'),'metadata_completeness',0.7+0.3/2,'minimum_reusable_score',0.45,
           'policy_effect',json_object('automatic_action',NULL,'matched_versions',json_array(),'min_independent_witnesses_delta',0,'score_adjustment',0.0),
@@ -61,4 +55,24 @@ fn builtin_stage(path:str,session:str,action:str,target:str,raw:str) -> str need
     }
     if scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
     "PENDING"
+}
+
+
+fn builtin_key(hash:str,kind:str) -> str needs { SQLite } {
+    let material=r#"{"applicable_systems":[],"applicable_versions":[],"candidate_hash":""#
+    material.push(hash)
+    material.push(r#"","context_mode":"standalone","kind":""#)
+    material.push(kind)
+    material.push(r#"","preconditions":{},"scope":{},"source_category":"AGENT_PROPOSED","source_ref":"","source_type":"builtin_memory"}"#)
+    hex_digest(std.bytes.of_str(material),64)
+}
+
+// Share the exact generated envelope between staging and operator review.
+// The column expression is fixed by the caller, never supplied by a client.
+fn builtin_candidate(column:str) -> str {
+    let sql=r#"json_object('applicable_systems',json_array(),'applicable_versions',json_array(),'confidence',0.9,'context_mode','standalone','currentness_confidence',0.75,
+          'entities',json_array(),'evidence_ids',json_array(),'extraction_method','hermes_builtin_memory','importance',0.88,'kind',k,'object_value',NULL,'observed_at',NULL,
+          'preconditions',json_object(),'predicate',NULL,'scope',json_object(),'source_context','agent-generated Hermes built-in memory write','subject',NULL,
+          'supersedes_id',NULL,'trust',0.55,'uniqueness',1.0,'valid_from',NULL,'valid_to',NULL,'volatility',0.4)"#
+    std.text.replace(sql,"'kind',k,","'kind',$column,")
 }

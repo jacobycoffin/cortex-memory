@@ -130,16 +130,16 @@ fn expand_observed(s:RankSession,mut pool:Vec<Scored>,mut safe:Vec<Candidate>,qu
     if pool.is_empty() || scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")==0 { return graph_boost(s,mut pool) }
     let seeds:Vec<Pick>=[]
     for row in pool { seeds.push(row.hit.clone()) }
-    let sql=r#"WITH seed AS (SELECT value->>'id' id FROM json_each(?1) ORDER BY value->>'score' DESC,id LIMIT 10),
-        adj AS (SELECT CASE WHEN src_id IN seed THEN dst_id ELSE src_id END id,weight,evidence_count FROM edges e
+    let sql=r#"WITH seed AS MATERIALIZED (SELECT value->>'id' id FROM json_each(?1) ORDER BY value->>'score' DESC,id LIMIT 10),
+        adj AS MATERIALIZED (SELECT CASE WHEN src_id IN seed THEN dst_id ELSE src_id END id,weight,evidence_count FROM edges e
           WHERE (src_id IN seed OR dst_id IN seed) AND weight>0 "#
     sql.push(active_association_gate(s.db))
     sql.push(r#" ORDER BY weight DESC,evidence_count DESC LIMIT 288)
-        SELECT DISTINCT json_object('id',m.id) FROM adj JOIN memories m ON m.id=adj.id
+        SELECT DISTINCT json_object('id',m.id) FROM adj CROSS JOIN memories m ON m.id=adj.id
           WHERE m.id NOT IN (SELECT value->>'id' FROM json_each(?1)) AND "#)
     let fence=if s.fence.is_empty() { provider_fence() } else { s.fence.clone() }
     if s.depth>1 {
-        sql=std.text.replace(sql,"SELECT DISTINCT json_object('id',m.id) FROM adj",", frontier AS (SELECT m.id FROM adj JOIN memories m ON m.id=adj.id WHERE $fence), second AS (SELECT CASE WHEN src_id IN frontier THEN dst_id ELSE src_id END id FROM edges e WHERE (src_id IN frontier OR dst_id IN frontier) AND weight>0 ${active_association_gate(s.db)} ORDER BY weight DESC,evidence_count DESC LIMIT 288) SELECT DISTINCT json_object('id',m.id) FROM (SELECT id FROM frontier UNION SELECT id FROM second) adj")
+        sql=std.text.replace(sql,"SELECT DISTINCT json_object('id',m.id) FROM adj",", frontier AS (SELECT m.id FROM adj CROSS JOIN memories m ON m.id=adj.id WHERE $fence), second AS (SELECT CASE WHEN src_id IN frontier THEN dst_id ELSE src_id END id FROM edges e WHERE (src_id IN frontier OR dst_id IN frontier) AND weight>0 ${active_association_gate(s.db)} ORDER BY weight DESC,evidence_count DESC LIMIT 288) SELECT DISTINCT json_object('id',m.id) FROM (SELECT id FROM frontier UNION SELECT id FROM second) adj")
     }
     sql.push(fence)
     let ids=select_rows(s.db,sql,std.json.encode(seeds),true)
@@ -271,7 +271,7 @@ fn lookup_search(path:str,query:str,limit:u64,date:str,dated:bool,archive:bool,e
     if raw.is_empty() { return "" }
     let base=if dated { "m.state IN ('active','cold') AND ${applicability(true)}" } else { direct_fence(s.db,false) }
     let fence=lookup_filter(base,archive,evidence)
-    let eligible=select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' WHERE $fence ORDER BY j.key",raw,true)
+    let eligible=select_rows(s.db,"SELECT j.value FROM json_each(?1) j CROSS JOIN memories m ON m.id=j.value->>'id' WHERE $fence ORDER BY j.key",raw,true)
     let candidates=try { std.json.decode<Vec<Candidate>>(eligible)? } catch { std.json.Bad { .. } => return "" }
     let safe:Vec<Candidate>=[]
     for c in candidates {
@@ -283,7 +283,10 @@ fn lookup_search(path:str,query:str,limit:u64,date:str,dated:bool,archive:bool,e
         if !graph_boost(s,mut pool) { return "" }
     } else if !expand_graph(s,mut pool,mut safe,expanded)? { return "" }
     apply_exclusions(mut pool,safe,query,0.16)
-    let picks=select_hits(mut pool,limit,700,false)
+    if !attention_usage(s.db,mut pool,0.16) || !attention_groups(s.db,mut pool,safe) { return "" }
+    let selected=select_hits(mut pool,limit,700,false)
+    if selected.is_empty() { return "" }
+    let picks=attention_pairs(s.db,selected)
     if picks.is_empty() { return "" }
     let audit=std.json.encode(safe)
     let output=cli_results(s.db,expanded,picks,audit,pool,initial,if dated { ctx } else { "{}" })
@@ -300,7 +303,7 @@ fn direct_snapshot(s: RankSession, query: str, limit: u64, brief: bool, cli_mode
     let raw = rank_pool(s,expanded)?
     if raw.is_empty() { return "" }
     let fence = direct_fence(s.db,false)
-    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE $fence ORDER BY j.key",raw,true)
+    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j CROSS JOIN memories m ON m.id=(j.value->>'id') WHERE $fence ORDER BY j.key",raw,true)
     let candidates = try { std.json.decode<Vec<Candidate>>(eligible)? } catch { std.json.Bad { .. } => return "" }
     let safe: Vec<Candidate> = []
     for c in candidates {
@@ -311,7 +314,10 @@ fn direct_snapshot(s: RankSession, query: str, limit: u64, brief: bool, cli_mode
     if !expand_graph(s,mut pool,mut safe,expanded)? { return "" }
     let audit = if SQLite.tracing()!=0 { std.json.encode(safe) } else { "" }
     apply_exclusions(mut pool,safe,query,0.16)
-    let picks = select_hits(mut pool,n,if cli_mode { 700 } else { 900 },false)
+    if !attention_usage(s.db,mut pool,0.16) || !attention_groups(s.db,mut pool,safe) { return "" }
+    let selected = select_hits(mut pool,n,if cli_mode { 700 } else { 900 },false)
+    if selected.is_empty() { return "" }
+    let picks = attention_pairs(s.db,selected)
     if picks.is_empty() { return "" }
     if cli_mode {
         let output=cli_results(s.db,expanded,picks,std.json.encode(safe),pool,initial,"{}")
@@ -323,7 +329,7 @@ fn direct_snapshot(s: RankSession, query: str, limit: u64, brief: bool, cli_mode
 
 fn direct_render(s:RankSession,picks:str,pool:Vec<Scored>,audit:str,brief:bool,limit:u64,audience:str) -> str needs { SQLite,CueRegex } {
     let fields = "'id',m.id,'kind',m.kind,'content',m.content,'source',m.source_category,'state',m.state,'updated_at',m.updated_at,'pin',m.pinned"
-    let hits = select_rows(s.db,"SELECT json_object($fields,'score',round(j.value->>'score',4)) FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') ORDER BY j.key",picks,true)
+    let hits = select_rows(s.db,"SELECT json_object($fields,'score',round(j.value->>'score',4)) FROM json_each(?1) j CROSS JOIN memories m ON m.id=(j.value->>'id') ORDER BY j.key",picks,true)
     let rows = try { std.json.decode<Vec<DirectRow>>(hits)? } catch { std.json.Bad { .. } => return "" }
     let text = ""
     let ids: Vec<str> = []

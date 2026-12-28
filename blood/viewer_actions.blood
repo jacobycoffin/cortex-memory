@@ -17,7 +17,7 @@ fn proposal_capture_paused(db:u64) -> bool needs { SQLite } {
     scalar(db,"SELECT count(*) FROM meta WHERE key='proposal_capture_paused' AND value<>'0'")!=0
 }
 
-fn viewer_action(path:str,route:str,body:str) -> str needs { SQLite,CueRegex,std.os.Libc } {
+fn viewer_action(path:str,route:str,body:str) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } {
     let conflict=http_status("409 Conflict")
     let invalid=http_status("400 Bad Request")
     let denied=http_status("403 Forbidden")

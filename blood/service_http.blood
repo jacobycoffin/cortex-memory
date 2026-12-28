@@ -1,6 +1,6 @@
 namespace cortex
 
-struct Daemon { path:str, assets:str, auth:str, hosts:str, upstream:u64, attempts:Vec<i64>, had_auth:bool }
+struct Daemon { path:str, assets:str, auth:str, hosts:str, upstream:u64, trusted:bool, attempts:Vec<LoginAttempt>, had_auth:bool }
 struct ServiceRequest { method:str, target:str, headers:Vec<str>, body:Vec<u8> }
 
 fn service_header(lines:Vec<str>,name:str) -> str {
@@ -106,7 +106,7 @@ priv fn service_chunks(mut buf:Vec<u8>,start:u64,end:u64) -> Option<u64> {
 priv fn service_forward(port:u64,req:ServiceRequest) -> std.bytes.Bytes needs { ServiceIO } {
     if port==0 { return upstream_down() }
     let query="${req.method} ${req.target} HTTP/1.1\r\nConnection: close\r\nContent-Length: ${req.body.len()}\r\n"
-    for name in ["host","cookie","authorization","x-forwarded-for","x-forwarded-proto","x-cortex-request","content-type"] {
+    for name in ["host","cookie","authorization","cf-connecting-ip","x-forwarded-for","x-forwarded-proto","x-cortex-request","content-type"] {
         let value=service_header(req.headers,name)
         if !value.is_empty() { query.push("$name: $value\r\n") }
     }
@@ -160,10 +160,11 @@ priv fn service_host(value:str) -> str {
     text.split(":")[0].trim().clone()
 }
 
-priv fn service_route(mut server:Daemon,req:ServiceRequest) -> std.bytes.Bytes needs { ServiceIO,SQLite,std.os.Libc,std.sys.Fs } {
+priv fn service_route(mut server:Daemon,req:ServiceRequest) -> std.bytes.Bytes needs { ServiceIO,SQLite,CueRegex,std.os.Libc,std.sys.Fs } {
     let path=req.target.split("?")[0].clone()
+    let native=server.upstream==0 && req.method=="GET" && (path=="/api/snapshot" || path=="/api/memory")
     let asset=req.method=="GET" && (path=="/" || path=="/phone" || path=="/pulse" || path=="/dashboard.css" || path=="/dashboard.js" || path=="/favicon.svg" || path=="/favicon.ico" || path=="/apple-touch-icon.png" || path.starts_with("/vendor/"))
-    let get=req.method=="GET" && (path=="/api/auth/status" || path=="/api/pulse" || path=="/api/health")
+    let get=req.method=="GET" && (path=="/api/auth/status" || path=="/api/pulse" || path=="/api/health" || native)
     let post=req.method=="POST" && (path=="/api/auth/login" || path=="/api/auth/logout" || path=="/api/auth/change-password")
     if !asset && !get && !post { return service_forward(server.upstream,req) }
     let host=service_host(service_header(req.headers,"host"))
@@ -174,6 +175,11 @@ priv fn service_route(mut server:Daemon,req:ServiceRequest) -> std.bytes.Bytes n
     if !allowed { return service_error(403,"host not allowed") }
     if asset { return service_asset(server.assets,path) }
     if service_auth(mut server,path,req) is .Some(reply) { return reply }
+    if native {
+        let (code,body)=service_native(server.path,req.target)
+        if code==0 { return upstream_down() }
+        return service_json(code,body,"")
+    }
     if path=="/api/health" {
         let health=viewer_health(server.path)
         if health.is_empty() { return service_error(503,"store unavailable") }
@@ -196,7 +202,7 @@ priv fn service_route(mut server:Daemon,req:ServiceRequest) -> std.bytes.Bytes n
     service_json(503,"{\"error\":\"store unavailable\",\"note\":${std.json.encode(problem)},\"schema_version\":1}","")
 }
 
-priv fn service_read(fd:i32,mut server:Daemon) -> std.bytes.Bytes needs { Loopback,ServiceIO,SQLite,std.os.Libc,std.sys.Fs } {
+priv fn service_read(fd:i32,mut server:Daemon) -> std.bytes.Bytes needs { Loopback,ServiceIO,SQLite,CueRegex,std.os.Libc,std.sys.Fs } {
     let data=std.bytes.Bytes.new()
     let chunk:Vec<u8>=Vec.filled(8192,0)
     let end=0u64
@@ -287,7 +293,10 @@ fn service_serve(args:Vec<str>,mut launch:Vec<str>) -> u8 needs { CueRegex,Loopb
         return 0
     }
     let require_auth=std.sys.Env.var_bytes("CORTEX_DASHBOARD_AUTH_FILE").is_some()
-    let server=Daemon { path,assets:expand_home(assets),auth:expand_home(auth),hosts,upstream,attempts:[],had_auth:require_auth }
+    let trusted=false
+    let proxies=std.sys.Env.var("CORTEX_DASHBOARD_TRUSTED_PROXIES") ?? ""
+    for peer in proxies.split(",") { if peer.trim()=="127.0.0.1" { trusted=true } }
+    let server=Daemon { trusted,path,assets:expand_home(assets),auth:expand_home(auth),hosts,upstream,attempts:[],had_auth:require_auth }
     let _=ServiceIO.start()
     let actual:Vec<u64>=[0]
     let socket=ServiceIO.listen(port,mut actual.view_of_mut())

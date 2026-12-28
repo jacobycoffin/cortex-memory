@@ -164,6 +164,55 @@ priv fn project_totals(db:u64,home:str) -> str needs { SQLite, CueRegex } {
 // it protects integrity, not identity. Only the receiver issues a review token.
 @derive(std.Json)
 struct ShareV2 { format: str, origin: str, audience: str, source_id: str, text: str }
+@derive(std.Json)
+struct FleetUseHit { id: str, layer: str, score: f64 }
+@derive(std.Json)
+struct FleetUseRequest { query: str, session_id: str, results: Vec<FleetUseHit> }
+@derive(std.Json)
+struct FleetUsageRecord { tenant: str, memory_id: str, query: str, score: f64, session_id: str }
+
+// Explicit local accounting for shared fleet hits. The query and scores stay in
+// this tenant's ledger; shared content and the source store are never touched.
+priv fn fleet_use(db:u64,request:str) -> str needs { SQLite, CueRegex } {
+    if request.len()>32768 || scalar(db,"SELECT ${privacy_open()}")!=1 || provider_paused(db) { return "" }
+    let identity=fleet_identity(db)
+    if identity.is_empty() { return "" }
+    let ids=identity.split(":")
+    if ids.len()!=2 { return "" }
+    let tenant=ids[0].clone()
+    if select_rows(db,"SELECT json_type(?1)='object' AND (SELECT count(*)=count(DISTINCT key) AND count(*)=3 AND min(key IN ('query','session_id','results')) FROM json_each(?1)) AND json_type(?1,'$.query')='text' AND json_type(?1,'$.session_id')='text' AND json_type(?1,'$.results')='array' AND json_array_length(?1,'$.results')<=200 AND NOT EXISTS(SELECT 1 FROM json_each(?1,'$.results') r WHERE r.type!='object' OR (SELECT count(*)=3 AND count(*)=count(DISTINCT key) AND min(key IN ('id','layer','score')) FROM json_each(r.value))!=1 OR json_type(r.value,'$.id')!='text' OR json_type(r.value,'$.layer')!='text' OR json_type(r.value,'$.score') NOT IN ('integer','real'))",request,true)!="[1]" { return "" }
+    let req=try { std.json.decode<FleetUseRequest>(request)? } catch { std.json.Bad { .. } => return "" }
+    if req.query.len()>2048 || credential(req.query) || (!req.query.is_empty() && !safe_field(req.query)) { return "" }
+    if req.session_id.len()>256 || credential(req.session_id) || (!req.session_id.is_empty() && !safe_field(req.session_id)) { return "" }
+    let local: Vec<FleetUseHit> = []
+    let shared: Vec<FleetUseHit> = []
+    for i in 0..req.results.len() {
+        let id=req.results[i].id.clone()
+        let layer=req.results[i].layer.clone()
+        let score=req.results[i].score
+        if id.is_empty() || id.len()>128 || credential(id) || !safe_field(id) || layer.is_empty() || layer.len()>32 || credential(layer) || !safe_field(layer) { return "" }
+        let hit=FleetUseHit{id:id.clone(),layer:layer.clone(),score:score}
+        if !score.is_finite() { return "" }
+        if layer=="local" { local.push(hit) } else if layer=="shared" { shared.push(hit) } else { return "" }
+    }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS fleet_shared_usage (
+        usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant TEXT NOT NULL,
+        memory_id TEXT NOT NULL,
+        query TEXT,
+        score REAL,
+        event TEXT NOT NULL DEFAULT 'injected',
+        session_id TEXT,
+        created_at TEXT NOT NULL
+    ); CREATE INDEX IF NOT EXISTS idx_fleet_usage_memory
+      ON fleet_shared_usage(tenant,memory_id,created_at DESC)"#) { return "" }
+    for hit in shared {
+        let row=FleetUsageRecord{tenant:tenant.clone(),memory_id:hit.id.clone(),query:req.query.clone(),score:hit.score,session_id:req.session_id.clone()}
+        if !write_step(db,"INSERT INTO fleet_shared_usage(tenant,memory_id,query,score,event,session_id,created_at) VALUES(?1->>'tenant',?1->>'memory_id',?1->>'query',cast(?1->>'score' AS REAL),'injected',?1->>'session_id',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))",std.json.encode(row)) || scalar(db,"SELECT changes()")!=1 { return "" }
+    }
+    if !exec_sql(db,"COMMIT") { return "" }
+    std.json.encode(local)
+}
 
 fn valid_share(row: ShareV2) -> bool needs { SQLite, CueRegex } {
     for label in [row.origin.clone(),row.audience.clone(),row.source_id.clone()] {
@@ -234,13 +283,15 @@ priv fn receive_v2(db:u64,path:str,proof:str,review:bool) -> str needs { SQLite,
 
 fn federation(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
     if args.len()<4 || args.len()>5 { return "" }
+    let accounting = args[2]=="fleet-use" && args.len()==4
     let assign = (args[2]=="set-device" && args.len()==5) || fleet_writes(args[2])
     let receiving = args.len()==5 && (args[2]=="review-v2" || args[2]=="accept-v2")
     let transition=args.len()==5 && (args[2]=="revoke-v2" || args[2]=="restore-v2")
-    let db = surface_open(args[1],assign || receiving || transition)
+    let db = surface_open(args[1],assign || receiving || transition || accounting)
     if db == 0 { return "" }
     defer SQLite.close(db)
-    if !exec_sql(db,if assign || receiving || transition { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if !exec_sql(db,if assign || receiving || transition || accounting { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if accounting { return fleet_use(db,args[3]) }
     if args[2].starts_with("fleet-") { return fleet_command(db,args) }
     if args[2]=="offline-base" && args.len()==4 {
         let rev=offline_revision(db,args[3])

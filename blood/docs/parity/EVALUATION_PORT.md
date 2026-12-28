@@ -45,15 +45,16 @@ ledger is separate.
   The default minimum is 200. Up to 16,384 input events are accepted.
   The strongest 240 normalized queries contribute up to four distinct
   targets each, ordered by most recent use. The last wording wins.
-  Non-ASCII queries fail closed. Native ordinal keys in normalized order
+  Queries support Unicode folding with limited contextual lowercasing. Native ordinal keys in normalized order
   differ from Python's hashed case keys. No label file is emitted.
   Preserve the disposable snapshot for exact replay. Changed cohorts
   fail the digest check. These labels can correlate with ranking inputs.
   They are not independent judgments.
 * `cortex-bin --evaluate ABS_DB CONFIG_JSON < labels.jsonl` is an
   operator diagnostic. It takes a private regular v34 database and a single
-  read snapshot. No in-place writes or exports. Use disposable synthetic
-  stores only. The JSON argument is small numeric metadata and the label
+  read snapshot. No in-place writes or exports. Use synthetic stores in CI.
+  For operator-authorized local replay, use a private disposable snapshot.
+  The JSON argument is small numeric metadata and the label
   hash. Never place raw labels or paths to personal stores in CI.
 * Supply `labels_sha256` (SHA-256 of the exact stdin bytes) and `case_count`.
   Optional fields are `min_cases` (200), `policy` (fixed), `top_k` (6),
@@ -69,14 +70,25 @@ ledger is separate.
   are 8 MiB, 4,096 cases, 64 KiB per line and 256 targets per case.
   Exit 0 means within tolerances. Exit 1 means a drop above .01 hit or
   recall, .02 MRR, or an increase above .01 zero-result rate. Exit 2 with
-  `missing_baseline` provides measurements only. Exit 2 without a report
+  `missing_baseline` provides measurements only. Setting `allow_small_sample`
+  to true permits exploratory reporting below the minimum. A small cohort
+  with a matching baseline exits 2 with `small_sample` unless it regresses. Exit 2 without a report
   rejects malformed, mismatched, unsupported or insufficient inputs.
-* The fixed policy uses graph restart votes on an edge-free snapshot.
-  `no_graph` removes those votes and `no_expansion` removes synonym
+* The fixed policy uses eligible one-hop neighbors and graph restart votes.
+  The native freeze and replay commands accept populated graphs. The same
+  snapshot supplies the graph, labels and ranking inputs for native replay.
+  Replay applies the recorded-use boost, groups similar passages by source
+  and removes lower-ranked near-miss pairs. Historical use also contributes
+  to the labels, so a held-out query can still influence its own ranking.
+  `no_graph` skips expansion and votes. `no_expansion` removes synonym
   expansion. `adaptive` uses native planner thresholds, budgets and limits.
-  Historical plans and depth two are refused. Compare only identical
-  surviving cohorts. The test drops one depth-two prompt from **every**
-  ablation arm and retains it in the full fixed regression. Adaptive
+  Adaptive replay accepts depth two and compares a two-hop fixture with
+  the reference. Explicit years use the year-end validity filter. The
+  graph path retains current visibility checks and excludes later facts.
+  Undated historical adaptive replay uses historical eligibility without
+  inventing a date. It retains approval, scope and membership restrictions.
+  This replay path does not enable historical prompt injection in Hermes. Compare
+  only identical surviving cohorts across ablations. Adaptive
   equivalence beyond the exercised cases is unknown. Reporting uses
   interpolated quantiles. Context counts joined content characters divided
   by four, rounded up. Its legacy `*_ms` keys contain approximate tokens.
@@ -108,8 +120,8 @@ ledger is separate.
 The CLI and stdio MCP probes use the same provider store across three
 synthetic sessions. A repeated built-in instruction is staged twice and
 withheld. The pinned Python store reviews it once, then applies a correction
-before session two. The native local review command rejects built-in
-provenance, so this is a reader comparison, not native Hermes review parity.
+before session two. The generic writer rejects built-in approval. The separate
+[Hermes smoke test](HERMES_HOST.md) covers explicit operator CLI approval.
 The fixed control is operator rank with six hits and budget 700 on the
 same reviewed history. The clients share that history. Never add their
 review counts. The repeat count is a scripted recurrence, not a change
@@ -159,3 +171,34 @@ Linux, installed Hermes and the native Mac UI remain unmeasured.
   5.55 ms with peak RSS 8,144 KiB. The Python worker measured 602.04 ms
   first response, 2.26, 6.26 and 9.98 ms warm, and 82,624 KiB peak.
   Host contention and Python setup affect these numbers.
+
+## Personal retrieval profile
+
+Use a new private copy for evaluation. Both commands below change a single
+metadata setting in that copy. No process needs to export history or upload
+an embedding. The default ranking applies until the profile is selected.
+
+```sh
+./cortex-bin --recall-profile "$COPY" personal-v1
+./cortex-bin --recall-profile "$COPY" standard
+```
+
+The profile takes effect on the next read transaction. Only candidates
+that already passed the standard retrieval threshold receive an adjustment.
+The profile adds up to 0.20 for direct relevance, adds 0.10 times the natural
+log of one plus recorded uses (capped at 0.30), and subtracts up to 0.24
+for token cost relative to an 18-token floor. These weights were selected
+on an offline development split. Repeated uses change the strength of a
+memory locally without refitting the embedding model. A score is a ranking
+signal, not a probability. Keep the standard profile on stores without
+evidence that the personal profile helps.
+
+To compare profiles, freeze normalized query groups before adjusting
+weights. Reserve separate development and final evaluation groups. Remove
+their use events from a disposable copy before scoring either profile.
+For a stricter sensitivity check, remove the groups' other access events
+and rebuild use counts and last-use timestamps from the remaining log.
+Keep the labels, token budget, top-k, database snapshot and retrieval
+policy identical within each pair. Record the profile alongside each report.
+Historical labels reflect what an earlier agent used. They can favor
+familiar material and cannot establish unbiased relevance or future utility.

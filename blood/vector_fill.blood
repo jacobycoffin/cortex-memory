@@ -1,0 +1,114 @@
+namespace cortex
+
+priv fn vector_model_id() -> str {
+    "BAAI/bge-small-en-v1.5"
+}
+
+priv fn vector_eligible(model:str) -> str needs { SQLite } {
+    "${provider_fence()} AND NOT EXISTS(SELECT 1 FROM memory_embeddings e WHERE e.memory_id=m.id AND e.model_id='$model')"
+}
+
+// Same per-row privacy gate as the explicit maintenance backfill.
+priv fn vector_row_ok(id:str, text:str) -> bool needs { CueRegex } {
+    text.len()<=8192 && !refused_write("",id,text) && protected_class(text)=="technical"
+}
+
+// Embed outside a write transaction, then recheck visibility and the exact
+// text under the lock. Return 1 stored, 0 stale/ineligible, -1 SQLite failure.
+priv fn store_vector(db:u64, stmt:u64, row:Vec<str>, v:Vec<f32>) -> i32 needs { SQLite } {
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT ${privacy_open()}")!=1 || provider_paused(db) {
+        let _=exec_sql(db,"ROLLBACK")
+        return -1
+    }
+    if SQLite.bind(stmt,std.bytes.of_str(std.json.encode(row)))!=0 || SQLite.bind_vector(stmt,v.view_of())!=0 || SQLite.step(stmt)!=101 || SQLite.reset(stmt)!=0 {
+        let _=exec_sql(db,"ROLLBACK")
+        return -1
+    }
+    let changed=scalar(db,"SELECT changes()")
+    if changed<0 || !exec_sql(db,"COMMIT") {
+        let _=exec_sql(db,"ROLLBACK")
+        return -1
+    }
+    if changed==1 { 1 } else { 0 }
+}
+
+// Local operator maintenance. Embed outside a write transaction, then recheck
+// visibility and the exact text under the lock before inserting each vector.
+fn fill_vectors(path:str, folder:str, limit:u64) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc } {
+    if limit<1 || limit>256 || !folder.starts_with("/") || !pinned_encoder(folder) { return "" }
+    let db=surface_open(path,true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || scalar(db,"SELECT ${privacy_open()}")!=1 || provider_paused(db) { return "" }
+    let model=vector_model_id()
+    let eligible=vector_eligible(model)
+    let .Some(tok)=Tokenizer.load("$folder/tokenizer.json") else { return "" }
+    if Ort.load(std.bytes.of_str("$folder/model_optimized.onnx"))!=1 { return "" }
+    let stmt=prepare_read(db,"INSERT INTO memory_embeddings(memory_id,model_id,dim,vector,created_at) SELECT m.id,'$model',384,?2,strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM memories m WHERE m.id=(?1->>0) AND m.content=(?1->>1) AND $eligible")
+    if stmt==0 { return "" }
+    defer SQLite.finalize(stmt)
+    let stored=0u64
+    let examined=0u64
+    let cursor=""
+    while stored<limit {
+        let raw=select_rows(db,"SELECT json_array(m.id,m.content) FROM memories m WHERE m.id>?1 AND $eligible ORDER BY m.id LIMIT 64",cursor,true)
+        let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+        if rows.is_empty() { break }
+        for row in rows {
+            if row.len()!=2 { return "" }
+            cursor=row[0].clone()
+            examined+=1
+            if !vector_row_ok(row[0],row[1]) { continue }
+            let .Some(v)=embedding(tok,row[1]) else { return "" }
+            let result=store_vector(db,stmt,row,v)
+            if result<0 { return "" }
+            if result==1 { stored+=1 }
+            if stored>=limit { break }
+        }
+        if rows.len()<64 { break }
+    }
+    "{\"examined\":$examined,\"embedded\":$stored}"
+}
+
+// Automatic post-commit fill for the exact proposals approved by one review
+// call. Same schema, privacy, row and visibility checks as fill_vectors, but
+// never scans for unrelated missing rows and never reports an error to review.
+fn fill_approved_vectors(path:str, folder:str, proposals:Vec<str>) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc } {
+    if proposals.is_empty() || !folder.starts_with("/") || !pinned_encoder(folder) { return "" }
+    let db=surface_open(path,true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || scalar(db,"SELECT ${privacy_open()}")!=1 || provider_paused(db) { return "" }
+    let model=vector_model_id()
+    let eligible=vector_eligible(model)
+    // Resolve only currently committed remembered approvals from this call's
+    // proposal IDs. Rejected, pending, undone or stale IDs yield nothing.
+    let approved=select_rows(db,r#"SELECT json_quote(p.result_memory_id) FROM json_each(?1) j JOIN memory_creation_proposals p ON p.proposal_id=j.value JOIN operator_review_decisions d ON d.review_id=p.review_id AND d.proposal_id=p.proposal_id AND d.reversed_at IS NULL AND d.action=p.decision_action AND d.src_id=p.result_memory_id WHERE p.status='remembered' AND p.decision_action IN ('remember','promote') AND p.actor='blood-operator' AND p.result_memory_id IS NOT NULL ORDER BY j.key"#,std.json.encode(proposals),true)
+    let ids=try { std.json.decode<Vec<str>>(approved)? } catch { std.json.Bad { .. } => return "" }
+    let targets:Vec<str>=[]
+    for uid in ids {
+        if !uid.is_empty() && !targets.contains(uid) { targets.push(uid.clone()) }
+    }
+    if targets.is_empty() { return "{\"examined\":0,\"embedded\":0}" }
+    let .Some(tok)=Tokenizer.load("$folder/tokenizer.json") else { return "" }
+    if Ort.load(std.bytes.of_str("$folder/model_optimized.onnx"))!=1 { return "" }
+    let stmt=prepare_read(db,"INSERT INTO memory_embeddings(memory_id,model_id,dim,vector,created_at) SELECT m.id,'$model',384,?2,strftime('%Y-%m-%dT%H:%M:%f+00:00','now') FROM memories m WHERE m.id=(?1->>0) AND m.content=(?1->>1) AND $eligible")
+    if stmt==0 { return "" }
+    defer SQLite.finalize(stmt)
+    let stored=0u64
+    let examined=0u64
+    for id in targets {
+        let raw=select_rows(db,"SELECT json_array(m.id,m.content) FROM memories m WHERE m.id=?1 AND $eligible",id,true)
+        let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "{\"examined\":$examined,\"embedded\":$stored}" }
+        if rows.len()!=1 { continue }
+        for row in rows {
+            if row.len()!=2 { continue }
+            examined+=1
+            if !vector_row_ok(row[0],row[1]) { continue }
+            let .Some(v)=embedding(tok,row[1]) else { continue }
+            let result=store_vector(db,stmt,row,v)
+            if result==1 { stored+=1 }
+        }
+    }
+    "{\"examined\":$examined,\"embedded\":$stored}"
+}

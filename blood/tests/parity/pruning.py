@@ -3,7 +3,7 @@ from lifecycle import fixture, call, add, json
 
 with fixture() as (s, db, c):
     ids = [add(s, f'The planetarium stored sample {i} in the western annex.') for i in range(10)]
-    c.execute("update memories set created_at='2001-01-01', updated_at='2001-01-01', importance=0.1, confidence=0.3")
+    c.execute("update memories set approval_state='operator_approved',created_at='2001-01-01', updated_at='2001-01-01', importance=0.1, confidence=0.3")
     c.commit()
     for uid in ids[2:4]:
         s.set_state(uid, 'cold')
@@ -53,7 +53,7 @@ with fixture() as (s,db,c):
     cases=[(3,1,2,1),(1,1,0,0),(2,1,0,0),(2,1,0,1),(1,2,1,0),(2,2,1,0),(0,1,0,1),(0,1,1,2),(3,0,0,1),(5,2,2,0)]
     ids=[add(s,f'The northern stand holds sample number {i}.') for i in range(len(cases))]
     with c:
-        c.executemany("update memories set created_at='2001-01-01',updated_at='2001-01-01',importance=0.1,confidence=0.3,used_count=?,helpful_count=?,harmful_count=?,false_positive_count=? where id=?",[(*counts,uid) for counts,uid in zip(cases,ids)])
+        c.executemany("update memories set approval_state='operator_approved',created_at='2001-01-01',updated_at='2001-01-01',importance=0.1,confidence=0.3,used_count=?,helpful_count=?,harmful_count=?,false_positive_count=? where id=?",[(*counts,uid) for counts,uid in zip(cases,ids)])
     with c:
         c.execute("update memories set approval_state='operator_approved'")
     all_items={x['memory']['id']:x for x in s.adaptive_pruning_candidates(relevance_threshold=1)}
@@ -114,3 +114,34 @@ with fixture() as (s,db,c):
     call(db,'hold','row5001')
     assert read(db,'pruning-preview')==[]
     print('pruning preview: 5001-row admission boundary, pending version, pin and legal hold passed')
+
+# Candidates and proposals share the provider's stricter visibility fence.
+# Ineligible rows must not be disclosed, scored into preview, or proposed.
+with fixture() as (s, db, c):
+    ids = [add(s, f'The eastern archive stores sample number {i}.') for i in range(11)]
+    control = ids[0]
+    hidden = ids[1:]
+    with c:
+        c.execute("update memories set approval_state='operator_approved',created_at='2001-01-01',updated_at='2001-01-01',importance=0.1,confidence=0.3")
+        c.execute("update memories set approval_state='unreviewed' where id=?", (ids[1],))
+        c.execute("update memories set scope_json=? where id=?", (json.dumps({'channel': 'amber'}), ids[2]))
+        c.execute("update memories set context_mode='context_dependent' where id=?", (ids[3],))
+        c.execute("update memories set dirty=1 where id=?", (ids[4],))
+        c.execute("update memories set record_role='evidence' where id=?", (ids[5],))
+        c.execute("update memories set valid_to='2000-01-01' where id=?", (ids[6],))
+        c.execute("update memories set valid_from='2999-01-01' where id=?", (ids[7],))
+        c.execute("insert into memory_dependencies(memory_id,evidence_id,created_at) values(?,?,datetime('now'))", (ids[8], control))
+        c.execute("update memories set supersedes_id=? where id=?", (ids[9], control))
+        c.execute("insert into edges(src_id,dst_id,relation,created_at,last_reinforced_at) values(?,?,'supersedes',datetime('now'),datetime('now'))", (control, ids[10]))
+    assert set(hidden) <= {x['memory']['id'] for x in s.adaptive_pruning_candidates(relevance_threshold=1)}
+    before = c.serialize()
+    assert [x['memory_id'] for x in read(db, 'pruning-preview')] == [control]
+    assert c.serialize() == before
+    for uid in hidden:
+        before = c.serialize()
+        call(db, 'propose-cool', uid, reject=True)
+        assert c.serialize() == before
+    decision, = call(db, 'propose-cool', control)
+    assert decision['prior_state'] == 'active'
+    assert read(db, 'pruning-preview') == []
+    print('pruning candidate eligibility: provider privacy fence aligns preview and proposals without disclosure passed')

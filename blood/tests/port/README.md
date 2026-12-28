@@ -60,9 +60,10 @@ The original audit, historical differences and gate ledger remain unchanged.
 - The Hermes bridge uses the pinned Python plugin in a synthetic registry.
   The native reader opens the same private v34 database in fresh processes.
   This exercises the adapter boundary without starting Hermes or a menu app.
-- Native built-in user events stage successfully. The Blood local reviewer
-  rejects the builtin_memory envelope. Provider and admission owners need
-  a provenance-preserving review and undo path. Never relabel the source.
+- Native built-in user events stage successfully. The generic writer cannot
+  approve them. A single full proposal ID through the operator CLI preserves
+  built-in provenance and supports undo. See the [installed Hermes smoke
+  test](../../docs/parity/HERMES_HOST.md).
   Native MCP memory_stage supports review, then provider and lexical reads.
   The operator fixes a preference by undoing and rejecting its old proposal,
   then reviewing a distinct replacement. A near-duplicate wording was refused

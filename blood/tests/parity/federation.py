@@ -94,5 +94,72 @@ with tempfile.TemporaryDirectory() as tmp:
     conn.commit()
     assert call('device-split','')['unknown_scopes']==1
     assert a not in [item['id'] for item in call('own','east')]
+
+    # Explicit local shared-use accounting: searches stay read-only and the
+    # local ledger matches Python without copying shared text or touching source.
+    src=Path(tmp)/'fleet-src.db'; dst=Path(tmp)/'fleet-dst.db'
+    src_store=Store(src); dst_store=Store(dst)
+    for target in (src,dst): target.chmod(0o600)
+    def add_fleet(target,text):
+        return target.add_memory(text,approval_state='operator_approved',source_type='benchmark',
+            source_category='TOOL_VERIFIED',storage_policy='explicit')[0]
+    def sync(target,*args,fail=False):
+        payload=None
+        if args[0]=='fleet-use':
+            args,payload=args[:1],args[1]
+        p=subprocess.run([ROOT/'cortex-bin','--sync',target,*args],text=True,input=payload,capture_output=True,timeout=10,
+                         env={'HOME':tmp,'PATH':''})
+        assert p.returncode==int(fail),(args[0],p.returncode,p.stderr)
+        if fail: assert not p.stdout
+        else: return json.loads(p.stdout)
+    assert sync(src,'fleet-enable','north')['enabled']
+    assert sync(dst,'fleet-enable','south')['enabled']
+    shared_body='The amber workshop uses copper bells.'
+    public=add_fleet(src_store,shared_body)
+    local=add_fleet(dst_store,'The amber workshop uses silver bells.')
+    preview=sync(src,'fleet-preview',dst,json.dumps([public]))
+    digest=preview['digest']
+    assert sync(src,'fleet-grant',dst,json.dumps([public,digest,'reviewer','team-reference']))['granted']
+    query='amber workshop quartermaster'
+    dst_rev=dst_store._conn.execute('PRAGMA data_version').fetchone()[0]
+    src_rev=src_store._conn.execute('PRAGMA data_version').fetchone()[0]
+    found=sync(dst,'fleet-search',src,query)
+    assert dict(id=public,content=shared_body,origin='north',layer='shared') in found
+    assert dst_store._conn.execute('PRAGMA data_version').fetchone()[0]==dst_rev
+    assert src_store._conn.execute('PRAGMA data_version').fetchone()[0]==src_rev
+    assert dst_store._conn.execute("SELECT count(*) FROM sqlite_master WHERE name='fleet_shared_usage'").fetchone()[0]==0
+    request=json.dumps(dict(query=query,session_id='session-1',results=[
+        dict(id=public,layer='shared',score=0.5),dict(id=local,layer='local',score=0.25)]))
+    assert sync(dst,'fleet-use',request)==[dict(id=local,layer='local',score=0.25)]
+    rows=dst_store._conn.execute('SELECT tenant,memory_id,query,score,event,session_id,created_at FROM fleet_shared_usage').fetchall()
+    assert len(rows)==1 and rows[0][:6]==('south',public,query,0.5,'injected','session-1'),rows
+    assert len(rows[0][6])==29 and rows[0][6].endswith('+00:00')
+    assert dst_store._conn.execute('PRAGMA data_version').fetchone()[0]!=dst_rev
+    assert src_store._conn.execute('PRAGMA data_version').fetchone()[0]==src_rev
+    assert src_store._conn.execute("SELECT count(*) FROM sqlite_master WHERE name='fleet_shared_usage'").fetchone()[0]==0
+    assert not dst_store._conn.execute('SELECT 1 FROM memories WHERE content=?',(shared_body,)).fetchall()
+    from _cortex_bench_src import fleet as pyfleet
+    from types import SimpleNamespace
+    py_memory=pyfleet.FleetMemory(pyfleet.FleetConfig(tenant='south',local_db=Path(tmp)/'py-fleet.db'),open_shared=False)
+    try:
+        local_hit=SimpleNamespace(memory={'id':local},score=0.25,layer='local')
+        shared_hit=SimpleNamespace(memory={'id':public},score=0.5,layer='shared')
+        assert py_memory.audit_results([shared_hit,local_hit],query=query,session_id='session-1')==[local_hit]
+        expected=py_memory.local_store._conn.execute('SELECT tenant,memory_id,query,score,event,session_id FROM fleet_shared_usage').fetchone()
+        assert tuple(rows[0][:6])==tuple(expected),(rows[0],expected)
+    finally:
+        py_memory.close()
+    for bad in [json.dumps(dict(query=query,session_id='s',results=[dict(id=public,layer='shared')])),
+                json.dumps(dict(query=query,session_id='s',results=[dict(id=public,layer='shared',score='x')])),
+                json.dumps(dict(query=query,session_id='s',extra=1,results=[])),
+                json.dumps(dict(query='sk-'+'q'*32,session_id='s',results=[dict(id=public,layer='shared',score=0.5)]))]:
+        sync(dst,'fleet-use',bad,fail=True)
+    assert dst_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==1
+    with dst_store._conn:
+        dst_store._conn.execute("INSERT INTO meta(key,value) VALUES('blood_privacy_pause','1')")
+    sync(dst,'fleet-use',request,fail=True)
+    assert dst_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==1
+    src_store.close();dst_store.close()
     store.close()
     print('device rows, hidden neighbors, session dedupe, export redaction, checksum and overwrite refusal passed')
+    print('fleet shared-use accounting matched Python locally while read-only search and source exclusion held')

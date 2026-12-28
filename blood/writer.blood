@@ -229,11 +229,11 @@ priv fn batch_tx(db: u64, events: Vec<Vec<str>>) -> bool needs { SQLite, CueRege
     exec_sql(db,"COMMIT")
 }
 
-fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } fails { std.os.Errno } {
     write_operator_db(input_path,op,uid,payload,grant,"","")?
 }
 
-fn write_operator_db(input_path:str,op:str,uid:str,payload:str,grant:str,project_scope:str,channel_scope:str) -> str needs { SQLite,CueRegex,std.os.Libc } fails { std.os.Errno } {
+fn write_operator_db(input_path:str,op:str,uid:str,payload:str,grant:str,project_scope:str,channel_scope:str) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } fails { std.os.Errno } {
     let path=sqlite_path(input_path)
     let reject = refused_write("",uid,payload)
     let events: Vec<Vec<str>> = []
@@ -267,7 +267,10 @@ fn write_operator_db(input_path:str,op:str,uid:str,payload:str,grant:str,project
         } else if op == "capture" {
             if grant == "technical" && capture_tx(db,uid,payload) && exec_sql(db,"COMMIT") { result = "OK\n" }
         } else if op == "stage" || op == "review" {
-            if grant == "technical" && proposal_tx(db,op,uid,payload) && exec_sql(db,"COMMIT") { result = "OK\n" }
+            if grant == "technical" && proposal_tx(db,op,uid,payload) && exec_sql(db,"COMMIT") {
+                result = "OK\n"
+                if op=="review" && (payload=="remember" || payload=="promote") { let _=approval_vectors(path,[uid.clone()]) }
+            }
         } else if grant == "technical" || op == "remember" || op == "correct" {
             if grant != "technical" {
                 let hash = body_hash(payload,true)

@@ -27,7 +27,7 @@ priv fn turn_constraints(db: u64) -> str needs { SQLite, CueRegex } {
 }
 
 priv fn batch_lines(db: u64, picks: str) -> str needs { SQLite } {
-    let sql = "WITH picked AS (SELECT m.*,j.key AS seq,j.value->>'score' AS score_value,upper(coalesce(nullif(m.origin_source_category,''),m.source_category)) AS category FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id'), "
+    let sql = "WITH picked AS (SELECT m.*,j.key AS seq,j.value->>'score' AS score_value,upper(coalesce(nullif(m.origin_source_category,''),m.source_category)) AS category FROM json_each(?1) j CROSS JOIN memories m ON m.id=j.value->>'id'), "
     sql.push("labels AS (SELECT *,CASE category WHEN 'TOOL_VERIFIED' THEN 'tool-observed' WHEN 'AGENT_INFERENCE' THEN 'agent inference' WHEN 'AGENT_PROPOSED' THEN 'agent proposal' WHEN 'OPERATOR_APPROVED' THEN 'original source unavailable' WHEN 'AUTOMATIC_APPROVED' THEN 'original source unavailable' ELSE lower(replace(category,'_','-')) END label FROM picked), ")
     sql.push("formatted AS (SELECT id,seq,'- ['||substr(id,1,8)||' · '||kind||' · score '||printf('%.3f',round(score_value,5))||' · source: '||label||CASE WHEN instr(lower(label),lower(source_type))=0 THEN '; via '||substr(replace(trim(source_type),'_',' '),1,32) ELSE '' END||CASE WHEN coalesce(source_ref,'')!='' THEN '; ref: '||substr(trim(source_ref),1,64) ELSE '' END||'; review: '||CASE approval_state WHEN 'operator_approved' THEN 'approved, not independently verified' WHEN 'unreviewed' THEN 'unreviewed' ELSE 'automatic LLM admission, not independently verified' END||'] '||content AS line FROM labels) SELECT json_object('id',id,'line',line,'size',length(line)) FROM formatted ORDER BY seq")
     select_rows(db,sql,picks,true)
@@ -98,15 +98,47 @@ fn turn_begin(s: RankSession, query: str, ctx: str, cap: u64, rewrite:bool, top:
     let searching=SQLite.micros()
     let raw = rank_pool(s,q)?
     let fence = if strict { provider_fence() } else { turn_fence() }
-    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE $fence ORDER BY j.key",raw,true)
+    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j CROSS JOIN memories m ON m.id=(j.value->>'id') WHERE $fence ORDER BY j.key",raw,true)
     let candidates = try { std.json.decode<Vec<Candidate>>(batch_adjust(s.db,eligible,ctx))? } catch { std.json.Bad { .. } => return "" }
     let safe: Vec<Candidate> = []
     for c in candidates {
+        // Discard directive-shaped bodies before selection so one unsafe
+        // result cannot suppress all safe evidence in the same turn.
+        if strict && defuse(c.body)?!=compact_query(c.body) { continue }
         if safe_field(c.id) && !refused_write("",c.id,c.body) && protected_class(c.body)=="technical" { safe.push(c.clone()) }
+    }
+    let signals:Vec<Pick>=[]
+    let lexical=safe.len()
+    if strict && !s.query_vector.is_empty() {
+        let scanned=0u64
+        let .Some(matches)=vector_signals(s,s.query_vector,provider_fence(),0.60,20,mut scanned) else { return "" }
+        signals=matches
+        let extra=edge_gate(s.db,bound_rows(s.prior,"[${std.json.encode(signals)},[]]"))
+        let added=try { std.json.decode<Vec<Candidate>>(extra)? } catch { std.json.Bad { .. } => return "" }
+        for c in added {
+            if defuse(c.body)?!=compact_query(c.body) { continue }
+            let duplicate=false
+            for old in safe { if old.id==c.id { duplicate=true; break } }
+            if !duplicate && safe_field(c.id) && !refused_write("",c.id,c.body) && protected_class(c.body)=="technical" { safe.push(c.clone()) }
+        }
     }
     let raw_safe = std.json.encode(safe)
     let scoring=SQLite.micros()
     let pool = score_candidates(safe,q,plan.threshold,plan.graph_depth>1)?
+    if !signals.is_empty() {
+        for i in 0..pool.len() {
+            for h in signals {
+                if pool[i].hit.id!=h.id { continue }
+                let lift:f64=if i>=lexical { 0.20 } else { 0.0 }
+                pool[i].fusion=h.score*10.0/(61.0+h.cost.to_f64())
+                pool[i].lift=h.score*lift
+                pool[i].hit.score+=pool[i].fusion+pool[i].lift
+                if pool[i].hit.score>1.0 { pool[i].hit.score=1.0 }
+                if pool[i].rejection==5 { pool[i].rejection=if pool[i].hit.score<plan.threshold { 4 } else { 0 } }
+                break
+            }
+        }
+    }
     let graph_start=SQLite.micros()
     if plan.graph_depth>0 && !graph_boost(s,mut pool) { return "" }
     // The reference blends independent support after graph normalization.
@@ -117,8 +149,12 @@ fn turn_begin(s: RankSession, query: str, ctx: str, cap: u64, rewrite:bool, top:
         for w in weights { if pool[i].hit.id==w.id { pool[i].hit.score += w.score } }
     }
     apply_exclusions(mut pool,safe,query,plan.threshold)
+    if !attention_usage(s.db,mut pool,plan.threshold) || !attention_groups(s.db,mut pool,safe) { return "" }
     let selecting=SQLite.micros()
-    let picks = select_hits(mut pool,n,budget,false)
+    let selected = select_hits(mut pool,n,budget,false)
+    if selected.is_empty() { return "" }
+    let picks = attention_pairs(s.db,selected)
+    if picks.is_empty() { return "" }
     let selecting_done=SQLite.micros()
     let trace=observed_candidates(s.db,raw_safe,pool,picks)
     if trace.is_empty() { return "" }

@@ -5,6 +5,8 @@ struct Library: View {
     @State private var token = ""
     @State private var query = ""
     @State private var snapshot: Snapshot?
+    @State private var health: Health?
+    @State private var healthError = ""
     @State private var selected: Memory?
     @State private var explanation: Explanation?
     @State private var draft = ""
@@ -15,7 +17,7 @@ struct Library: View {
     @State private var capture = false
     private var client: Operator { Operator(port:UInt16(port) ?? 0,token:token) }
     private func clear() {
-        snapshot=nil; selected=nil; explanation=nil; draft=""; query=""
+        snapshot=nil; health=nil; healthError=""; selected=nil; explanation=nil; draft=""; query=""
     }
     private func run(_ work: @escaping @MainActor () async throws -> Void) {
         busy=true; error=""
@@ -23,54 +25,100 @@ struct Library: View {
             defer { busy=false }
             do { try await work() } catch {
                 clear()
-                self.error="Request failed or refused. Check the local server, token and write permissions, then reconnect."
+                self.error=Operator.describe(error)
             }
         }
     }
     private func refresh() async throws {
+        let active=try Operator.setup(portText:port,token:token)
         clear()
-        snapshot = try await client.fetch("snapshot")
+        snapshot = try await active.fetch("snapshot")
+        do { health = try await active.health() }
+        catch {
+            health=nil
+            healthError=Operator.describe(error)
+        }
+    }
+    private var healthSummary: String {
+        if let health { return health.summary }
+        return healthError.isEmpty ? "Checking" : "Unavailable: \(healthError)"
     }
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
                 Label("Cortex",systemImage:"brain").font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if snapshot == nil {
                     TextField("Port",text:$port).frame(width:70)
+                        .accessibilityLabel("Local dashboard port")
+                        .accessibilityHint("Loopback port between 1024 and 65535 on 127.0.0.1")
                     SecureField("Local viewer token",text:$token).frame(width:200)
+                        .accessibilityLabel("Local viewer bearer token")
+                        .accessibilityHint("Used only in this window and never saved")
                 } else {
                     Link("Open dashboard",destination:URL(string:client.origin)!)
-                    Button("Lock") { clear(); token="" }
+                        .accessibilityLabel("Open local dashboard in browser")
+                    Button("Lock") { clear(); token=""; error="" }
+                        .accessibilityLabel("Lock and clear local token")
                 }
                 Button(snapshot == nil ? "Connect" : "Refresh") { run { try await refresh() } }
+                    .accessibilityLabel(snapshot == nil ? "Connect to local service" : "Refresh snapshot and service health")
             }
-            if busy { ProgressView().controlSize(.small) }
-            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            if busy {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel("Working with the local service")
+            }
+            if !error.isEmpty {
+                Text(error).foregroundStyle(.orange)
+                    .accessibilityLabel("Local setup error: \(error)")
+            }
             if let snapshot {
+                HStack(spacing:6) {
+                    Image(systemName: health != nil ? "checkmark.seal" : (healthError.isEmpty ? "hourglass" : "exclamationmark.triangle"))
+                        .accessibilityHidden(true)
+                    if let health {
+                        Text("Service health: \(health.summary)")
+                    } else if !healthError.isEmpty {
+                        Text("Service health unavailable: \(healthError)")
+                    } else {
+                        Text("Checking service health…")
+                    }
+                }.font(.caption)
+                 .foregroundStyle(health == nil && !healthError.isEmpty ? Color.orange : Color.secondary)
+                 .accessibilityElement(children:.combine)
+                 .accessibilityLabel("Service health")
+                 .accessibilityValue(healthSummary)
                 HStack {
                     Text("\(snapshot.memories.count) in snapshot · Provider recall \(snapshot.provider_recall_paused ? "paused" : "active")")
                     Spacer()
                     Button(snapshot.proposal_capture_paused ? "Resume suggestions" : "Pause suggestions") { capture=true }
                         .disabled(!snapshot.review_writes_enabled)
+                        .accessibilityLabel(snapshot.proposal_capture_paused ? "Resume proposal capture" : "Pause proposal capture")
+                        .accessibilityHint("Requires review writes on the local server")
                         .confirmationDialog("Change proposal capture? Direct writes and external services are unaffected.",isPresented:$capture) {
                             Button("Confirm") { run {
                                 try await client.apply("capture/pause",Pause(paused:!snapshot.proposal_capture_paused))
                                 try await refresh()
                             }}
+                            .accessibilityLabel("Confirm proposal capture change")
                         }
                     Button(snapshot.provider_recall_paused ? "Resume recall" : "Pause recall") { toggle=true }
                         .disabled(!snapshot.review_writes_enabled)
+                        .accessibilityLabel(snapshot.provider_recall_paused ? "Resume automatic recall and prefetch" : "Pause automatic recall and prefetch")
+                        .accessibilityHint("Requires review writes on the local server")
                         .confirmationDialog("Change automatic recall and prefetch? Explicit searches and writes remain available.",isPresented:$toggle) {
                             Button("Confirm") { run {
                                 try await client.apply("provider/pause", Pause(paused:!snapshot.provider_recall_paused))
                                 try await refresh()
                             }}
+                            .accessibilityLabel("Confirm recall pause change")
                         }
                 }
                 HSplitView {
                     VStack {
                         TextField("Find in snapshot",text:$query)
+                            .accessibilityLabel("Find in snapshot")
                         List(snapshot.memories.filter {query.isEmpty || $0.content.localizedCaseInsensitiveContains(query)}) { m in
                             Button { run {
                                 draft=""; explanation=nil; selected=m
@@ -81,6 +129,8 @@ struct Library: View {
                                     Text(m.content).lineLimit(3)
                                 }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
                             }.buttonStyle(.plain)
+                             .accessibilityLabel("\(m.kind), \(m.state): \(m.content)")
+                             .accessibilityHint("Shows sources and recall history")
                         }
                     }.frame(minWidth:215)
                     ScrollView {
@@ -99,10 +149,14 @@ struct Library: View {
                                 }
                                 DisclosureGroup("Revisions (\(detail.versions.count))") {
                                     ForEach(detail.versions.indices,id:\.self){ i in Text(detail.versions[i].content) }
-                                }
+                                }.accessibilityLabel("Revisions, \(detail.versions.count)")
                                 if snapshot.review_writes_enabled {
                                     TextField("Correct a local unreviewed statement",text:$draft,axis:.vertical)
+                                        .accessibilityLabel("Corrected statement")
+                                        .accessibilityHint("Enter a replacement before previewing the version change")
                                     Button("Preview correction") {confirm=true}.disabled(draft.isEmpty)
+                                        .accessibilityLabel("Preview correction")
+                                        .accessibilityHint("Shows the before and after text for confirmation")
                                         .alert("Save a new version?",isPresented:$confirm) {
                                             Button("Cancel",role:.cancel){}
                                             Button("Save correction"){run {
@@ -115,7 +169,7 @@ struct Library: View {
                         }.frame(maxWidth:.infinity,alignment:.leading).padding()
                     }.frame(minWidth:320)
                 }
-            } else { Text("Connect to the local Blood dashboard in bearer mode. Credentials stay in this window.").foregroundStyle(.secondary); Spacer() }
+            } else { Text("Connect to the local Blood dashboard in bearer mode. Credentials stay in this window and are not saved.").foregroundStyle(.secondary); Spacer() }
         }.padding(20).frame(minWidth:720,minHeight:480).disabled(busy)
     }
 }
@@ -129,12 +183,14 @@ struct Library: View {
             Button("Open library") {
                 NSApp.activate(ignoringOtherApps:true)
                 openWindow(id:"library")
-            }
+            }.accessibilityLabel("Open Cortex library")
             if let value=UInt16(port), value>=1024,
                let url=URL(string:"http://127.0.0.1:\(value)/") {
                 Link("Open dashboard",destination:url)
+                    .accessibilityLabel("Open local dashboard in browser")
             }
             Button("Quit Cortex client") {NSApp.terminate(nil)}
+                .accessibilityLabel("Quit Cortex client")
         }
     }
 }

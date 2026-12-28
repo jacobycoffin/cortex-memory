@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c.execute('update memory_traces set candidate_memories_json=?,evaluations_json=?,influence_json=?,selected_memory_ids_json=?',
         [json.dumps(x) for x in ([{'reason':'gate','components':{'context_gate':0.4}},{'selected':True,'memory_id':uid}],
           [{'rating':'Helpful'},{'rating':'Irrelevant'}],[{'influenced':True}],[uid])])
-    c.execute("update memories set importance=0.1,confidence=0.3,created_at='2001-01-01',updated_at='2001-01-01'")
+    c.execute("update memories set approval_state='operator_approved',importance=0.1,confidence=0.3,created_at='2001-01-01',updated_at='2001-01-01'")
     c.commit()
     subprocess.check_output([binary,'--lifecycle',path,'propose-cool',uid],env=env)
     subprocess.check_output([binary,'--write-db',path,'vault-note','Lamp.md','# Lamp\nThe violet lamp uses a glass chimney in the workshop.'],env=env)

@@ -82,12 +82,39 @@ priv fn auth_password(state:ServiceAuth,user:str,password:str) -> bool needs { S
     ServiceIO.equal(std.bytes.of_str(user),std.bytes.of_str(state.username))==1 && same==1
 }
 
-priv fn auth_admit(mut server:Daemon,now:i64) -> bool {
-    let recent:Vec<i64>=[]
-    for t in server.attempts { if t>now-300 { recent.push(t) } }
-    if recent.len()>=8 { return false }
-    recent.push(now); server.attempts=recent
+struct LoginAttempt { client:str, at:i64 }
+
+// Listener accepts loopback only. A trusted proxy must overwrite both headers.
+priv fn auth_client(trusted:bool,headers:Vec<str>) -> str {
+    if trusted {
+        let value=service_header(headers,"cf-connecting-ip")
+        if value.is_empty() { value=service_header(headers,"x-forwarded-for") }
+        if !value.is_empty() {
+            let id=value.split(",")[0].trim().clone()
+            if !id.is_empty() && id.len()<=64 { return id }
+        }
+    }
+    "127.0.0.1"
+}
+
+priv fn auth_admit(mut server:Daemon,now:i64,client:str) -> bool {
+    let recent:Vec<LoginAttempt>=[]
+    let count=0u64
+    for t in server.attempts {
+        if t.at<=now-300 { continue }
+        if t.client==client { count+=1 }
+        recent.push(t.clone())
+    }
+    if count>=8 || recent.len()>=4096 { return false }
+    recent.push(LoginAttempt { client:client.clone(),at:now })
+    server.attempts=recent
     true
+}
+
+priv fn auth_clear(mut server:Daemon,client:str) {
+    let remaining:Vec<LoginAttempt>=[]
+    for t in server.attempts { if t.client!=client { remaining.push(t.clone()) } }
+    server.attempts=remaining
 }
 
 priv fn auth_change(path:str,prior:str,state:ServiceAuth,password:str,now:i64,secure:bool) -> std.bytes.Bytes needs { SQLite,ServiceIO } {
@@ -136,6 +163,7 @@ fn service_auth(mut server:Daemon,path:str,req:ServiceRequest) -> Option<std.byt
         return .Some(service_error(500,"dashboard auth file is incomplete"))
     }
     let now=ServiceIO.now()
+    let client=auth_client(server.trusted,req.headers)
     let login=path=="/api/auth/login"
     let ok=auth_session(state,service_header(req.headers,"cookie"),now)
     let basic=service_header(req.headers,"authorization")
@@ -143,10 +171,10 @@ fn service_auth(mut server:Daemon,path:str,req:ServiceRequest) -> Option<std.byt
         let encoded=std.text.replace(std.text.replace(std.text.replace(cut_text(basic,6,basic.len()),"+","-"),"/","_"),"=","")
         let data=auth_decode(encoded)
         let pair=auth_text(data,data.len())
-        if pair.contains(":") && auth_admit(mut server,now) {
+        if pair.contains(":") && auth_admit(mut server,now,client) {
             let user=pair.split(":")[0].clone()
             ok=auth_password(state,user,cut_text(pair,user.len()+1,pair.len()))
-            if ok { server.attempts=[] }
+            if ok { auth_clear(mut server,client) }
         }
     }
     if status {
@@ -159,7 +187,7 @@ fn service_auth(mut server:Daemon,path:str,req:ServiceRequest) -> Option<std.byt
         if state.must_change_password { return .Some(service_json(403,r#"{"error":"password change required","must_change_password":true}"#,"")) }
         return .None
     }
-    if !auth_admit(mut server,now) { return .Some(service_error(429,"Too many attempts. Try again shortly.")) }
+    if !auth_admit(mut server,now,client) { return .Some(service_error(429,"Too many attempts. Try again shortly.")) }
     if req.body.len()>16384 { return .Some(service_error(400,"invalid JSON request")) }
     let doc=std.json.Doc.parse(auth_text(req.body,req.body.len())) catch { std.json.Bad { .. } => return .Some(service_error(400,"invalid JSON request")) }
     let root=doc.root()
@@ -167,10 +195,10 @@ fn service_auth(mut server:Daemon,path:str,req:ServiceRequest) -> Option<std.byt
     let secure=lower_ascii(service_header(req.headers,"x-forwarded-proto"))=="https"
     if login {
         if !auth_password(state,json_str_field(root,"username") ?? "",json_str_field(root,"password") ?? "") { return .Some(service_error(401,"Username or password is incorrect.")) }
-        server.attempts=[]
+        auth_clear(mut server,client)
         return .Some(auth_issue(state,now,secure,false))
     }
     if !auth_password(state,state.username,json_str_field(root,"current_password") ?? "") { return .Some(service_error(400,"Current password is incorrect.")) }
-    server.attempts=[]
+    auth_clear(mut server,client)
     .Some(auth_change(server.auth,raw,state,json_str_field(root,"new_password") ?? "",now,secure))
 }

@@ -1,0 +1,70 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Cortex · Brain explorer</title>
+<style>
+:root{color-scheme:dark;--ink:#e2f2ff;--aqua:#70f7dc;--line:#253647;--faint:#9cb1c5;--r:var(--radius,16px)}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 var(--font-sans,system-ui)}main{max-width:1050px;margin:auto;color:var(--ink)}section{background:#080f1c;border-radius:var(--r);padding:16px}header,form,footer,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:13px}strong{font-size:16px;letter-spacing:.4px}small,label,.meta{color:var(--faint);font:11px/1.5 var(--font-mono,monospace);letter-spacing:.6px}header small{color:var(--aqua)}button,input,select{font:inherit;border-radius:9px;background:#101f2e;color:inherit;border:1px solid var(--line);padding:9px 11px;cursor:pointer}button:hover,button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--aqua)}input{flex:1;min-width:90px;cursor:text;background:#0c1726}form button{background:var(--aqua);color:#032a2a;font-weight:650}canvas{width:100%;height:clamp(260px,49vw,430px);display:block;cursor:grab;touch-action:pan-y}figure{margin:0;position:relative;background:radial-gradient(ellipse,#102643,transparent 70%)}.tools{justify-content:center;font-size:12px}.tools>*{padding:6px 10px}footer{justify-content:space-around;margin:14px 0;color:#bacdde;font-size:12px}i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}.track{display:flex;gap:4px;margin-top:14px}.track button{flex:1;padding:7px 1px;border:0;border-top:2px solid var(--line);border-radius:0;background:none;color:var(--faint);font-size:12px}.track .on{border-color:var(--aqua);color:var(--aqua)}#status{display:block;text-align:center;color:#b9ccdc;font-size:13px;min-height:23px}article{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}#results{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0}#results button{font-size:12px;padding:6px 10px}#results [aria-pressed=true]{color:var(--aqua);border-color:#438e8b}p{margin:5px 0}#why{font-size:13px;color:#a9bfd3}summary{cursor:pointer;color:#acc3d4;font-size:12px;margin-top:10px}details{font-size:13px} @media(max-width:480px){.track button{font-size:10px}footer{display:grid;grid-template-columns:1fr 1fr}section{padding:12px}form button{font-size:12px}header small{font-size:10px}}
+</style>
+<main><section>
+<header><strong>Cortex <span style="color:#7391ab"> / </span> Brain explorer</strong><small>● SYNTHETIC DEMO</small></header>
+<form><input id="q" aria-label="Search sample memories" value="release" placeholder="Try release, notes or garden"><button>Trace search</button></form>
+<figure><canvas aria-label="Illustrative memory map. Drag to rotate, or select memories below."></canvas></figure>
+<div class="tools"><button id="pause">Pause</button><button id="reset">Reset view</button><button id="less" aria-label="Zoom out">−</button><button id="more" aria-label="Zoom in">+</button><select id="kind" aria-label="Memory type"><option value="-1">All types</option></select></div>
+<footer></footer><div class="track"></div><output id="status" aria-live="polite"></output>
+<article><label>INSPECT A MEMORY</label><div id="results"></div><div id="detail"></div><p id="why"></p></article>
+<details><summary>How to read this demo</summary><p>Bright rings mark selectable sample memories. The fine dots and folds illustrate the brain shape. Drag horizontally to rotate. Search uses simple keyword matches. The fictional playback sends up to two matches to the agent and marks the first as used. Select a stage to replay it. Nothing is recorded or sent.</p></details>
+</section></main>
+<script>
+const $=s=>document.querySelector(s),cv=$('canvas'),ctx=cv.getContext('2d'),kinds=['Episode','Fact','Procedure','Intention'],colors=['#7dc6ff','#77f2d7','#b8a0ff','#ffbb78'];
+const data=[
+['Release rehearsal',0,'Last release, the team spotted a missing keyboard shortcut.','Recorded during a release review · 2 weeks ago'],
+['Accessibility check',2,'Before a release, test keyboard navigation and screen reader labels.','Validated in three release rehearsals'],
+['Release reminder',3,'Ask for a final accessibility review at the next release.','Explicit request · pending'],
+['Short notes',1,'Keep release notes short and lead with changes users will notice.','Explicit preference · project Atlas'],
+['Garden log',0,'The garden basil wilted after a hot afternoon.','Garden notes · Saturday'],
+['Watering',2,'Check the soil before watering the garden.','Garden log · two successful trials'],
+['Meeting notes',1,'For meeting notes, group decisions by owner.','Explicit preference · work'],
+['Seed reminder',3,'Check the garden seed trays on Sunday.','Garden notes · pending']];
+let seed=22;function rand(){seed=(1664525*seed+1013904223)>>>0;return seed/4294967296}
+const pts=[],edges=[],links=[[0,1],[1,2],[1,3],[4,5],[5,7],[3,6]],anchors=[[-.83,-.1],[.48,-.42],[.89,.17],[-.37,.36],[-.58,-.51],[.32,.25],[-.99,.19],[.69,.49]];
+for(let side of [-1,1])for(let i=0;i<1750;i++){
+ let v=rand()*2-1,t=rand()*6.283,r=Math.sqrt(1-v*v),u=Math.cos(t)*r,z=Math.sin(t)*r;
+ let fold=Math.sin(13*u+3*Math.sin(6*v)+2*z)+Math.cos(14*v+4*Math.sin(4*z+u*3)),f=(1-.085*Math.exp(-fold*fold*6))*(.93+.07*rand());
+ let x=side*(.027+.56*Math.pow(1+u,1.3)*(.55+.45*f)*Math.pow(1-v*v,.32)*.86+.021*Math.sin(16*v+z*3)*r)*(1-.08*v),y=.79*v*f+.035*Math.cos(5*u)*r+.045*z;
+ let p={x,y,z:z*f*.78,c:side<0?(v<0?0:1):(v<0?2:3)};
+ for(let j=pts.length-1,n=0;j>=0&&n<3;j--){let b=pts[j];if((x-b.x)**2+(y-b.y)**2+(p.z-b.z)**2<.018){edges.push([pts.length,j]);n++}}
+ pts.push(p)
+}
+const nodes=anchors.map(([x,y],i)=>{let p=pts.reduce((a,b)=>cost(a)<cost(b)?a:b);function cost(b){return (b.x-x)**2+(b.y-y)**2+.04*(.8-b.z)**2}p.c=data[i][1];return p});
+const btn=(parent,name,fn)=>{let b=document.createElement('button');b.textContent=name;b.onclick=fn;$(parent).append(b);return b};
+kinds.forEach((k,i)=>{$('#kind').add(new Option(k,i));$('footer').innerHTML+='<span><i style="background:'+colors[i]+'"></i>'+k+'</span>'});
+let stages=['Cue','Candidates','Selected','Sent','Used'],paused=matchMedia('(prefers-reduced-motion: reduce)').matches,angle=0,zoom=1,step=0,hits=[],chosen=1,start=0,drag=null,play=false,clock=0;
+let controls=stages.map((s,i)=>btn('.track',s,()=>{step=i;play=false;update()}));
+function update(){
+ controls.forEach((b,i)=>{b.className=i<=step?'on':'';b.setAttribute('aria-pressed',i===step)});
+ let n=hits.length,m=Math.min(2,n);
+ $('#status').textContent=n?['Reading the search cue',n+' sample memories matched',m+' selected within the demo budget',m+' sent to the simulated agent','1 marked used by the simulated agent'][step]:'No match · no context sent';
+ $('#results').replaceChildren();hits.forEach(i=>btn('#results',data[i][0],()=>{chosen=i;update()}).setAttribute('aria-pressed',i===chosen));
+ let d=data[chosen];$('#detail').textContent=d?d[2]:'Try “notes”, “release” or “garden”, or clear the search to browse.';
+ $('#why').textContent=d?kinds[d[1]]+' · '+d[3]+' · '+(step<2?'Candidate':hits.indexOf(chosen)>1?'Outside demo budget':step===4&&chosen===hits[0]?'Reported used':step>=3?'Sent to agent':'Selected'):'';
+ $('#pause').textContent=paused?'Resume':'Pause';
+}
+function search(){let words=$('#q').value.toLowerCase().trim().split(/\s+/);hits=data.map((d,i)=>({i,n:words.filter(w=>(d[0]+' '+d[2]).toLowerCase().includes(w)).length})).filter(x=>x.n&&(+$('#kind').value<0||data[x.i][1]===+$('#kind').value)).sort((a,b)=>b.n-a.n).map(x=>x.i);chosen=hits[0];step=paused?4:0;play=!paused&&!!hits.length;start=clock;update()}
+$('form').onsubmit=e=>{e.preventDefault();search()};$('#kind').onchange=search;$('#pause').onclick=()=>{paused=!paused;if(!paused&&!play)search();update()};$('#more').onclick=()=>zoom=Math.min(2.2,zoom+.2);$('#less').onclick=()=>zoom=Math.max(.6,zoom-.2);$('#reset').onclick=()=>{angle=0;zoom=1;$('#kind').value=-1;$('#q').value='';search()};
+cv.onpointerdown=e=>{drag=[e.clientX,angle];cv.setPointerCapture(e.pointerId)};cv.onpointermove=e=>{if(drag)angle=drag[1]+(e.clientX-drag[0])*.009};cv.onpointercancel=()=>drag=null;
+cv.onpointerup=e=>{if(drag&&Math.abs(e.clientX-drag[0])<5){let r=cv.getBoundingClientRect(),i=hits.find(i=>Math.hypot(nodes[i].a-e.clientX+r.left,nodes[i].b-e.clientY+r.top)<18);if(i!==undefined){chosen=i;update()}}drag=null};
+let last=0;function draw(now){requestAnimationFrame(draw);if(now-last<33)return;let dt=Math.min(80,now-last);last=now;if(!paused)clock+=dt;
+if(play&&!paused){let s=Math.min(4,Math.floor((clock-start)/1050));if(step!==s){step=s;update()}if(s===4)play=false}
+let w=cv.clientWidth,h=cv.clientHeight,dpr=Math.min(2,devicePixelRatio),scale=Math.min(w/2.65,h/1.91)*zoom;
+if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+const rot=angle+.1*Math.sin(clock/4300),co=Math.cos(rot),si=Math.sin(rot);
+for(let p of pts){let depth=p.z*co-p.x*si,k=scale*(1+depth*.09);p.a=w/2+(p.x*co+p.z*si)*k;p.b=h/2+(p.y*.97-depth*.17)*k;p.d=depth}
+function line(a,b){ctx.moveTo(a.a,a.b);ctx.lineTo(b.a,b.b)}
+ctx.strokeStyle='#68adf5';ctx.globalAlpha=.17;ctx.lineWidth=.52;ctx.beginPath();for(let [i,j] of edges)line(pts[i],pts[j]);ctx.stroke();
+for(let p of pts){ctx.fillStyle=colors[p.c];ctx.globalAlpha=(.45+.39*p.d)*(+$('#kind').value<0||+$('#kind').value===p.c?1:.17);let s=1.6+p.d;ctx.fillRect(p.a,p.b,s,s)}
+let active=hits.slice(0,step===0?0:step===1?8:step===4?1:2);
+for(let [i,j] of links){if(!hits.includes(i)||!hits.includes(j))continue;let a=nodes[i],b=nodes[j],lit=active.includes(i)&&active.includes(j);
+ctx.globalAlpha=lit?.95:.25;ctx.strokeStyle=lit?'#bdfdef':'#add5ff';ctx.lineWidth=lit?1.8:1;ctx.beginPath();line(a,b);ctx.stroke();if(lit){let t=clock%980/980;ctx.fillStyle='white';ctx.beginPath();ctx.arc(a.a+(b.a-a.a)*t,a.b+(b.b-a.b)*t,3,0,7);ctx.fill()}}
+for(let i of hits){let p=nodes[i],c=colors[data[i][1]],lit=active.includes(i);ctx.globalAlpha=lit||chosen===i?1:.68;ctx.strokeStyle=c;ctx.fillStyle=c;ctx.shadowBlur=lit?16:0;ctx.shadowColor=c;ctx.beginPath();ctx.arc(p.a,p.b,lit?6:4,0,7);ctx.fill();ctx.shadowBlur=0;ctx.beginPath();ctx.arc(p.a,p.b,lit?12+2*Math.sin(clock/260):9,0,7);ctx.stroke()}
+ctx.globalAlpha=1;if(chosen!==undefined){let p=nodes[chosen],label=data[chosen][0];ctx.font='600 12px system-ui';let l=ctx.measureText(label).width+18,x=Math.max(2,Math.min(w-l-2,p.a-l/2)),y=Math.max(0,Math.min(h-27,p.b-45));ctx.fillStyle='#122739';ctx.strokeStyle=colors[data[chosen][1]];ctx.beginPath();ctx.roundRect(x,y,l,26,7);ctx.fill();ctx.stroke();ctx.fillStyle='#eefaff';ctx.fillText(label,x+9,y+17)}}
+search();draw(40)
+</script></html>

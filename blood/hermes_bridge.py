@@ -13,11 +13,11 @@ except ImportError:  # synthetic headless host
 
 
 class _Pipe:
-    def __init__(self, binary, db, channel, sid, options):
+    def __init__(self, binary, db, channel, sid, options, model_env):
         self.process = subprocess.Popen(
             [binary, "--hermes-host", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env=dict(PATH="", CORTEX_BLOOD_WRITES="yes",
-                CORTEX_BLOOD_CHANNEL=channel, CORTEX_BLOOD_SESSION=sid))
+                CORTEX_BLOOD_CHANNEL=channel, CORTEX_BLOOD_SESSION=sid, **model_env))
         if self.send(options) is not True:
             self.close()
             raise OSError("unavailable native host")
@@ -52,10 +52,16 @@ class _Pipe:
 class BloodProvider(MemoryProvider):
     name = "cortex"
 
-    def __init__(self, binary, db, *, channel, hooks=None, **options):
+    def __init__(self, binary, db, *, channel, hooks=None, model_dir=None, ort_lib=None, **options):
         if not os.path.isabs(binary) or not os.path.isabs(db):
             raise ValueError("explicit absolute binary and store paths required")
         self._launch = binary, db, channel
+        self._model_env = {}
+        if model_dir is not None or ort_lib is not None:
+            if not all(isinstance(item, str) and os.path.isabs(item) for item in (model_dir, ort_lib)):
+                raise ValueError("absolute model_dir and ort_lib paths required together")
+            self._model_env = dict(CORTEX_BLOOD_HERMES_SEMANTIC="yes",
+                                   CORTEX_BLOOD_MODEL=model_dir, CORTEX_ORT_LIB=ort_lib)
         self._hooks = hooks
         self._config = dict(top_k=6, token_budget=700, memory_receipts=True,
             memory_feedback_hint=True, memory_receipt_url="", cross_session_continuity=True,
@@ -70,7 +76,11 @@ class BloodProvider(MemoryProvider):
         self._host = self._warm = self._executor = self._future = None
 
     def is_available(self):
-        return os.access(self._launch[0], os.X_OK) and os.path.isfile(self._launch[1])
+        with self._lock:
+            if self._sid:
+                return bool(self._host and not self._host.process.stdin.closed
+                            and self._host.process.poll() is None)
+            return os.access(self._launch[0], os.X_OK) and os.path.isfile(self._launch[1])
 
     def initialize(self, session_id, **kwargs):
         with self._lock:
@@ -79,11 +89,11 @@ class BloodProvider(MemoryProvider):
                 return
             self._sid = session_id or "default"
             try:
-                self._host = _Pipe(*self._launch, self._sid, self._config)
+                self._host = _Pipe(*self._launch, self._sid, self._config, self._model_env)
                 if self._hooks:
                     self._hooks.bind(self)
                 if self._config["background_preload"] and self._config["query_cache_ttl_seconds"]:
-                    self._warm = _Pipe(*self._launch, self._sid, self._config)
+                    self._warm = _Pipe(*self._launch, self._sid, self._config, self._model_env)
                     self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blood-warm")
             except OSError:
                 return
@@ -98,6 +108,12 @@ class BloodProvider(MemoryProvider):
 
     def prefetch(self, query, *, session_id=""):
         with self._lock:
+            if session_id and self._sid != session_id:
+                return ""
+            # A timed-out pipe is closed. Start fresh on the next turn only,
+            # without replaying a query that might already have recorded usage.
+            if self._sid and not self.is_available():
+                self.initialize(self._sid)
             context = self._call("prefetch", query, session_id=session_id)
             if isinstance(context, str):
                 self._pending = True
@@ -108,7 +124,17 @@ class BloodProvider(MemoryProvider):
         with self._lock:
             if self._executor and (not session_id or self._sid == session_id):
                 if not self._future or self._future.done():
-                    self._future = self._executor.submit(self._warm.send, ["warm", query, ""])
+                    self._future = self._executor.submit(self._warm_query, query)
+
+    def _warm_query(self, query):
+        # The single executor drains before shutdown releases the warm pipe.
+        if self._warm.process.stdin.closed or self._warm.process.poll() is not None:
+            self._warm.close()
+            try:
+                self._warm = _Pipe(*self._launch, self._sid, self._config, self._model_env)
+            except OSError:
+                return None
+        return self._warm.send(["warm", query, ""])
 
     def preload_stats(self):
         with self._lock:
@@ -149,10 +175,32 @@ class BloodProvider(MemoryProvider):
         self.shutdown()
 
     def get_tool_schemas(self):
-        return []
+        actions = ["search"]
+        if self._config["auto_capture"]:
+            actions.append("remember")
+        return [{"name": "cortex_memory",
+                 "description": "Search approved memories with query. When enabled, remember stages content for review.",
+                 "parameters": {"type": "object", "required": ["action"], "additionalProperties": False,
+                                "properties": {"action": {"type": "string", "enum": actions},
+                                               "query": {"type": "string"}, "content": {"type": "string"}}}}]
 
     def handle_tool_call(self, tool_name, args, **kwargs):
-        return '{"error":"unsupported"}'
+        if tool_name != "cortex_memory" or not isinstance(args, dict):
+            return '{"error":"unsupported"}'
+        action = args.get("action")
+        field = "query" if action == "search" else "content"
+        value = args.get(field)
+        if set(args) != {"action", field} or not isinstance(value, str) or not value.strip():
+            return '{"error":"invalid arguments"}'
+        sid = kwargs.get("session_id", "")
+        if action == "search":
+            result = self._call("search", value, session_id=sid)
+            if isinstance(result, str):
+                return json.dumps({"evidence": result})
+        elif action == "remember" and self._config["auto_capture"]:
+            if self._call("add", "memory", value, sid) is True:
+                return '{"staged":true,"requires_review":true}'
+        return '{"error":"refused or unavailable"}'
 
     def shutdown(self):
         with self._lock:

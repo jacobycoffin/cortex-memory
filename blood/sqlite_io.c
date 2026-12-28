@@ -103,3 +103,16 @@ int32_t cortex_copy(sqlite3_stmt *stmt, unsigned char *out, size_t size) {
     memcpy(out, src, size);
     return 1;
 }
+
+// Bind the normalized vector as little-endian float32, matching cortex_vector.
+extern int sqlite3_bind_blob(sqlite3_stmt *, int, const void *, int, void (*)(void *));
+int32_t cortex_bind_vector(sqlite3_stmt *stmt, const float *v, size_t n) {
+    if (n != 384 || sizeof(float) != 4) return 20;
+    unsigned char bytes[1536];
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t bits;
+        memcpy(&bits, v+i, 4);
+        for (unsigned j = 0; j < 4; ++j) bytes[i*4+j] = (unsigned char)(bits >> (8*j));
+    }
+    return sqlite3_bind_blob(stmt, 2, bytes, sizeof bytes, (void (*)(void *))-1);
+}

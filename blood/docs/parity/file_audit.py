@@ -989,9 +989,9 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(('used_cohort.blood','frozen_replay.blood','main.blood'), ('tests/parity/frozen_replay.py',),
                 'Native used-event selection and digest replay, checked against synthetic builder output. ASCII normalization and ordinal keys only, no private file persistence.')
         if path in ('scripts/evaluate_real_history.py', 'scripts/frozen_evalset.py'):
-            native, diff, remaining = done_row(native + ('frozen_replay.blood','main.blood'),
+            native, diff, remaining = done_row(native + ('frozen_replay.blood','main.blood','surface.blood','attention.blood','attention_diversity.blood'),
                 diff + ('tests/parity/frozen_replay.py',),
-                'Multi-label JSONL, retirement, context, fixed aggregate and baseline comparisons on edge-free fixtures. Restricted adaptive plans, no private history, group outputs or persistent baseline writes.')
+                'Multi-label JSONL, retirement, context and fixed aggregate comparisons with and without edges and recorded uses. Restricted adaptive plans, no group outputs or persistent baseline writes.')
         if path in ('label_independence.py', 'scripts/label_independence.py'):
             native, diff, remaining = done_row(('label_agreement.blood','usefulness.blood','main.blood'),
                 ('tests/parity/label_agreement.py',),

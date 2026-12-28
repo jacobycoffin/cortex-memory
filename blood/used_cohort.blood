@@ -5,6 +5,23 @@ namespace cortex
 @derive(std.Json)
 struct UsedObservation { query:str, mid:str, stamp:str, normalized:str }
 
+// Keep the builder's lower() key on the supported folding subset. storage_text
+// supplies whitespace cleanup; expanding casefolds that differ from lower()
+// (sharp s, ligatures) stay as in Python rather than over-grouping.
+priv fn cohort_key(query:str) -> str {
+    let spaced=storage_text(query,false)
+    let out=std.bytes.Bytes.new()
+    for ch in spaced.chars() {
+        let cp:u32=ch
+        if cp==223 || cp==7838 { out.push_scalar(223) }
+        else if cp==304 { out.push_scalar(105); out.push_scalar(775) }
+        else if cp>=64256 && cp<=64262 { out.push_scalar(cp) }
+        else if cp==962 { out.push_scalar(cp) }
+        else { out.push_scalar(std.text.fold_char(ch)) }
+    }
+    out.to_str() ?? ""
+}
+
 fn used_jsonl(db:u64) -> str needs { SQLite,CueRegex } {
     let raw=select_rows(db,r#"SELECT json_object('query',a.query,'mid',a.memory_id,'stamp',a.created_at,'normalized','')
         FROM access_log a JOIN memories m ON m.id=a.memory_id
@@ -14,13 +31,15 @@ fn used_jsonl(db:u64) -> str needs { SQLite,CueRegex } {
     if events.len()>16384 { return "" }
     let eligible:Vec<UsedObservation>=[]
     for event in events {
-        let q=lower_ascii(compact_query(event.query))
+        for i in 0..event.query.len() { if event.query.byte(i)==0 { return "" } }
+        let q=cohort_key(event.query)
         let alpha=false
-        for i in 0..q.len() {
-            if q.byte(i)>127 || q.byte(i)==0 { return "" }
-            if q.byte(i)>=97 && q.byte(i)<=122 { alpha=true }
+        let chars=0u64
+        for ch in q.chars() {
+            chars+=1
+            if std.text.is_alphabetic(ch) { alpha=true }
         }
-        if !alpha || q.len()<12 || q.len()>400 || q.contains("task-outcome:") || q.contains("tool_result") || q.contains("\"role\"") || q.contains("<tool") { continue }
+        if !alpha || chars<12 || chars>400 || q.contains("task-outcome:") || q.contains("tool_result") || q.contains("\"role\"") || q.contains("<tool") { continue }
         if credential(event.query) || event.query.len()>8192 { return "" }
         eligible.push(UsedObservation {query:event.query.trim(),mid:event.mid.clone(),stamp:event.stamp.clone(),normalized:q})
     }
@@ -42,7 +61,7 @@ fn freeze_used(path:str,min_cases:u64) -> str needs { SQLite,CueRegex,std.os.Lib
     if min_cases<1 || min_cases>240 || !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() { return "" }
     let .Some(s)=prepare_rank(path,6) else { return "" }
     defer release_rank(s)
-    if !exec_sql(s.db,"BEGIN") || scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")!=0 { return "" }
+    if !exec_sql(s.db,"BEGIN") { return "" }
     let data=used_jsonl(s.db)
     if data.is_empty() { return "" }
     let n=data.trim().split("\n").len()

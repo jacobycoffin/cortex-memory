@@ -369,7 +369,7 @@ fn provider_tools(writes: bool) -> str needs { std.sys.Env } {
         tools.push(r#",{"name":"memory_stage","description":"Submit one standalone technical statement for operator review. Does not approve or make it recallable.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}"#)
     }
     if writes && (std.sys.Env.var("CORTEX_BLOOD_RECEIPTS") ?? "") == "yes" {
-        tools.push(r#",{"name":"memory_feedback","description":"Grade one listed M: prefix. Omit outcome for natural negative feedback.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"outcome":{"enum":["used","ignored","helpful","wrong","irrelevant","retrieved"]}},"required":["query"]}}"#)
+        tools.push(r#",{"name":"memory_feedback","description":"Grade one listed M: prefix. Omit outcome for natural negative feedback.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"outcome":{"enum":["used","ignored","helpful","successful","confirmed","validated","wrong","irrelevant","retrieved"]}},"required":["query"]}}"#)
     }
     tools.push("]}")
     tools

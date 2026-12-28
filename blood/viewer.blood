@@ -85,7 +85,7 @@ priv fn historical(path:str,body:str) -> str needs { SQLite, CueRegex, std.os.Li
 @derive(std.Json)
 struct ReviewRequest { proposal_id: str, action: str, confirm: bool, preview: str }
 
-priv fn review_http(path: str, body: str, apply: bool) -> str needs { SQLite, CueRegex, std.os.Libc } {
+priv fn review_http(path: str, body: str, apply: bool) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } {
     let request = try { std.json.decode<ReviewRequest>(body)? } catch { std.json.Bad { .. } => return http_status("400 Bad Request") }
     let id = request.proposal_id
     let action = request.action
@@ -105,7 +105,7 @@ priv fn review_http(path: str, body: str, apply: bool) -> str needs { SQLite, Cu
     http_reply("200 OK","application/json","{\"preview\":\"$hash\",\"rows\":$rows}")
 }
 
-priv fn answer_http(mut writes:Vec<u64>,fd: i32, path: str, host: str, token: str, reviews: bool,file:str,mut attempts:Vec<u64>) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc } {
+priv fn answer_http(mut writes:Vec<u64>,fd: i32, path: str, host: str, token: str, reviews: bool,file:str,mut attempts:Vec<u64>) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } {
     let data = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(4096,0)
     let end: u64 = 0
@@ -242,7 +242,7 @@ priv fn answer_http(mut writes:Vec<u64>,fd: i32, path: str, host: str, token: st
     review_http(path,cut_text(text,end,text.len()),apply)
 }
 
-fn viewer(path: str, port: u64, token: str, reviews: bool,auth_file:str) needs { Loopback, SQLite, CueRegex, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+fn viewer(path: str, port: u64, token: str, reviews: bool,auth_file:str) needs { Loopback, SQLite, CueRegex, std.os.Libc, std.sys.Stdio, Ort, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let file=auth_file.clone()
     if token.is_empty() && file.is_empty() {
         let split=0u64

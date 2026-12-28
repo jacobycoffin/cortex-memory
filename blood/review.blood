@@ -1,5 +1,22 @@
 namespace cortex
 
+// Automatic post-commit vectors require both explicit operator model paths.
+// Never discover a model from HERMES_HOME for review writes.
+priv fn approval_model() -> Option<str> needs { std.sys.Env } {
+    let .Some(folder) = std.sys.Env.var_non_empty("CORTEX_BLOOD_MODEL") else { return .None }
+    let .Some(ort) = std.sys.Env.var_non_empty("CORTEX_ORT_LIB") else { return .None }
+    if !folder.starts_with("/") || !ort.starts_with("/") { return .None }
+    .Some(folder)
+}
+
+// Best-effort post-commit embedding for the exact proposals approved by this
+// review call. Wire it only after a successful COMMIT, ignore its result, and
+// never include it in review output. Failures leave committed approvals intact.
+fn approval_vectors(path:str, proposals:Vec<str>) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let .Some(folder)=approval_model() else { return "" }
+    fill_approved_vectors(path,folder,proposals)
+}
+
 // Only explicit operator decisions. No agent-controlled grants or implicit approvals.
 fn proposal_key(hash: str) -> str needs { SQLite } {
     candidate_key(hash,"semantic")
@@ -43,6 +60,14 @@ fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, C
     let local = "proposal_id=?1 AND json_extract(candidate_json,'$$.blood_local')=1 AND quarantine_reason IS NULL AND source_type='conversation' AND kind='semantic' AND context_mode='standalone'"
     let captured=uid.starts_with("cap-") && select_rows(db,"SELECT candidate_json->>'blood_capture'=1 FROM memory_creation_proposals WHERE proposal_id=?1",uid,true)=="[1]"
     if captured { local="proposal_id=?1 AND candidate_json->>'blood_capture'=1 AND quarantine_reason IS NULL AND source_type='conversation' AND context_mode='standalone'" }
+    let builtin=select_rows(db,"SELECT source_type='builtin_memory' FROM memory_creation_proposals WHERE proposal_id=?1",uid,true)=="[1]"
+    if builtin {
+        // The generic writer and client APIs cannot approve built-in proposals.
+        // Undo below requires an unreversed operator decision for this version.
+        if value!="undo" && op!="operator-review" { return false }
+        let envelope=builtin_candidate("kind")
+        local="proposal_id=?1 AND source_type='builtin_memory' AND source_category='AGENT_PROPOSED' AND source_ref IS NULL AND kind IN ('semantic','preference') AND context_mode='standalone' AND quarantine_reason IS NULL AND redacted=0 AND storage_policy='review_required' AND candidate_json=$envelope"
+    }
     if value == "undo" {
         let reviewed = "$local AND status IN ('remembered','rejected') AND actor='blood-operator' AND review_id IN (SELECT review_id FROM operator_review_decisions WHERE reversed_at IS NULL AND item_key='creation:'||?1 AND src_id IS memory_creation_proposals.result_memory_id AND action=memory_creation_proposals.decision_action)"
         let rows = select_rows(db,"SELECT json_quote(coalesce(result_memory_id,'')) FROM memory_creation_proposals WHERE $reviewed",uid,true)
@@ -50,7 +75,8 @@ fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, C
         if ids.len() != 1 { return false }
         if !ids[0].is_empty() {
             let fence = if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'") == 0 { "" } else { " AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)" }
-            let allowed = "id=(SELECT result_memory_id FROM memory_creation_proposals WHERE $reviewed AND candidate_hash=memories.content_hash) AND approval_state='operator_approved' AND source_type='blood_local' AND pinned=0 AND state='active'$fence"
+            let origin=if builtin { "builtin_memory" } else { "blood_local" }
+            let allowed = "id=(SELECT result_memory_id FROM memory_creation_proposals WHERE $reviewed AND candidate_hash=memories.content_hash) AND approval_state='operator_approved' AND source_type='$origin' AND pinned=0 AND state='active'$fence"
             if !write_step(db,"UPDATE memories SET state='archived',updated_at=$now WHERE $allowed",uid) || scalar(db,"SELECT changes()") != 1 || !version_tx(db,ids[0],"creation review undone by blood-operator",false) { return false }
             if !write_step(db,"INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) VALUES(?1,'active','archived','creation review undone by blood-operator',$now)",ids[0]) { return false }
         }
@@ -65,18 +91,22 @@ fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, C
         if !captured_pending(db,uid,value=="promote") { return false }
         pending="$local AND status='pending'"
     }
+    if builtin {
+        pending="$local AND status='pending' AND review_started_at IS NULL AND result_memory_id IS NULL AND review_id IS NULL AND session_id IS NOT NULL"
+    }
     let result = "NULL"
     let state = "rejected"
     if value == "remember" || value=="promote" {
-        let rows = select_rows(db,"SELECT json_array(content,candidate_hash,proposal_key,${storage_uuid()}) FROM memory_creation_proposals WHERE $pending AND NOT EXISTS(SELECT 1 FROM memories WHERE content_hash=candidate_hash AND state IN ('active','cold'))",uid,true)
+        let rows = select_rows(db,"SELECT json_array(content,candidate_hash,proposal_key,${storage_uuid()},kind) FROM memory_creation_proposals WHERE $pending AND NOT EXISTS(SELECT 1 FROM memories WHERE content_hash=candidate_hash AND state IN ('active','cold'))",uid,true)
         let data = try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return false }
         if data.len() != 1 { return false }
         let text = data[0][0].clone()
         let id = data[0][3].clone()
-        if credential(text) || protected_class(text) != "technical" || stage_reason(text) != "pending" || body_hash(text,false) != data[0][1] || (!captured && proposal_key(data[0][1]) != data[0][2]) { return false }
+        let expected=if builtin { builtin_key(data[0][1],data[0][4]) } else { proposal_key(data[0][1]) }
+        if credential(text) || protected_class(text) != "technical" || stage_reason(text) != "pending" || body_hash(text,false) != data[0][1] || (!captured && expected != data[0][2]) { return false }
         let verdict = try { std.json.decode<DuplicateCheck>(preflight(db,text))? } catch { std.json.Bad { .. } => return false }
         if verdict.action != "insert" { return false }
-        if captured {
+        if captured || builtin {
             if !approve_capture(db,uid,id,text,value=="promote") { return false }
         } else if !change_tx(db,"remember",id,text,"technical") || !write_step(db,"UPDATE memories SET approval_state='operator_approved' WHERE id=?1",id) || scalar(db,"SELECT changes()") != 1 { return false }
         result = "'$id'"

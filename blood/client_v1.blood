@@ -37,7 +37,7 @@ priv fn client_queue(db:u64) -> str needs { SQLite,CueRegex } {
     out
 }
 
-fn client_v1(path:str,op:str,raw:str) -> str needs { SQLite,CueRegex,std.os.Libc,std.sys.Env } {
+fn client_v1(path:str,op:str,raw:str) -> str needs { SQLite, CueRegex, std.os.Libc, std.sys.Env, Ort, std.sys.Fs } {
     let standalone=std.sys.Env.var_bytes("CORTEX_BLOOD_CHANNEL").is_none()
     let writes=standalone && std.sys.Env.var("CORTEX_BLOOD_WRITES")==.Some("yes")
     let review=writes && std.sys.Env.var("CORTEX_BLOOD_REVIEW")==.Some("yes")
@@ -98,6 +98,7 @@ fn client_v1(path:str,op:str,raw:str) -> str needs { SQLite,CueRegex,std.os.Libc
         if !exec_sql(db,"BEGIN IMMEDIATE") { return unavailable }
         let decision=if action=="approve" { "remember" } else { action }
         if !proposal_tx(db,"review",id,decision) || !exec_sql(db,"COMMIT") { return unavailable }
+        if action=="approve" { let _=approval_vectors(path,[id.clone()]) }
         return client_ok("true")
     }
     if op=="stats" { return invalid }

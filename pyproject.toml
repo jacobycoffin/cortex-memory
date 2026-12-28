@@ -29,6 +29,8 @@ include-package-data = true
 [tool.setuptools.package-data]
 cortex = [
   "dashboard.html",
+  "phone.html",
+  "pulse.html",
   "dashboard.css",
   "dashboard.js",
   "favicon.svg",

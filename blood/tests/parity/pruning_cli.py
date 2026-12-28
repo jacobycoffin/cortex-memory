@@ -7,7 +7,7 @@ with fixture() as (s,db,c):
     cli=module('cli')
     ids=[add(s,f'The pavilion houses blue lens number {i} in a steel cabinet.') for i in range(6)]
     with c:
-        c.execute("update memories set created_at='2001-01-01', updated_at='2001-01-01', importance=0.1, confidence=0.3")
+        c.execute("update memories set approval_state='operator_approved',created_at='2001-01-01', updated_at='2001-01-01', importance=0.1, confidence=0.3")
     s.set_state(ids[1],'cold')
     with c:c.execute("update memories set updated_at='2001-01-01'")
     actions=['cool','archive','keep','quarantine','archive','archive']

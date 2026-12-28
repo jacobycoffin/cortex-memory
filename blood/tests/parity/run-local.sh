@@ -32,7 +32,7 @@ for t in test_*.py verify.py tokenizer_diff.py integration.py tests/parity/*.py;
     opts=("$t")
     case "$t" in
         tests/parity/viewer.py) opts+=(--browser) ;;
-        tests/parity/attention.py|tests/parity/bge.py|tests/parity/lab.py|tests/parity/model_rank.py|integration.py) export CORTEX_BLOOD_MODEL="$model" CORTEX_ORT_LIB="$ort" ;;
+        tests/parity/approval_embedding.py|tests/parity/attention.py|tests/parity/bge.py|tests/parity/lab.py|tests/parity/model_rank.py|integration.py) export CORTEX_BLOOD_MODEL="$model" CORTEX_ORT_LIB="$ort" ;;
         tokenizer_diff.py) export CORTEX_BLOOD_TOKENIZER="$model/tokenizer.json" ;;
     esac
     runner=(python3 -B)

@@ -9,12 +9,15 @@ fn prune_candidates(single:bool) -> str {
 // Both paths use the same arithmetic. Limit the scan before skipping pending
 // versions: the reference never backfills from the 5001st eligible row.
 priv fn prune_select(single:bool) -> str {
-    let sql = "WITH scanned AS (SELECT id,content_hash FROM memories WHERE "
-    if single { sql.push("id=?1 AND ") }
-    sql.push(r#"state IN ('active','cold') AND pinned=0 AND protected=0 AND stranded=0 AND quarantine_reason IS NULL AND kind NOT IN ('identity','preference','prospective') "#)
-    sql.push(r#"AND NOT (kind='schema' AND julianday('now')-julianday(created_at)<7) "#)
-    sql.push(r#"AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE memory_id=memories.id AND eligibility='primary' AND revoked_at IS NULL AND rs.status='active') "#)
-    sql.push("ORDER BY created_at,id LIMIT 5000), pool(uid) AS (SELECT id FROM scanned WHERE NOT EXISTS(SELECT 1 FROM guarded WHERE guarded.id=scanned.id) ")
+    let sql = "WITH scanned AS (SELECT m.id,m.content_hash FROM memories m WHERE "
+    if single { sql.push("m.id=?1 AND ") }
+    // Use the provider's stricter visibility fence before LIMIT so candidates,
+    // proposals and preview share the same non-disclosing eligibility.
+    sql.push("${provider_fence()} ")
+    sql.push(r#"AND m.state IN ('active','cold') AND m.pinned=0 AND m.protected=0 AND m.stranded=0 AND m.quarantine_reason IS NULL AND m.kind NOT IN ('identity','preference','prospective') "#)
+    sql.push(r#"AND NOT (m.kind='schema' AND julianday('now')-julianday(m.created_at)<7) "#)
+    sql.push(r#"AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.eligibility='primary' AND rm.revoked_at IS NULL AND rs.status='active') "#)
+    sql.push("ORDER BY m.created_at,m.id LIMIT 5000), pool(uid) AS (SELECT id FROM scanned WHERE NOT EXISTS(SELECT 1 FROM guarded WHERE guarded.id=scanned.id) ")
     sql.push(r#"AND NOT EXISTS(SELECT 1 FROM adaptive_pruning_decisions WHERE memory_id=scanned.id AND memory_hash=scanned.content_hash AND status IN ('proposed','applied','kept'))), "#)
     sql.push(experience_cte())
     sql.push(retention_inputs())

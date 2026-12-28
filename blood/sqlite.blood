@@ -20,6 +20,7 @@ extern service SQLite {
     fn notes(path: [u8], mut out: [u8]) -> i32 = "cortex_notes";
     fn bind(stmt: u64, value: [u8]) -> i32 = "cortex_bind";
     fn size(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes";
+    fn bind_vector(stmt:u64, v:[f32]) -> i32 = "cortex_bind_vector";
     fn vector(stmt:u64, mut out:[f32]) -> i32 = "cortex_vector";
     fn copy(stmt: u64, mut out: [u8]) -> i32 = "cortex_copy";
     fn open(@ptr path: [u8], @ptr mut db: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";

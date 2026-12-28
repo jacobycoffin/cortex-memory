@@ -13,7 +13,7 @@ import threading
 import time
 
 from lifecycle import fixture, module, subprocess, json
-from reader import ROOT
+from reader import ROOT, add
 
 BLOOD = [ROOT / 'cortex-bin', '--rust-service']
 RUST = ROOT / '.blood/rust-target/debug'
@@ -114,7 +114,7 @@ class Upstream(BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
-with fixture() as (_, db, c):
+with fixture() as (store, db, c):
     home = db.parent
     assets = home / 'assets'
     assets.mkdir()
@@ -258,5 +258,79 @@ with fixture() as (_, db, c):
             pair('/api/pulse', 401, headers=cookie)
             for i in range(9):
                 pair('/api/auth/login', 429 if i == 8 else 401, method='POST', headers=verified, body='{}')
+            pair('/api/auth/login', 429, method='POST', headers={**verified, 'X-Forwarded-For':'192.0.2.1'}, body='{}')
+    for cmd in (RS, BLOOD):
+        with daemon(cmd, CORTEX_DASHBOARD_TRUSTED_PROXIES='127.0.0.1') as port:
+            def failed_login(client, **extra):
+                headers = {**verified, 'X-Forwarded-For':client, **extra}
+                return request(port, '/api/auth/login', method='POST', headers=headers, body='{}')[0]
+            for _ in range(8):
+                assert failed_login('192.0.2.1') == 401
+            assert failed_login('192.0.2.1, 192.0.2.2') == 429
+            assert failed_login('192.0.2.2') == 401
+            assert failed_login('192.0.2.2', **{'CF-Connecting-IP':'192.0.2.1'}) == 429
     assert before == c.serialize()
     print('PASS assets, signed sessions, Basic, login/logout, rotation, throttle, proxy, timeout, recovery')
+
+    # Native cookie-authenticated read-only snapshot and memory data without
+    # an explicit Python upstream. Only synthetic records and disposable auth.
+    first = add(store, 'The harbor chart marks a brass compass.')
+    second = add(store, 'The archive stores a violet map.')
+    assert store.add_edge(first, second, 'related', evidence_type='manual', explanation='fixture')
+    with c:
+        c.execute("UPDATE memories SET approval_state='operator_approved'")
+    native_auth_path = home / 'native-auth.json'
+    native_password = secrets.token_urlsafe(28)
+    native_auth = module('dashboard_auth').DashboardAuth(native_auth_path)
+    native_auth.ensure('viewer', native_password, must_change=False)
+    native_cookie = {'Cookie': 'cortex_session=' + native_auth.issue_session()}
+    native_basic = {'Authorization': 'Basic ' + base64.b64encode(('viewer:' + native_password).encode()).decode()}
+    local.pop('CORTEX_PYTHON_UPSTREAM', None)
+    native_env = {}
+    native_env.update(CORTEX_DB=str(db), CORTEX_DASHBOARD_AUTH_FILE=str(native_auth_path),
+                      CORTEX_DASHBOARD_ALLOWED_HOSTS='localhost,127.0.0.1')
+    native_before = c.serialize()
+    with daemon(BLOOD, **native_env) as port:
+        assert request(port, '/api/snapshot')[0] == 401
+        assert request(port, '/api/memory?id=' + first)[0] == 401
+        assert request(port, '/api/snapshot', headers={'Cookie': 'cortex_session=invalid'})[0] == 401
+        for headers in (native_cookie, native_basic):
+            snap = request(port, '/api/snapshot', headers=headers)
+            assert snap[0] == 200 and not snap[1]['review_writes_enabled']
+            assert {row['id'] for row in snap[1]['memories']} == {first, second}
+            assert len(snap[1]['edges']) == 1
+            detail = request(port, '/api/memory?id=' + first, headers=headers)
+            assert detail[0] == 200 and detail[1] == store.explain(first)
+        assert request(port, '/api/memory?id=absent', headers=native_cookie)[0] == 404
+        assert request(port, '/api/memory', headers=native_cookie)[0] == 404
+        assert request(port, '/api/memory?id=' + first, 'POST', headers=native_cookie)[0] == 503
+        assert c.serialize() == native_before
+        with c:
+            c.execute("UPDATE memories SET scope_json=? WHERE id=?", (json.dumps({'channel': 'amber'}), first))
+        scoped_before = c.serialize()
+        projected = request(port, '/api/snapshot', headers=native_cookie)
+        assert projected[0] == 200
+        assert {row['id'] for row in projected[1]['memories']} == {second}
+        assert projected[1]['edges'] == [] and first not in json.dumps(projected[1])
+        assert 'compass' not in json.dumps(projected[1])
+        assert request(port, '/api/memory?id=' + first, headers=native_cookie)[0] == 403
+        assert c.serialize() == scoped_before
+        with c:
+            c.execute("UPDATE memories SET scope_json='{}' WHERE id=?", (first,))
+            c.execute("INSERT INTO meta(key,value) VALUES('blood_privacy_pause','1')")
+        paused_before = c.serialize()
+        paused = request(port, '/api/snapshot', headers=native_cookie)
+        assert paused[0] == 200 and paused[1]['stats'] == {'memories': 0, 'edges': 0}
+        assert request(port, '/api/memory?id=' + first, headers=native_cookie)[0] == 403
+        assert c.serialize() == paused_before
+        with c:
+            c.execute("DELETE FROM meta WHERE key='blood_privacy_pause'")
+        assert request(port, '/api/snapshot', headers=native_cookie)[1]['stats']['memories'] == 2
+    missing = home / 'native-missing.db'
+    assert not missing.exists()
+    no_db_env = dict(native_env, CORTEX_DB=str(missing))
+    with daemon(BLOOD, **no_db_env) as port:
+        assert request(port, '/api/snapshot', headers=native_cookie)[0] == 503
+        assert request(port, '/api/memory?id=' + first, headers=native_cookie)[0] == 503
+        assert not missing.exists()
+    print('PASS native cookie snapshot, memory detail, visibility, privacy and missing store')

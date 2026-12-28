@@ -4,7 +4,7 @@ from lifecycle import fixture, call, add, ROOT, subprocess, json
 with fixture() as (s, db, c):
     a, b, d = [add(s, f'The pavilion houses blue lens number {i} in a steel cabinet.') for i in range(3)]
     with c:
-        c.execute("update memories set created_at='2001-01-01', updated_at='2001-01-01', importance=.1, confidence=.3")
+        c.execute("update memories set approval_state='operator_approved',created_at='2001-01-01', updated_at='2001-01-01', importance=.1, confidence=.3")
         c.executemany("insert into edges values(?,?,'related',.3,1,'2000','2001')", [(a,b),(d,a)])
     def public(op, uid, fail=False):
         r = subprocess.run([ROOT/'cortex-bin','--db',db,op+'-pruning',uid],capture_output=True,

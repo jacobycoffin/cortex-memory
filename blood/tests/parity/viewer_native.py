@@ -23,7 +23,10 @@ with tempfile.TemporaryDirectory() as home:
                             stdout=-1,text=True,env=env)
     try:
         assert server.stdout.readline().strip()==f'http://127.0.0.1:{port}/'
-        subprocess.run([smoke],input=f'{port}\n{token}\n',text=True,env={'HOME':home,'PATH':''},timeout=20,check=True)
+        result=subprocess.run([smoke],input=f'{port}\n{token}\n',text=True,env={'HOME':home,'PATH':''},
+                              timeout=20,check=True,capture_output=True)
+        assert result.stdout.strip()=='PASS native client setup validation, authentication, service health, status, correction, explanation, pause and resume', result.stdout
+        assert token not in result.stdout+result.stderr
     finally:
         server.terminate()
         server.wait(timeout=5)

@@ -50,9 +50,9 @@ fn base_fence() -> str { applicability(false) }
 fn applicability(dated:bool) -> str {
     let sql = "${privacy_source()} AND m.record_role IN ('canonical','claim') AND m.context_mode='standalone' AND json(m.preconditions_json)='{}' AND json(m.applicable_systems_json)='[]' AND json(m.applicable_versions_json)='[]' "
     if dated {
-        sql.push("AND ((m.valid_from IS NOT NULL AND m.valid_to IS NOT NULL) OR NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id)) ")
+        sql.push("AND ((m.valid_from IS NOT NULL AND m.valid_to IS NOT NULL) OR m.id NOT IN (SELECT supersedes_id FROM memories WHERE supersedes_id IS NOT NULL)) ")
     } else {
-        sql.push("AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now')) AND (m.valid_to IS NULL OR julianday(m.valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id) AND NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id) ")
+        sql.push("AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now')) AND (m.valid_to IS NULL OR julianday(m.valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id) AND m.id NOT IN (SELECT supersedes_id FROM memories WHERE supersedes_id IS NOT NULL) ")
     }
     sql.push("AND EXISTS(SELECT 1 FROM memory_recall_memberships r JOIN memory_recall_sets s USING(recall_set_id) WHERE r.memory_id=m.id AND r.eligibility='primary' AND r.revoked_at IS NULL AND s.status='active')")
     sql

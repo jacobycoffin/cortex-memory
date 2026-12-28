@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for uid in (a,b):
             con.execute("insert into usage_records(usage_id,task_id,session_id,memory_id,used,outcome,attribution,created_at) values(?,?,?,?,1,'helpful',.6,'2020-01-01')",(str(i)+uid,str(i),str(i%2),uid))
     con.execute("insert into episodes(session_id,user_content,assistant_content,created_at,content_hash) values('episode','Which fern needs shade outdoors?','The fern.','2020-01-01','fern')")
-    con.execute("insert into edges values(?,?,'related',.2,1,'2001-01-01','2001-01-01')",(a,c))
+    con.execute("insert into edges values(?,?,'related',.4,1,'2001-01-01','2001-01-01')",(a,c))
     con.commit();con.backup(native._conn)
     def pair(*args,undo=None):
         stream=io.StringIO()
@@ -38,6 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert want==got,(want,got)
         for sql in ('select id,state from memories order by id','select src_id,dst_id,witness_key,score from sleep_association_evidence order by witness_key',
                     'select kind,status,evidence_count,rationale from sleep_proposals order by kind,status',
+                    'select source_signature,status from summary_candidates order by source_signature',
                     'select src_id,dst_id,relation,round(weight,6),evidence_count from edges order by src_id'):
             assert list(map(tuple,con.execute(sql)))==list(map(tuple,native._conn.execute(sql))),sql
         return ids
@@ -53,6 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     run=pair('sleep','--mode=shadow','--apply','--max-episodes=1','--min-association-witnesses=4','--replay-threshold=1.0',
              '--decay-after-days=30000','--cold-after-days=30000','--archive-after-days=30000','--min-episode-age-hours=36',
              '--reflection-token-budget=100','--reflection-endpoint=','--reflection-api-key-env=UNSET','--reflection-model=local')
+    assert native._conn.execute('select count(*) from summary_candidates').fetchone()[0] > 0
     for conn,key in zip((con,native._conn),run):
         row=conn.execute('select mode,episodes_scanned,association_proposals,edge_decay_proposals,lifecycle_candidates,reflection_token_budget,round((julianday(started_at)-julianday(cutoff_at))*24) from sleep_runs where run_id=?',(key,)).fetchone()
         assert tuple(row)==('shadow',1,0,0,0,100,36),tuple(row)
@@ -62,7 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert native._conn.execute('select count(*) from edges').fetchone()[0]==2
     assert native._conn.execute('select count(*) from sleep_state_changes').fetchone()[0]==1
     for conn in (con,native._conn):
-        conn.execute("update edges set weight=.4 where relation='related'");conn.commit()
+        conn.execute("update edges set weight=.6 where relation='related'");conn.commit()
     pair(undo=ids);pair(undo=ids)
     assert native._conn.execute("select status from sleep_runs where run_id=?",(ids[1],)).fetchone()[0]=='revert_partial'
     store.close();native.close()

@@ -29,6 +29,8 @@ Other options:
   --no-claude-md    Claude Code: do not add the Cortex block to ~/.claude/CLAUDE.md
   --no-model        skip the local embedding model (lexical recall only)
   --no-verify       skip the post-install verification
+  --blood [args...] opt-in Blood Hermes plugin management (dispatches to
+                    scripts/install_blood_hermes.sh; no normal setup/activation)
 Environment:
   CORTEX_HOME       Claude Code data dir (default ~/.cortex)
   HERMES_HOME       Hermes home (default ~/.hermes)
@@ -50,6 +52,13 @@ while [[ $# -gt 0 ]]; do
     --no-claude-md) WITH_CLAUDE_MD=0; shift ;;
     --no-model) WITH_MODEL=0; shift ;;
     --no-verify) WITH_VERIFY=0; shift ;;
+    --blood)
+      shift
+      exec bash "$REPO_DIR/scripts/install_blood_hermes.sh" "$@" ;;
+    --blood=*)
+      blood_action="${1#*=}"
+      shift
+      exec bash "$REPO_DIR/scripts/install_blood_hermes.sh" "$blood_action" "$@" ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac

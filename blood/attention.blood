@@ -155,12 +155,29 @@ fn attention_usage(db:u64,mut pool:Vec<Scored>,threshold:f64) -> bool needs { SQ
     for row in pool { ids.push(row.hit.id.clone()) }
     let raw=select_rows(db,"SELECT json_object('id',memory_id,'score',min(0.09,0.03*ln(1.0+count(*)))) FROM access_log WHERE event='used' AND memory_id IN (SELECT value FROM json_each(?1)) GROUP BY memory_id",std.json.encode(ids),true)
     let boosts=try { std.json.decode<Vec<GraphWeight>>(raw)? } catch { std.json.Bad { .. } => return false }
+    // This opt-in ranking profile only reorders admitted candidates.
+    // Keep the standard threshold decision and all visibility exclusions.
+    let personal=scalar(db,"SELECT count(*) FROM meta WHERE key='blood_recall_profile' AND value='personal-v1'")==1
+    let costs:Vec<f64>=[]
+    if personal {
+        let tokens:Vec<u64>=[]
+        for row in pool { tokens.push(row.hit.cost) }
+        let raw_costs=select_rows(db,"SELECT min(0.24,0.06*ln(max(1.0,value/18.0))) FROM json_each(?1) ORDER BY key",std.json.encode(tokens),true)
+        costs=try { std.json.decode<Vec<f64>>(raw_costs)? } catch { std.json.Bad { .. } => return false }
+        if costs.len()!=pool.len() { return false }
+    }
     for i in 0..pool.len() {
+        let repeat=0.0
         for boost in boosts {
             if pool[i].hit.id!=boost.id { continue }
             pool[i].hit.score+=boost.score
+            repeat=boost.score
             if pool[i].rejection==4 && pool[i].hit.score>=threshold { pool[i].rejection=0 }
             break
+        }
+        if personal && pool[i].rejection==0 {
+            let delta=0.20*pool[i].direct+repeat*(0.10/0.03)-costs[i]
+            pool[i].hit.score=maximum(0.001,pool[i].hit.score+delta)
         }
     }
     true
