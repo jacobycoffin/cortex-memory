@@ -36,7 +36,16 @@ from user text. Pass one complete JSON object per line, at most 8192 bytes.
   task takes the smaller of the operator ceilings and task allocation. Auto
   uses the existing scored task classifier. Selection accepts diverse,
   confidence (0.85 score ratio) and density (0.35 score-per-token ratio).
+  Diverse also limits each vault path to two slots, folds section anchors,
+  and skips whitespace-token Jaccard matches at 0.85 or higher. It continues
+  selecting eligible alternatives under the same budget. Unlike Python's
+  post-selection replacement, every replacement goes through the original
+  eligibility, similarity and token gates.
   Costs estimate memory tokens before final rendering. A zero cap returns no picks.
+- Optional request field `"rerank":true` adds up to 0.05 using min-max
+  normalized BM25 within the top 50 scored candidates before negative cues
+  and usage boosts. Off by default. ASCII tokenization retains repetitions.
+  The flag participates in the cache key and does not change the encoder.
 - Depth 0, 1 or 2 controls graph traversal. Weight 0 disables vector retrieval.
   A positive weight up to 100 requires an explicit absolute
   `CORTEX_BLOOD_MODEL` directory and trusted local `CORTEX_ORT_LIB`.
@@ -75,6 +84,19 @@ from user text. Pass one complete JSON object per line, at most 8192 bytes.
   Consume stderr concurrently. The dashboard owner must wire the event stream.
   No reinforcement, outcome or task-learning side effects.
 
+## Recorded paths
+
+For read-only local diagnostics use
+`cortex-bin --read-db /absolute/private.db attention-path '["left","right"]'`.
+The result is the shortest recorded chain of IDs with both endpoints included.
+A path describes adjacency, with no inference about the direction of support.
+This separate operator surface is global-only, current-only and technical-only.
+It searches breadth-first for at most six hops, breaks ties by parent order
+then ID, and rejects oversized searches above 4096 candidate nodes in a
+frontier or at 20000 visited nodes. No reachable authorized chain returns
+an empty array. A refused request exits nonzero. The trace stream never
+carries this ID list. Do not forward it to the dashboard.
+
 ## Evidence and boundaries
 
 The 46 paths with audit column 2 equal to retrieval have no source delta from
@@ -104,6 +126,8 @@ with open("/tmp/cortex-blood-port-build.lock", "a") as lock:
 locked_retrieval blood build --release -o cortex-bin
 locked_retrieval "$py" -B tests/parity/attention.py
 CORTEX_SRC="$(cd .. && pwd)" locked_retrieval "$py" -B tests/parity/attention.py
+# macOS SQLite NOFOLLOW rejects /var symlink components in legacy tests.
+export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
 for script in model_rank reader history_rank graph; do
   locked_retrieval "$py" -B "tests/parity/$script.py"
 done
@@ -114,20 +138,20 @@ Remaining gaps by audit family
 - Ranking uses the existing lexical and feature approximations. Exact Unicode
   and phrase behavior, learned policy weights, fully adaptive context feedback,
   combined history caps, conflict and stability policies, automatic serial
-  position, optional rerankers, neighborhood parity, duplicate replacement,
+  position, Unicode reranking, neighborhood parity, exact spare replacement,
   post-render spend reconciliation and session rewrite integration remain open.
 - Existing entity, anchoring, as-of, constraint and context-tag tools retain
   their earlier limits. No new alias writes, version reconstruction, inferred
   permissions, polarity backfill or cross-project traversal.
 - The graph walk supports multiple ranked seeds and near-miss pair suppression.
-  General path queries, cluster expansion, co-retrieval evidence writes,
+  Free-text path resolution, path evidence and hub summaries, cluster expansion, co-retrieval evidence writes,
   degree overflow and near-miss proposal tooling remain separate gaps.
 - The worker is a single cancellable local process. No multi-client scheduler,
   durable queue, stale fallback, automatic background startup, latency report
   reconciliation, installer, dashboard server or Hermes/MCP switch. No tests
   against a live profile. Existing Python code and undo paths are unchanged.
 
-## Recorded Mac run
+## Recorded Mac run at bc89133
 
 Blood 0.0.19 release, pinned SQLite archive and quantized BGE-small-en-v1.5.
 With each oracle, 80/80 ordered lists matched, including per-row token cost and
@@ -156,3 +180,29 @@ hint replacement and deduplication, expiry with no write, completion, revocation
 loss of approval, exact scope and composite rejection, date validation, task
 limits, selectors, greetings, one-turn preference suppression, timeout recovery
 and a second unscoped process. Only the ordered comparison above is differential.
+
+## Follow-up build with path lookup, diversity and reranking
+
+The same commands passed against d084c8c and the Python source at bc89133.
+The latter was verified identical to origin/main eb94fb5 outside blood/.
+Each arm again matched 80/80 ordered results plus three optional BM25
+comparisons. Path nodes matched the Python finder forward, reverse and at
+zero hops. A scope change hid both the bridge and its zero-hop lookup.
+Additional tests covered vault sections, distinct sources and small budgets.
+
+| Weight, floor, depth | Pinned Python | Blood in pinned run | Main Python | Blood in main run |
+|---|---:|---:|---:|---:|
+| 0, 0.60, 0 | 930.78 / 1.28 | 43.60 / 6.82 | 390.18 / 0.65 | 19.98 / 3.73 |
+| 0, 0.60, 1 | 682.56 / 1.01 | 21.63 / 8.56 | 437.10 / 1.14 | 29.13 / 12.13 |
+| 0.25, 0.60, 1 | 774.90 / 5.10 | 447.70 / 12.04 | 2169.04 / 11.34 | 425.62 / 23.97 |
+| 10, 0.45, 1 | 566.02 / 4.83 | 162.50 / 11.40 | 563.58 / 4.50 | 163.38 / 11.26 |
+| 2, 0.75, 0 | 594.04 / 3.99 | 176.59 / 6.85 | 577.19 / 6.04 | 185.89 / 7.52 |
+
+Cache-hit medians were 0.242 and 0.220 ms. Startup varied substantially
+across runs. All four focused legacy scripts passed. An earlier model_rank
+run failed on the default /var temp path. Repeating with the physical
+/private/var directory fixed that without relaxing SQLite NOFOLLOW.
+The initial reranker test assumed the top score must rise on every query.
+That assumption failed even though all compared scores agreed. It now
+checks for a nonzero change across the fixture and compares every returned
+score and ID against the oracle.

@@ -6,7 +6,7 @@ namespace cortex
 struct Attention {
     query:str, as_of:str, task:str, selection:str, limit:u64, budget:u64,
     weight:f64, floor:f64, neighbors:u64, depth:u64, threshold:f64,
-    skip:bool, suppress_preferences:bool
+    skip:bool, suppress_preferences:bool, rerank:bool=false
 }
 
 fn allocation(task:str) -> Vec<u64> {

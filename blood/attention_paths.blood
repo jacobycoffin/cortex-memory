@@ -1,0 +1,60 @@
+namespace cortex
+
+// Undirected recorded connectivity, not a claim of causal support. Every
+// endpoint, including the zero-hop case, must pass the content and scope gates.
+@derive(std.Json)
+struct PathNode { id:str, body:str, parent:u64 }
+
+fn path_visible(node:PathNode) -> bool needs { CueRegex } {
+    node.id.len()<=128 && safe_field(node.id) && node.body.len()<=8192 &&
+    !refused_write("",node.id,node.body) && protected_class(node.body)=="technical"
+}
+
+fn attention_path(path:str,arg:str) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    let ids=try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if ids.len()!=2 { return "" }
+    for id in ids { if !safe_field(id) || id.len()>128 || credential(id) { return "" } }
+    let db=surface_open(path,false)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let gate=provider_fence()
+    let root=select_rows(db,"SELECT json_object('id',m.id,'body',m.content,'parent',0) FROM memories m WHERE m.id=?1 AND $gate",ids[0],true)
+    let starts=try { std.json.decode<Vec<PathNode>>(root)? } catch { std.json.Bad { .. } => return "" }
+    if starts.len()!=1 || !path_visible(starts[0]) { return "[]" }
+    let frontier:Vec<str>=[ids[0].clone()]
+    let trails:Vec<Vec<str>>=[frontier.clone()]
+    if ids[0]==ids[1] { return std.json.encode(frontier) }
+    let seen:Map<str,bool>=Map.new()
+    seen.insert(ids[0].clone(),true)
+    let count=1u64
+    let sql=r#"WITH f AS (SELECT key pos,value uid FROM json_each(?1)),
+        adjacent AS (SELECT pos,dst_id mid FROM f JOIN edges ON src_id=uid UNION ALL
+                     SELECT pos,src_id FROM f JOIN edges ON dst_id=uid)
+        SELECT json_object('id',m.id,'body',m.content,'parent',min(pos))
+        FROM adjacent JOIN memories m ON m.id=mid WHERE "#
+    sql.push("$gate GROUP BY m.id ORDER BY min(pos),m.id LIMIT 4097")
+    for depth in 0..6 {
+        let raw=select_rows(db,sql,std.json.encode(frontier),true)
+        let next=try { std.json.decode<Vec<PathNode>>(raw)? } catch { std.json.Bad { .. } => return "" }
+        if next.len()>4096 { return "" }
+        let children:Vec<str>=[]
+        let paths:Vec<Vec<str>>=[]
+        for node in next {
+            if node.parent>=trails.len() { return "" }
+            if (seen.get(node.id) ?? false) || !path_visible(node) { continue }
+            let trail=trails[node.parent].clone()
+            trail.push(node.id.clone())
+            if node.id==ids[1] { return std.json.encode(trail) }
+            count+=1
+            if count>=20000 { return "" }
+            seen.insert(node.id.clone(),true)
+            children.push(node.id.clone())
+            paths.push(trail)
+        }
+        if children.is_empty() { break }
+        frontier=children
+        trails=paths
+    }
+    "[]"
+}

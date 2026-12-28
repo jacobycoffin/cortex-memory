@@ -50,6 +50,7 @@ def reference(db):
         engine = Retriever(store, semantic_weight=r["weight"], semantic_pool=r["neighbors"],
                            semantic_floor=r["floor"])
         engine.density_budget_enabled = False
+        engine.rerank_enabled = r.get("rerank", False)
         hits = engine.search(r["query"], limit=r["limit"], token_budget=r["budget"],
                              graph_depth=r["depth"], threshold=r["threshold"])
         print(json.dumps(dict(rows=[dict(id=h.memory["id"], score=h.score, cost=h.estimated_tokens)
@@ -108,6 +109,48 @@ def compare(store, db, env, add):
                 assert x["cost"] == y["cost"], (x["cost"], y["cost"])
 
 
+def reranking(store, db, env, add):
+    add("Piston piston piston coupling.")
+    add("A ceramic coupling with a piston and a large copper bearing.")
+    add("Piston socket adapter.")
+    add("Coupling bearing.")
+    store._conn.commit()
+    ref = Stream([sys.executable, "-B", __file__, db], env)
+    native = Stream([BINARY, "--attention", db], env)
+    try:
+        changed = 0
+        for query in ("piston coupling", "coupling bearing", "piston piston"):
+            base = native.call(query, depth=0)
+            expected = ref.call(query, depth=0, rerank=True)
+            actual = native.call(query, depth=0, rerank=True)
+            assert actual["state"] == "fresh" and len(actual["rows"]) >= 2
+            assert ids(actual) == ids(expected)
+            assert all(abs(a["score"]-b["score"]) < 1e-5
+                       for a, b in zip(actual["rows"], expected["rows"]))
+            before = {h["id"]: h["score"] for h in base["rows"]}
+            changed += sum(h["score"] - before[h["id"]] > .001 for h in actual["rows"] if h["id"] in before)
+        assert changed > 0
+    finally:
+        ref.close()
+        native.close()
+
+
+def diversity(store, db, env, add):
+    grouped = [add(f"Galvanometer {part}", source_ref=f"Vault/Devices.md#{i}")
+               for i, part in enumerate(("sensing coil assembly", "voltage scale indicator",
+                                          "magnetic needle bearings"))]
+    independent = add("Galvanometer brass chassis", source_ref="Vault/Cases.md")
+    store._conn.commit()
+    stream = Stream([BINARY, "--attention", db], env)
+    try:
+        rows = stream.call("galvanometer", depth=0)
+        assert len(set(grouped).intersection(ids(rows))) == 2
+        assert independent in ids(rows)
+        assert not ids(stream.call("galvanometer", depth=0, budget=5))
+    finally:
+        stream.close()
+
+
 def graph_and_trace(store, db, env, add):
     from _cortex_bench_src import near_miss
     c = store._conn
@@ -117,6 +160,16 @@ def graph_and_trace(store, db, env, add):
     for x, y in [(root, middle), (middle, leaf)]:
         assert store.add_edge(x, y, "related", evidence_type="manual")
     c.commit()
+    from _cortex_bench_src import path_finder
+
+    def chain(a, b):
+        result = subprocess.run([BINARY, "--read-db", db, "attention-path", json.dumps([a, b])],
+                                text=True, capture_output=True, env=env, check=True, timeout=10)
+        assert not result.stderr
+        return json.loads(result.stdout)
+
+    for a, b in [(root, leaf), (leaf, root), (root, root)]:
+        assert chain(a, b) == path_finder.find(store, a, b).nodes
     query = "quartz beacon"
     version = c.execute("PRAGMA data_version").fetchone()[0]
     p = subprocess.run([BINARY, "--attention", db], env=dict(env, CORTEX_BLOOD_TRACE="stderr"),
@@ -144,6 +197,7 @@ def graph_and_trace(store, db, env, add):
         with c:
             c.execute("UPDATE memories SET scope_json=? WHERE id=?", (json.dumps({"project":"other"}), middle))
         assert ids(stream.call(query, depth=2)) == [root]
+        assert chain(root, leaf) == chain(middle, middle) == []
         assert stream.call(query, "hint", ttl_ms=1)["state"] == "queued"
         time.sleep(.015)
         assert stream.call(query)["state"] == "fresh"
@@ -251,6 +305,8 @@ def main():
                                     approval_state="operator_approved", storage_policy="explicit", **kwargs)[0]
         try:
             compare(store, db, env, add)
+            reranking(store, db, env, add)
+            diversity(store, db, env, add)
             graph_and_trace(store, db, env, add)
             safety(store, db, env, add)
         finally:

@@ -93,7 +93,7 @@ struct Pick { id: str, score: f64, cost: u64 }
 struct Evidence { id: str, direct: f64 }
 @derive(std.Json)
 struct TraceScore { before:f64, id:str, reason:str, direct:f64, lexical:f64, phrase:f64, graph:f64, fusion:f64, lift:f64, score:f64 }
-struct Scored { before:f64, rejection:u64, lexical:f64, phrase:f64, graph:f64, fusion:f64, lift:f64, direct: f64, hit: Pick, kind: str, family: str, words: Vec<str>, used: bool, similarity: f64 }
+struct Scored { before:f64, rejection:u64, lexical:f64, phrase:f64, graph:f64, fusion:f64, lift:f64, direct: f64, hit: Pick, kind: str, family: str, words: Vec<str>, used: bool, similarity: f64, note:str="", literal:Vec<str>=[] }
 
 fn common(a: Vec<str>, b: Vec<str>) -> u64 {
     let n: u64 = 0
@@ -237,6 +237,7 @@ fn select_hits(mut pool: Vec<Scored>, limit: u64, budget: u64, monitor: bool) ->
     let evidence: Vec<Evidence> = []
     let kinds: Vec<str> = []
     let families: Vec<str> = []
+    let notes: Vec<str> = []
     let consumed: u64 = 0
     while result.len() < limit {
         let best = pool.len()
@@ -244,6 +245,11 @@ fn select_hits(mut pool: Vec<Scored>, limit: u64, budget: u64, monitor: bool) ->
         for i in 0..pool.len() {
             if pool[i].used || pool[i].rejection>=4 { continue }
             if pool[i].similarity >= 0.86 { pool[i].rejection=1; continue }
+            if !pool[i].note.is_empty() {
+                let copies=0u64
+                for note in notes { if note==pool[i].note { copies+=1 } }
+                if copies>=2 { pool[i].rejection=2; continue }
+            }
             if !pool[i].family.is_empty() {
                 let matches: u64 = 0
                 for f in families { if f == pool[i].family { matches += 1 } }
@@ -260,9 +266,12 @@ fn select_hits(mut pool: Vec<Scored>, limit: u64, budget: u64, monitor: bool) ->
         if monitor { evidence.push(Evidence {id:pool[best].hit.id.clone(),direct:pool[best].direct}) }
         kinds.push(pool[best].kind.clone())
         families.push(pool[best].family.clone())
+        if !pool[best].note.is_empty() { notes.push(pool[best].note.clone()) }
         consumed += pool[best].hit.cost
         for i in 0..pool.len() {
-            if pool[i].used || pool[i].words.is_empty() { continue }
+            if pool[i].used { continue }
+            if same_passage(pool[i].literal,pool[best].literal) { pool[i].similarity=1.0; continue }
+            if pool[i].words.is_empty() { continue }
             let n = common(pool[i].words,pool[best].words)
             let sim = n.to_f64()/(pool[i].words.len()+pool[best].words.len()-n).to_f64()
             if sim > pool[i].similarity { pool[i].similarity = sim }

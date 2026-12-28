@@ -158,6 +158,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     let path=sqlite_path(input_path)
     if !path.starts_with("/") || !safe_field(path) || arg.len() > 8192 { return "" }
     let .Some(size) = private_size(path)? else { return "" }
+    if op=="attention-path" { return attention_path(path,arg) }
     if op == "rank-context" { return contextual_rank(path,arg)? }
     if op=="lesson-drift" && arg.is_empty() { return lesson_drift(path)? }
     if op=="rank-seeds" {
@@ -642,8 +643,10 @@ fn fused_snapshot(s:RankSession,q:Vec<f32>,a:Attention,mcp:bool,brief:bool,limit
             if pool[i].hit.score>1.0 { pool[i].hit.score=1.0 }
         }
     }
+    if a.rerank && !attention_rerank(s.db,query,safe,mut pool,a.threshold) { return "" }
     apply_exclusions(mut pool,safe,query,a.threshold)
     if !s.fence.is_empty() && !attention_usage(s.db,mut pool,a.threshold) { return "" }
+    if !s.fence.is_empty() && a.selection=="diverse" && !attention_groups(s.db,mut pool,safe) { return "" }
     let picks=attention_hits(mut pool,a)
     if !s.fence.is_empty() {
         let filtered=attention_pairs(s.db,picks)
