@@ -1,0 +1,107 @@
+{
+ "reviewed": "2026-12-10",
+ "reviewer": "teknium",
+ "rule": "used means the answer rests on a fact from the memory, not that the topic matches",
+ "verdicts": [
+  {
+   "rid": 46645,
+   "used": false,
+   "why": "reply-length preference, answer is asking for a photo of a drive label"
+  },
+  {
+   "rid": 47006,
+   "used": false,
+   "why": "clothing preference, answer is a GPU spec comparison"
+  },
+  {
+   "rid": 47086,
+   "used": false,
+   "why": "qBittorrent max_ratio root cause, answer is a world-generation resume"
+  },
+  {
+   "rid": 47222,
+   "used": false,
+   "why": "reply-format remark, answer is a disk cleanup report"
+  },
+  {
+   "rid": 47416,
+   "used": false,
+   "why": "music-pipeline research note, answer is a PS5 payload install"
+  },
+  {
+   "rid": 47736,
+   "used": false,
+   "why": "architecture remark about decision loops, answer is small talk about fan noise"
+  },
+  {
+   "rid": 47796,
+   "used": false,
+   "why": "VPS environment facts, answer is a Tailscale exit-node plan"
+  },
+  {
+   "rid": 47915,
+   "used": false,
+   "why": "'sound like jarvis' preference, answer is a job-search profile correction"
+  },
+  {
+   "rid": 48049,
+   "used": false,
+   "why": "Apple Card balance snapshot, answer is a car dashboard strip"
+  },
+  {
+   "rid": 49524,
+   "used": false,
+   "why": "dashboard public_url decision, answer is a websocket/bootstrap diagnosis"
+  },
+  {
+   "rid": 50284,
+   "used": false,
+   "why": "WARDOGS hosting note, answer is a Cortex backlog status"
+  },
+  {
+   "rid": 52121,
+   "used": false,
+   "why": "reply-format contract, answer is a one-word 'online' ping with no content"
+  },
+  {
+   "rid": 52124,
+   "used": false,
+   "why": "cutover phase note, answer is a one-word 'online' ping with no content"
+  },
+  {
+   "rid": 52414,
+   "used": false,
+   "why": "Minecraft base-vision interview note, answer is a sleeve image mockup"
+  },
+  {
+   "rid": 52548,
+   "used": false,
+   "why": "perf-audit fix list, answer is a Slack-vs-alternative comparison"
+  },
+  {
+   "rid": 52732,
+   "used": false,
+   "why": "Minecraft grind-mill note, answer is a model-catalogue fix"
+  },
+  {
+   "rid": 53024,
+   "used": false,
+   "why": "Minecraft chat-colour note, answer is product-name shortlist"
+  },
+  {
+   "rid": 53221,
+   "used": false,
+   "why": "Project Zomboid server details, answer is an App Store SKU choice"
+  },
+  {
+   "rid": 53369,
+   "used": false,
+   "why": "PZ UDPPORT gotcha, answer is how to move a .p8 key"
+  },
+  {
+   "rid": 53885,
+   "used": false,
+   "why": "injected NPM proxy note, answer is about an App Store build"
+  }
+ ]
+}
