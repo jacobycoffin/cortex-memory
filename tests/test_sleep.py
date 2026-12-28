@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tests._bootstrap import ROOT  # noqa: F401  (loads the package as ``cortex``)
 
-from cortex.sleep import SleepConfig, run_sleep, undo_sleep
+from cortex.sleep import SleepConfig, expire_stale_proposals, run_sleep, undo_sleep
 from cortex.store import CortexStore
 
 
@@ -403,6 +403,102 @@ class CortexSleepTests(unittest.TestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["reflection_status"], "error")
         self.assertEqual(report["association_proposals"], 1)
+
+    def test_linked_pair_is_not_proposed_again(self) -> None:
+        """Item 239: a pair that already has an edge is not a new connection."""
+        first, second = self._memory_pair()
+        self._two_helpful_witnesses((first, second))
+        self.assertTrue(self.store.add_edge(first, second, "supports", weight=0.7))
+
+        report = run_sleep(self.store, SleepConfig(mode="shadow"))
+        self.assertEqual(report["association_proposals"], 0)
+        with self.store._lock:
+            count = self.store._conn.execute(
+                "SELECT COUNT(*) n FROM sleep_proposals"
+            ).fetchone()["n"]
+        self.assertEqual(count, 0)
+
+    def test_expire_stale_proposals_receipts_each_reason_and_can_be_undone(self) -> None:
+        """Item 239: stale rows leave the inbox with a receipt, never a delete."""
+        first, second = self._memory_pair()
+        self._two_helpful_witnesses((first, second))
+        report = run_sleep(self.store, SleepConfig(mode="shadow"))
+        with self.store._lock:
+            proposal_id = self.store._conn.execute(
+                "SELECT proposal_id FROM sleep_proposals WHERE run_id=?",
+                (report["run_id"],),
+            ).fetchone()["proposal_id"]
+        # The pair gains an edge after the proposal was recorded.
+        self.store.add_edge(first, second, "supports", weight=0.7)
+
+        result = expire_stale_proposals(self.store)
+        self.assertEqual(result["expired"], 1)
+        self.assertEqual(result["by_reason"]["already_linked"], 1)
+        with self.store._lock:
+            row = self.store._conn.execute(
+                "SELECT status FROM sleep_proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone()
+            receipt = self.store._conn.execute(
+                """SELECT * FROM operator_review_decisions
+                    WHERE proposal_id=? AND action='expire'""",
+                (proposal_id,),
+            ).fetchone()
+        self.assertEqual(row["status"], "expired")
+        self.assertEqual(receipt["reason_code"], "already_linked")
+        self.assertEqual(receipt["item_type"], "sleep_proposal")
+        # A second pass is a no-op: expiry is idempotent.
+        self.assertEqual(expire_stale_proposals(self.store)["expired"], 0)
+        # The receipt is the undo switch.
+        self.assertTrue(self.store.undo_review_decision(receipt["review_id"], actor="test"))
+        with self.store._lock:
+            restored = self.store._conn.execute(
+                "SELECT status FROM sleep_proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone()
+        self.assertEqual(restored["status"], "proposed")
+
+    def test_expire_stale_proposals_clears_inactive_and_old_rows(self) -> None:
+        first, second = self._memory_pair()
+        self._two_helpful_witnesses((first, second))
+        report = run_sleep(self.store, SleepConfig(mode="shadow"))
+        with self.store._lock:
+            proposal_id = self.store._conn.execute(
+                "SELECT proposal_id FROM sleep_proposals WHERE run_id=?",
+                (report["run_id"],),
+            ).fetchone()["proposal_id"]
+            self.store._conn.execute(
+                "UPDATE sleep_proposals SET created_at=? WHERE proposal_id=?",
+                ("2020-01-01T00:00:00.000+00:00", proposal_id),
+            )
+            self.store._conn.commit()
+
+        aged = expire_stale_proposals(self.store)
+        self.assertEqual(aged["by_reason"]["stale_undecided"], 1)
+
+        third, _ = self.store.add_memory(
+            "Restic snapshots are pruned only after a verified manifest is written.",
+            kind="procedure", source_category="TOOL_VERIFIED",
+        )
+        fourth, _ = self.store.add_memory(
+            "The manifest lists every snapshot path that the pruner may remove.",
+            kind="procedure", source_category="TOOL_VERIFIED",
+        )
+        self._two_helpful_witnesses((third, fourth))
+        second_report = run_sleep(self.store, SleepConfig(mode="shadow"))
+        self.assertEqual(second_report["association_proposals"], 1)
+        self.store.set_state(fourth, "archived", reason="test endpoint moved")
+
+        moved = expire_stale_proposals(self.store)
+        self.assertGreaterEqual(moved["by_reason"]["endpoint_inactive"], 1)
+        self.assertEqual(moved["by_reason"]["stale_undecided"], 0)
+        with self.store._lock:
+            statuses = {
+                row["kind"]: row["status"]
+                for row in self.store._conn.execute(
+                    "SELECT kind,status FROM sleep_proposals WHERE run_id=?",
+                    (second_report["run_id"],),
+                )
+            }
+        self.assertEqual(statuses.get("association"), "expired")
 
 
 if __name__ == "__main__":
