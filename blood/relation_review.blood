@@ -1,0 +1,60 @@
+namespace cortex
+
+// Never fuse memory bodies. Snapshot just the entity lists and aliases under
+// review, including the exact postimage for compare-and-restore.
+fn identity_review(db:u64,op:str,v:Vec<str>) -> str needs { SQLite } {
+    if op=="undo" && v.len()==1 {
+        if scalar(db,"SELECT count(*) FROM entity_merges,rq,json_each(memory_rows_json) WHERE merge_id=a AND value->>'id' NOT IN (SELECT id FROM visible_rel)")!=0 { return "" }
+        return undo_entity(db,v[0])
+    }
+    if !((op=="preview" && v.len()==2) || (op=="merge" && v.len()==4 && v[3].len()==64)) || entity_key(v[0])==entity_key(v[1]) { return "" }
+    if !exec_sql(db,r#"CREATE TEMP TABLE review_data AS SELECT x.kind<>y.kind kind_conflict,
+        x.summary<>'' AND y.summary<>'' AND x.summary<>y.summary summary_conflict,
+        json_array(x.canonical_name,x.kind,x.summary,y.canonical_name,y.kind,y.summary) nodes
+        FROM rq JOIN entity_nodes x ON x.entity_id=a JOIN entity_nodes y ON y.entity_id=b"#) ||
+        scalar(db,"SELECT count(*) FROM review_data")!=1 { return "" }
+    if op=="preview" { return entity_merge_tx(db,v[0],v[1],"","preview") }
+    entity_merge_tx(db,v[0],v[1],v[2],v[3])
+}
+
+// Narrow memory merge: keep the survivor verbatim and require the source to
+// occur in full. Refuse structural losses instead of inventing edge moves.
+fn memory_review(db:u64,op:str,v:Vec<str>) -> str needs { SQLite,CueRegex } {
+    if op=="unmerge" && v.len()==1 {
+        if !exec_sql(db,r#"INSERT INTO moves
+          SELECT m.id,m.state,h.source_state_before,'undo merge '||h.merge_id FROM memory_merges h,rq
+          JOIN memories m ON m.id=h.source_id JOIN visible_rel t ON t.id=h.target_id
+          JOIN memory_versions ver ON ver.memory_id=m.id AND ver.system_to IS NULL
+          WHERE h.merge_id=a AND h.undone_at IS NULL AND m.state='superseded' AND m.updated_at=h.created_at
+          AND ver.reason='merge '||h.merge_id AND m.content=h.source_before AND t.content=h.merged_content
+          AND h.source_state_before IN ('active','cold') AND m.pinned=0 AND m.protected=0
+          AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes')
+          AND NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id)"#) ||
+          scalar(db,"SELECT count(*) FROM moves")!=1 || !life_apply(db) ||
+          scalar(db,"SELECT count(*) FROM visible_rel JOIN moves USING(id)")!=1 { return "" }
+        return rel_change(db,"UPDATE memory_merges SET undone_at=stamp FROM rq WHERE merge_id=a AND undone_at IS NULL")
+    }
+    if !((op=="diff" && v.len()==2) || (op=="absorb" && v.len()==4)) { return "" }
+    if !exec_sql(db,r#"CREATE TEMP TABLE comparison AS SELECT a,b,t.content kept,s.content absorbed,t.state ts,s.state ss,t.updated_at tu,s.updated_at su,
+        instr(t.content,s.content)=0 OR length(trim(s.content))=0 text_loss,
+        t.entities_json<>s.entities_json OR t.kind<>s.kind OR
+        EXISTS(SELECT 1 FROM edges WHERE src_id=b OR dst_id=b) OR
+        EXISTS(SELECT 1 FROM memory_dependencies WHERE active=1 AND b IN (memory_id,evidence_id)) OR
+        EXISTS(SELECT 1 FROM memory_tool_links WHERE memory_id=b) OR EXISTS(SELECT 1 FROM topic_members WHERE memory_id=b) OR
+        EXISTS(SELECT recall_set_id FROM memory_recall_memberships WHERE memory_id=b AND revoked_at IS NULL
+          EXCEPT SELECT recall_set_id FROM memory_recall_memberships WHERE memory_id=a AND revoked_at IS NULL) structural_loss
+        FROM rq JOIN visible_rel t ON t.id=a JOIN visible_rel s ON s.id=b WHERE a<>b"#) { return "" }
+    let raw=rel_rows(db,"SELECT json_array(a,b,kept,absorbed,ts,ss,tu,su,text_loss,structural_loss) FROM comparison")
+    if raw.is_empty() || raw=="[]" || credential(raw) { return "" }
+    let digest=hex_digest(std.bytes.of_str(raw),64)
+    if digest.is_empty() { return "" }
+    if op=="diff" {
+        return select_rows(db,"SELECT json_object('digest',?1,'text_loss',text_loss,'structural_loss',structural_loss,'kept_chars',length(kept),'source_chars',length(absorbed)) FROM comparison",digest,true)
+    }
+    if v[3]!=digest || !relation_table(db,"memory_merges","(merge_id TEXT PRIMARY KEY,target_id TEXT NOT NULL,source_id TEXT NOT NULL,target_before TEXT NOT NULL,source_before TEXT NOT NULL,target_state_before TEXT NOT NULL,source_state_before TEXT NOT NULL,merged_content TEXT NOT NULL,consented_by TEXT NOT NULL,created_at TEXT NOT NULL,undone_at TEXT)",true) { return "" }
+    if !exec_sql(db,r#"INSERT INTO memory_merges SELECT lower(hex(randomblob(6))),x.a,x.b,kept,absorbed,ts,ss,kept,c,stamp,NULL
+          FROM comparison x,rq WHERE NOT text_loss AND NOT structural_loss;
+        INSERT INTO moves SELECT source_id,source_state_before,'superseded','merge '||merge_id FROM memory_merges
+          WHERE rowid=last_insert_rowid() AND changes()=1"#) || scalar(db,"SELECT count(*) FROM moves")!=1 || !life_apply(db) { return "" }
+    rel_rows(db,"SELECT json_object('merge_id',substr(why,7)) FROM moves")
+}

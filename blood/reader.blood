@@ -312,6 +312,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     let result = ""
     let setup = terminated("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN")
     if rc == 0 && SQLite.exec(db,setup.view_of(),0,0,0) == 0 && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if op=="association" || op=="association2" { sql=graph_sql(op=="association2",false,active_association_gate(db)) }
         if report { sql = storage_report(db,op) }
         if op == "preamble" { sql = preamble_query(scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='constraints'") == 1) }
         if op == "outcomes" { sql = outcome_query(scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_outcomes'") == 1) }
