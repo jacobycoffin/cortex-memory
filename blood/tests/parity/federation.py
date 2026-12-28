@@ -19,8 +19,10 @@ with tempfile.TemporaryDirectory() as tmp:
     b=add('The western workshop uses glass bells.',{'device':'west'})
     c=add('All workshops use blue awnings.')
     for uid in (a,b):assert store.add_edge(c,uid,'related',evidence_type='manual',explanation='fixture')
+    assert call('device-split','')==devices.split(store).as_dict()
     for device,own,foreign in [('East Dock',a,b),('west',b,a)]:
         assert call('visible',device)==devices.visible(store,device)
+        assert call('own',device)==devices.visible(store,device,include_shared=False)
         assert call('neighbors',device,c)==[own]
         assert not call('neighbors',device,foreign)
     conn=store._conn
@@ -88,5 +90,9 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(str(alias)+'.manifest.json').write_bytes(Path(str(out)+'.manifest.json').read_bytes())
     Path(str(alias)+'.manifest.json').chmod(0o600)
     call('verify',alias,fail=True)
+    conn.execute('UPDATE memories SET scope_json=? WHERE id=?',('{"device":"east","device":"west"}',a))
+    conn.commit()
+    assert call('device-split','')['unknown_scopes']==1
+    assert a not in [item['id'] for item in call('own','east')]
     store.close()
     print('device rows, hidden neighbors, session dedupe, export redaction, checksum and overwrite refusal passed')

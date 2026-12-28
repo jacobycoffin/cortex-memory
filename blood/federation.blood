@@ -24,16 +24,16 @@ struct DeviceItem { id: str, content: str, device: str }
 @derive(std.Json)
 struct VisibleItem { id: str, content: str, scope: str }
 
-fn device_read(db: u64, device: str, root: str) -> str needs { SQLite, CueRegex } {
+fn device_read(db: u64, device: str, root: str, own: bool) -> str needs { SQLite, CueRegex } {
     let name = normalize_device(device)
-    if name.is_empty() || credential(device) { return "" }
-    let sql = "SELECT json_object('id',m.id,'content',m.content,'device',coalesce(m.scope_json->>'device','')) FROM (SELECT * FROM memories WHERE state<>'archived' ORDER BY created_at DESC LIMIT 200) m WHERE m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND ${base_fence()} AND (json(m.scope_json)='{}' OR (json_type(m.scope_json,'$$.device')='text' AND json_remove(m.scope_json,'$$.device')='{}' AND length(m.scope_json->>'device')>0)) ORDER BY m.created_at DESC"
+    if name.is_empty() || device.len()>32 || credential(device) { return "" }
+    let sql = "SELECT json_object('id',m.id,'content',m.content,'device',coalesce(m.scope_json->>'device','')) FROM (SELECT * FROM memories WHERE state<>'archived' ORDER BY created_at DESC LIMIT 200) m WHERE ${tenant_candidates()} AND (json(m.scope_json)='{}' OR (json_type(m.scope_json,'$$.device')='text' AND json_remove(m.scope_json,'$$.device')='{}' AND length(m.scope_json->>'device')>0)) ORDER BY m.created_at DESC"
     let raw = select_rows(db,sql,"",false)
     let rows = try { std.json.decode<Vec<DeviceItem>>(raw)? } catch { std.json.Bad { .. } => return "" }
     let kept: Vec<VisibleItem> = []
     let ids: Vec<str> = []
     for row in rows {
-        if !row.device.is_empty() && normalize_device(row.device)!=name { continue }
+        if (own && row.device.is_empty()) || row.device.len()>32 || (!row.device.is_empty() && normalize_device(row.device)!=name) { continue }
         if refused_write("",row.id,row.content) || protected_class(row.content)!="technical" { continue }
         kept.push(VisibleItem {id:row.id.clone(),content:row.content.clone(),scope:if row.device.is_empty() { "shared" } else { "own" }})
         ids.push(row.id.clone())
@@ -50,7 +50,7 @@ fn admission_sessions(db: u64, left: str, right: str) -> str needs { SQLite } {
     if exists < 0 { return "" }
     if exists == 1 {
         let pair: Vec<str> = [left.clone(),right.clone()]
-        let result = select_rows(db,"SELECT count(distinct session_id) FROM co_retrieval_observations WHERE session_id<>'' AND ((left_id=(?1->>0) AND right_id=(?1->>1)) OR (left_id=(?1->>1) AND right_id=(?1->>0)))",std.json.encode(pair),true)
+        let result = select_rows(db,"SELECT count(distinct trim(session_id)) FROM co_retrieval_observations WHERE trim(session_id)<>'' AND left_id<>right_id AND ((left_id=(?1->>0) AND right_id=(?1->>1)) OR (left_id=(?1->>1) AND right_id=(?1->>0)))",std.json.encode(pair),true)
         let numbers = try { std.json.decode<Vec<i32>>(result)? } catch { std.json.Bad { .. } => return "" }
         if numbers.len()!=1 { return "" }
         count = numbers[0]
@@ -165,7 +165,7 @@ priv fn project_totals(db:u64,home:str) -> str needs { SQLite, CueRegex } {
 @derive(std.Json)
 struct ShareV2 { format: str, origin: str, audience: str, source_id: str, text: str }
 
-priv fn valid_share(row: ShareV2) -> bool needs { SQLite, CueRegex } {
+fn valid_share(row: ShareV2) -> bool needs { SQLite, CueRegex } {
     for label in [row.origin.clone(),row.audience.clone(),row.source_id.clone()] {
         if label.is_empty() || label.len()>128 || credential(label) || cue(label,r#"[^a-zA-Z0-9_.-]"#)!=0 { return false }
     }
@@ -175,11 +175,16 @@ priv fn valid_share(row: ShareV2) -> bool needs { SQLite, CueRegex } {
         cue(row.text,r#"[/@\\]|\b(password|passwd|secret|token|credential|passphrase|api[_ -]?key)\b|[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+|::"#)==0
 }
 
-priv fn export_v2(db:u64,path:str,request:str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+priv fn export_v2(db:u64,path:str,request:str,channel:bool) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
     if !path.starts_with("/") || !safe_field(path) || request.len()>1024 { return "" }
     let args=try { std.json.decode<Vec<str>>(request)? } catch { std.json.Bad { .. } => return "" }
     if args.len()!=3 { return "" }
-    let raw=select_rows(db,"SELECT json_quote(m.content) FROM memories m WHERE m.id=?1 AND m.kind='semantic' AND m.valid_to IS NULL AND m.source_type<>'blood_share_v2' AND ${provider_fence()}",args[2],true)
+    let scope=if channel { "json(m.scope_json)=json_object('channel',?1->>1)" } else { "json(m.scope_json)='{}'" }
+    let sql="SELECT json_quote(m.content) FROM memories m WHERE m.id=(?1->>2) AND m.kind='semantic' AND m.valid_to IS NULL AND m.source_type<>'blood_share_v2' AND m.protected=0 AND ${tenant_candidates()} AND $scope"
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")!=0 {
+        sql.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=m.id AND released_at IS NULL)")
+    }
+    let raw=select_rows(db,sql,std.json.encode(args),true)
     let bodies=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
     if bodies.len()!=1 { return "" }
     let item=ShareV2 {format:"cortex-share-2",origin:args[0].clone(),audience:args[1].clone(),source_id:args[2].clone(),text:bodies[0].clone()}
@@ -229,20 +234,32 @@ priv fn receive_v2(db:u64,path:str,proof:str,review:bool) -> str needs { SQLite,
 
 fn federation(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
     if args.len()<4 || args.len()>5 { return "" }
-    let assign = args[2]=="set-device" && args.len()==5
+    let assign = (args[2]=="set-device" && args.len()==5) || fleet_writes(args[2])
     let receiving = args.len()==5 && (args[2]=="review-v2" || args[2]=="accept-v2")
-    let db = surface_open(args[1],assign || receiving)
+    let transition=args.len()==5 && (args[2]=="revoke-v2" || args[2]=="restore-v2")
+    let db = surface_open(args[1],assign || receiving || transition)
     if db == 0 { return "" }
     defer SQLite.close(db)
-    if !exec_sql(db,if assign || receiving { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if !exec_sql(db,if assign || receiving || transition { "BEGIN IMMEDIATE" } else { "BEGIN" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if args[2].starts_with("fleet-") { return fleet_command(db,args) }
+    if args[2]=="offline-base" && args.len()==4 {
+        let rev=offline_revision(db,args[3])
+        if rev.len()!=64 { return "" }
+        return std.json.encode(rev)
+    }
+    if args[2]=="scoped" { return scoped_rows(db,args[3],if args.len()==5 { args[4] } else { "" }) }
+    if args[2]=="session-report" && args.len()==4 && args[3]=="" { return sessions_report(db) }
+    if args[2]=="bridges" && args.len()==5 { return bridges(db,args[3],args[4]) }
     if args[2]=="projects" && args.len()==4 { return project_totals(db,args[3]) }
     if args[2]=="verify" && args.len()==4 { return verify_share(db,args[3]) }
+    if transition { return share_state(db,args[3],args[4],args[2]=="restore-v2") }
     if receiving { return receive_v2(db,args[3],args[4],args[2]=="review-v2") }
-    if args.len()==5 && args[2]=="export-v2" { return export_v2(db,args[3],args[4])? }
+    if args.len()==5 && (args[2]=="export-v2" || args[2]=="export-channel-v2") { return export_v2(db,args[3],args[4],args[2]=="export-channel-v2")? }
     if assign { return assign_device(db,args[3],args[4]) }
-    if args[2]=="visible" && args.len()==4 { return device_read(db,args[3],"") }
+    if args[2]=="device-split" && args.len()==4 && args[3]=="" { return device_inventory(db) }
+    if (args[2]=="visible" || args[2]=="own") && args.len()==4 { return device_read(db,args[3],"",args[2]=="own") }
     if args.len()!=5 { return "" }
-    if args[2]=="neighbors" && safe_field(args[4]) { return device_read(db,args[3],args[4]) }
+    if args[2]=="neighbors" && safe_field(args[4]) { return device_read(db,args[3],args[4],false) }
     if args[2]=="sessions" { return admission_sessions(db,args[3],args[4]) }
     if args[2]=="export" { return share_slice(db,args[3],args[4])? }
     ""
@@ -255,7 +272,7 @@ priv fn assign_device(db: u64, uid: str, device: str) -> str needs { SQLite, Cue
         return ""
     }
     let name = normalize_device(device)
-    if name.is_empty() || !safe_field(uid) || !safe_field(device) || device.len()>128 { return "" }
+    if name.is_empty() || !safe_field(uid) || !safe_field(device) || device.len()>32 { return "" }
     let holds = scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
     if holds!=0 && select_rows(db,"SELECT 1 FROM legal_holds WHERE memory_id=?1 AND released_at IS NULL",uid,true)!="[]" { return "" }
     let found = select_rows(db,"SELECT json_quote(coalesce(scope_json->>'device','')) FROM memories WHERE id=?1 AND state IN ('active','cold') AND protected=0 AND json_type(scope_json)='object'",uid,true)
@@ -271,4 +288,28 @@ priv fn assign_device(db: u64, uid: str, device: str) -> str needs { SQLite, Cue
     let result = one_row(select_rows(db,"SELECT json_object('ok',json('true'),'device',?1->>1,'scope',json(scope_json)) FROM memories WHERE id=(?1->>0)","[${std.json.encode(uid)},${std.json.encode(name)}]",true))
     if result.is_empty() || !exec_sql(db,"COMMIT") { return "" }
     result
+}
+
+// Receiver-side withdrawal of an accepted v2 copy. The original acceptance
+// stays consumed. Undo requires the same digest, original audience and body.
+priv fn share_state(db:u64,uid:str,digest:str,undo:bool) -> str needs { SQLite, CueRegex } {
+    if uid.len()!=32 || digest.len()!=64 || cue(uid,"[^a-f0-9]")!=0 || cue(digest,"[^a-f0-9]")!=0 { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")!=0 &&
+        select_rows(db,"SELECT 1 FROM legal_holds WHERE memory_id=?1 AND released_at IS NULL",uid,true)!="[]" { return "" }
+    let before=if undo { "archived" } else { "active" }
+    let after=if undo { "active" } else { "archived" }
+    let reason=if undo { "share restored" } else { "share revoked" }
+    let sql="SELECT json_object('format','cortex-share-2','origin',m.source_ref->>'origin','audience',m.scope_json->>'channel','source_id',m.source_ref->>'source_id','text',m.content) FROM memories m WHERE m.id=?1 AND m.source_type='blood_share_v2' AND m.source_ref->>'sha256'='$digest' AND m.state='$before' AND m.approval_state='operator_approved' AND m.protected=0 AND m.pinned=0 AND json(m.scope_json)=json_object('channel',m.scope_json->>'channel')"
+    let raw=one_row(select_rows(db,sql,uid,true))
+    let row=try { std.json.decode<ShareV2>(raw)? } catch { std.json.Bad { .. } => return "" }
+    let key=body_hash("${row.origin}:${row.source_id}",false)
+    if key.len()!=64 || cut_text(key,0,32)!=uid || !valid_share(row) || hex_digest(std.bytes.of_str(std.json.encode(row)),64)!=digest { return "" }
+    if select_rows(db,"SELECT 1 FROM meta WHERE key=?1 AND value='accepted'","blood_share_v2:$key",true)!="[1]" { return "" }
+    if undo && select_rows(db,"SELECT 1 FROM memory_versions WHERE memory_id=?1 AND system_to IS NULL AND reason='share revoked'",uid,true)!="[1]" { return "" }
+    if !write_step(db,"INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) VALUES(?1,'$before','$after','$reason',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))",uid) || scalar(db,"SELECT changes()")!=1 ||
+        !write_step(db,"UPDATE memories SET state='$after',updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id=?1 AND state='$before'",uid) || scalar(db,"SELECT changes()")!=1 ||
+        !version_tx(db,uid,reason,false) || (!undo && !dirty_tx(db,uid,"shared evidence revoked")) { return "" }
+    if undo && select_rows(db,"SELECT 1 FROM memories m WHERE m.id='$uid' AND m.dirty=0 AND ${scoped_visibility(false,true)}",row.audience,true)!="[1]" { return "" }
+    if !exec_sql(db,"COMMIT") { return "" }
+    "{\"state\":\"$after\"}"
 }

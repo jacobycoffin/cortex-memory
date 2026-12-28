@@ -1,0 +1,136 @@
+namespace cortex
+
+// No implicit store discovery. Each opt-in creates a new random generation,
+// so disabling either endpoint invalidates old grants even after re-enrolment.
+fn fleet_writes(op:str) -> bool {
+    op=="fleet-enable" || op=="fleet-disable" || op=="fleet-grant" || op=="fleet-revoke"
+}
+
+priv fn fleet_identity(db:u64) -> str needs { SQLite, CueRegex } {
+    let raw=select_rows(db,"SELECT json_quote(value) FROM meta WHERE key='blood_fleet_identity'", "",false)
+    let ids=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if ids.len()!=1 { return "" }
+    let parts=ids[0].split(":")
+    if parts.len()!=2 || !tenant_label(parts[0]) || parts[1].len()!=32 || cue(parts[1],"[^a-f0-9]")!=0 { return "" }
+    if parts[0]!=lower_ascii(parts[0]) || parts[0]=="ledger" || parts[0]=="finance" || parts[0]=="budget" { return "" }
+    ids[0].clone()
+}
+
+priv fn fleet_source(db:u64) -> str needs { SQLite } {
+    let sql="${tenant_candidates()} AND json(m.scope_json)='{}' AND m.approval_state='operator_approved' AND m.protected=0 AND m.kind='semantic' AND m.valid_to IS NULL AND lower(trim(m.source_type)) NOT IN ('statement','transaction','account_summary','plaid','bank_sync','invoice','blood_share_v2') AND lower(m.entities_json) NOT LIKE '%financ%' AND json_type(m.entities_json)='array'"
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")!=0 {
+        sql.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=m.id AND released_at IS NULL)")
+    }
+    sql
+}
+
+fn fleet_safe(body:str) -> bool needs { CueRegex } {
+    cue(body,r#"[$€£¥]|\b(financ[a-z]*|usd|eur|gbp|cad|dollars?|balances?|owed|owes|owing|debts?|loans?|mortgage|principle|interest rate|apr|minimum payment|payoff|pay off|net worth|credit score|credit limit|salary|paychecks?|income|take-home pay|hourly rate|account|acct|routing|iban|swift|sort code|card|private key)\b|([0-9][ ().-]*){9}|sk-[a-z0-9_-]{12,}|ghp_|github_pat_|xox[baprs]-|AKIA[0-9a-z]{16}"#)==0
+}
+
+@derive(std.Json)
+struct GrantRow { id:str, content:str, revision:str, digest:str }
+
+priv fn grant_digest(origin:str,audience:str,row:GrantRow) -> str needs { SQLite, CueRegex } {
+    let item=ShareV2{format:"cortex-share-2",origin:origin.split(":")[0].clone(),audience:audience.split(":")[0].clone(),source_id:row.id.clone(),text:row.content.clone()}
+    if !valid_share(item) || !fleet_safe(row.content) { return "" }
+    let fields:Vec<str>=[origin.clone(),audience.clone(),row.id.clone(),row.content.clone(),row.revision.clone()]
+    hex_digest(std.bytes.of_str(std.json.encode(fields)),64)
+}
+
+priv fn grant_rows(db:u64,audience:str,uid:str) -> str needs { SQLite } {
+    let columns="'id',m.id,'content',m.content,'revision',substr(json_array(m.created_at,m.updated_at,m.content_hash,m.source_type,m.state,(SELECT max(version_id) FROM memory_versions WHERE memory_id=m.id),(SELECT count(*) FROM blood_grants old WHERE old.memory_id=m.id AND old.audience=(?1->>0) AND old.revoked IS NOT NULL)),1)"
+    let pair:Vec<str>=[audience.clone(),uid.clone()]
+    let data=std.json.encode(pair)
+    if !uid.is_empty() {
+        return select_rows(db,"SELECT json_object($columns,'digest','') FROM memories m WHERE m.id=(?1->>1) AND ${fleet_source(db)}",data,true)
+    }
+    select_rows(db,"SELECT json_object($columns,'digest',g.digest) FROM blood_grants g JOIN memories m ON g.memory_id=m.id WHERE g.audience=(?1->>0) AND g.revoked IS NULL AND ${fleet_source(db)} ORDER BY g.rowid DESC LIMIT 200",data,true)
+}
+
+priv fn grant_change(db:u64,origin:str,audience:str,request:str,preview:bool) -> str needs { SQLite, CueRegex } {
+    let args=try { std.json.decode<Vec<str>>(request)? } catch { std.json.Bad { .. } => return "" }
+    if args.len()!=(if preview { 1 } else { 4 }) || !tenant_label(args[0]) { return "" }
+    let rows=try { std.json.decode<Vec<GrantRow>>(grant_rows(db,audience,args[0]))? } catch { std.json.Bad { .. } => return "" }
+    if rows.len()!=1 { return "" }
+    let digest=grant_digest(origin,audience,rows[0])
+    if digest.len()!=64 { return "" }
+    if preview {
+        return "{\"digest\":\"$digest\",\"origin\":${std.json.encode(origin)},\"audience\":${std.json.encode(audience)},\"content\":${std.json.encode(rows[0].content)}}"
+    }
+    let actor=lower_ascii(args[2])
+    let blocked:Vec<str>=["memory","cortex","system","agent","assistant","bot","self","fleet",lower_ascii(args[0])]
+    if args[1]!=digest || !tenant_label(actor) || blocked.contains(actor) || !tenant_label(args[3]) { return "" }
+    let record:Vec<str>=[args[0].clone(),audience.clone(),digest.clone(),actor,args[3].clone()]
+    if !write_step(db,"INSERT INTO blood_grants(memory_id,audience,digest,actor,reason) VALUES(?1->>0,?1->>1,?1->>2,?1->>3,?1->>4)",std.json.encode(record)) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+    "{\"granted\":true,\"digest\":\"$digest\"}"
+}
+
+@derive(std.Json)
+struct FleetEvidence { id:str, content:str, layer:str, origin:str }
+
+priv fn fleet_search(local:u64,source:u64,origin:str,audience:str,query:str) -> str needs { SQLite, CueRegex } {
+    if query.len()>2048 || credential(query) || !safe_field(query) { return "" }
+    let words=bridge_tokens(query)
+    let hits:Vec<LayerHit>=[]
+    let evidence:Vec<FleetEvidence>=[]
+    for shared in [false,true] {
+        let raw=if shared { grant_rows(source,audience,"") } else {
+            select_rows(local,"SELECT json_object('id',m.id,'content',m.content,'revision','','digest','') FROM memories m WHERE ${provider_fence()} AND m.dirty=0 AND m.quarantine_reason IS NULL ORDER BY m.created_at DESC LIMIT 200","",false)
+        }
+        let rows=try { std.json.decode<Vec<GrantRow>>(raw)? } catch { std.json.Bad { .. } => return "" }
+        for row in rows {
+            if shared && (row.digest.len()!=64 || grant_digest(origin,audience,row)!=row.digest) { continue }
+            if row.content.len()>8192 || refused_write("",row.id,row.content) || protected_class(row.content)!="technical" { continue }
+            let score=containment(words,row.content,1)
+            if score<=0.0 { continue }
+            let layer=if shared { "shared" } else { "local" }
+            hits.push(LayerHit{layer:layer.clone(),content:row.content.clone(),score:if shared { score*0.85 } else { score },estimated_tokens:(row.content.len()+3)/4})
+            evidence.push(FleetEvidence{id:row.id.clone(),content:row.content.clone(),layer:layer,origin:if shared { origin.split(":")[0].clone() } else { audience.split(":")[0].clone() }})
+        }
+    }
+    let req=MergeRequest{hits:hits,limit:6,token_budget:1000,shared_max_share:0.5}
+    let slots=merge_slots(std.json.encode(req))
+    if slots.is_empty() { return "" }
+    select_rows(local,"SELECT json_extract(?1,'$$[1]['||value||']') FROM json_each(?1,'$$[0]') ORDER BY key","[$slots,${std.json.encode(evidence)}]",true)
+}
+
+fn fleet_command(db:u64,args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    let op=args[2]
+    let value=args[3]
+    if op=="fleet-enable" && args.len()==4 {
+        if !tenant_label(value) || value!=lower_ascii(value) || value=="ledger" || value=="finance" || value=="budget" { return "" }
+        if !exec_sql(db,"CREATE TABLE IF NOT EXISTS blood_grants(memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,audience TEXT NOT NULL,digest TEXT PRIMARY KEY,actor TEXT NOT NULL,reason TEXT NOT NULL,granted TEXT DEFAULT CURRENT_TIMESTAMP,revoked TEXT); CREATE UNIQUE INDEX IF NOT EXISTS blood_grant_active ON blood_grants(memory_id,audience) WHERE revoked IS NULL") ||
+            !write_step(db,"INSERT INTO meta(key,value) VALUES('blood_fleet_identity',?1||':'||lower(hex(randomblob(16))))",value) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+        return r#"{"enabled":true}"#
+    }
+    let local_rev=scalar(db,"PRAGMA data_version")
+    let identity=fleet_identity(db)
+    if identity.is_empty() { return "" }
+    if op=="fleet-disable" && args.len()==4 && value==identity.split(":")[0] {
+        if !exec_sql(db,"UPDATE blood_grants SET revoked=CURRENT_TIMESTAMP WHERE revoked IS NULL; DELETE FROM meta WHERE key='blood_fleet_identity'") || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+        return r#"{"enabled":false}"#
+    }
+    if op=="fleet-revoke" && args.len()==4 && value.len()==64 {
+        if !write_step(db,"UPDATE blood_grants SET revoked=CURRENT_TIMESTAMP WHERE digest=?1 AND revoked IS NULL",value) || scalar(db,"SELECT changes()")!=1 || !exec_sql(db,"COMMIT") { return "" }
+        return r#"{"revoked":true}"#
+    }
+    if op=="fleet-audit" && args.len()==4 && value==identity.split(":")[0] {
+        return select_rows(db,"SELECT json_object('digest',digest,'audience',audience,'actor',actor,'reason',reason,'granted',granted,'revoked',revoked) FROM blood_grants ORDER BY rowid DESC LIMIT 200","",false)
+    }
+    if args.len()!=5 || args[4].len()>2048 { return "" }
+    let peer=surface_open(value,false)
+    if peer==0 { return "" }
+    defer SQLite.close(peer)
+    let rev=scalar(peer,"PRAGMA data_version")
+    if rev<0 || !exec_sql(peer,"BEGIN") || scalar(peer,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    let other=fleet_identity(peer)
+    if other.is_empty() || other.split(":")[0]==identity.split(":")[0] { return "" }
+    if op=="fleet-search" {
+        let result=fleet_search(db,peer,other,identity,args[4])
+        if local_rev<0 || !exec_sql(db,"ROLLBACK") || !exec_sql(peer,"ROLLBACK") || SQLite.same_file(peer)!=1 || SQLite.same_file(db)!=1 || scalar(db,"PRAGMA data_version")!=local_rev || scalar(peer,"PRAGMA data_version")!=rev { return "" }
+        return result
+    }
+    if op=="fleet-preview" || op=="fleet-grant" { return grant_change(db,identity,other,args[4],op=="fleet-preview") }
+    ""
+}

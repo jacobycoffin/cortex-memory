@@ -1,0 +1,72 @@
+namespace cortex
+
+// Bind the offline decision to the exact version, state and active recall set.
+// No payload is trusted as a database path or an instruction to widen scope.
+fn offline_revision(db:u64,uid:str) -> str needs { SQLite, CueRegex } {
+    if !tenant_label(uid) { return "" }
+    let sql="SELECT json_array(m.id,m.state,m.content,m.content_hash,m.created_at,m.updated_at,v.version_id,r.recall_set_id) FROM memories m JOIN memory_versions v ON v.memory_id=m.id AND v.system_to IS NULL JOIN memory_recall_memberships r ON r.memory_id=m.id JOIN memory_recall_sets s USING(recall_set_id) WHERE s.status='active' AND r.eligibility='primary' AND r.revoked_at IS NULL AND m.id=?1 AND m.state IN ('active','archived') AND m.pinned=0 AND m.dirty=0 AND m.quarantine_reason IS NULL AND m.source_type='blood_local' AND m.approval_state='unreviewed' AND json(m.scope_json)='{}' AND ${base_fence()}"
+    let raw=one_row(select_rows(db,sql,uid,true))
+    if raw.is_empty() || credential(raw) { return "" }
+    hex_digest(std.bytes.of_str(raw),64)
+}
+
+@derive(std.Json)
+struct OfflineChange { op:str, id:str, revision:str, text:str }
+
+fn checked_change(q:u64,raw:str) -> str needs { SQLite, CueRegex } {
+    if raw.len()>8192 || credential(raw) { return "" }
+    if select_rows(q,"SELECT count(*)=4 AND count(DISTINCT key)=4 AND min(key IN ('op','id','revision','text')) FROM json_each(?1)",raw,true)!="[1]" { return "" }
+    let row=try { std.json.decode<OfflineChange>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if !tenant_label(row.id) || row.revision.len()!=64 || cue(row.revision,"[^0-9a-f]")!=0 || credential(row.text) { return "" }
+    if row.op=="correct" {
+        if !safe_field(row.text) || row.text.len()>4000 || protected_class(row.text)!="technical" || row.text!=compact_query(row.text) || body_hash(row.text,false).is_empty() { return "" }
+    } else if (row.op!="archive" && row.op!="restore") || !row.text.is_empty() { return "" }
+    std.json.encode(row)
+}
+
+fn replay_change(db:u64,raw:str) -> str needs { SQLite, CueRegex } {
+    let row=try { std.json.decode<OfflineChange>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if offline_revision(db,row.id)!=row.revision { return "conflict" }
+    let state=if row.op=="restore" { "archived" } else { "active" }
+    if select_rows(db,"SELECT 1 FROM memories WHERE id=?1 AND state='$state'",row.id,true)!="[1]" { return "conflict" }
+    if row.op=="correct" && select_rows(db,"SELECT 1 FROM memories WHERE content_hash=?1 LIMIT 1",body_hash(row.text,false),true)!="[]" { return "conflict" }
+    if !change_tx(db,row.op,row.id,if row.op=="correct" { row.text } else { "manual" },"technical") { return "" }
+    let after=offline_revision(db,row.id)
+    if after.is_empty() || after==row.revision { return "" }
+    "created"
+}
+
+// Python JSONL compatibility is deliberately one-way into review. A file
+// cannot request local approval, change the destination, or unpark a conflict.
+@derive(std.Json)
+struct QueueLine { key:str, kind:str, content:str, source_type:str, source_category:str, queued_at:str, attempts:u64, parked:str }
+
+fn import_pending(q:u64,path:str) -> str needs { SQLite, CueRegex } {
+    if !path.starts_with("/") || !safe_field(path) || credential(path) || scalar(q,"SELECT mode='stage' FROM destination")!=1 { return "" }
+    let file=terminated(path)
+    let buf:Vec<u8>=Vec.filled(4194305,0)
+    let n=SQLite.private_read(file.view_of(),mut buf.view_of_mut())
+    if n<=0 { return "" }
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { bytes.push_byte(buf[i]) }
+    let raw=bytes.to_str() ?? ""
+    let lines:u64=0
+    let added:u64=0
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        lines+=1
+        if lines>500 || line.len()>16384 || credential(line) || select_rows(q,"SELECT count(*)=8 AND count(DISTINCT key)=8 FROM json_each(?1)",line,true)!="[1]" { return "" }
+        let item=try { std.json.decode<QueueLine>(line)? } catch { std.json.Bad { .. } => return "" }
+        let text=item.content
+        if item.kind!="semantic" || item.source_type!="conversation" || item.source_category!="USER_STATED" ||
+            !item.parked.is_empty() || item.attempts>100000 || item.key.len()!=16 || item.key!=queue_key(text) ||
+            !safe_field(text) || text.len()>4000 || text!=compact_query(text) || credential(text) || protected_class(text)!="technical" || body_hash(text,false).is_empty() { return "" }
+        let same=select_rows(q,"SELECT content=?1 FROM pending WHERE key='${item.key}'",text,true)
+        if same=="[1]" { continue }
+        if same!="[]" || !write_step(q,"INSERT INTO pending(key,content,attempts) VALUES('${item.key}',?1,${item.attempts})",text) || scalar(q,"SELECT changes()")!=1 { return "" }
+        added+=1
+    }
+    let total=scalar(q,"SELECT count(*) FROM pending")
+    if lines==0 || total<0 || total>500 || !exec_sql(q,"COMMIT") { return "" }
+    "{\"added\":$added,\"duplicates\":${lines-added},\"size\":$total}"
+}
