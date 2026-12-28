@@ -6,6 +6,10 @@ fn builtin_event(path:str,action:str,target:str,raw:str) -> str needs { SQLite,C
     if std.sys.Env.var("CORTEX_BLOOD_WRITES")!=.Some("yes") || std.sys.Env.var_bytes("CORTEX_BLOOD_CHANNEL").is_some() { return "" }
     let session=std.sys.Env.var("CORTEX_BLOOD_SESSION") ?? ""
     if cue(session,r#"^[A-Za-z0-9_.:-]{1,128}$"#)!=1 || credential(session) { return "" }
+    return builtin_stage(path,session,action,target,raw)
+}
+
+fn builtin_stage(path:str,session:str,action:str,target:str,raw:str) -> str needs { SQLite,CueRegex,std.os.Libc } {
     if (action!="add" && action!="replace") || (target!="user" && target!="memory") { return "" }
     let db=surface_open(path,true)
     if db==0 { return "" }
@@ -33,7 +37,7 @@ fn builtin_event(path:str,action:str,target:str,raw:str) -> str needs { SQLite,C
     material.push(r#"","preconditions":{},"scope":{},"source_category":"AGENT_PROPOSED","source_ref":"","source_type":"builtin_memory"}"#)
     let key=hex_digest(std.bytes.of_str(material),64)
     let unresolved=verdict.reason=="unresolved_reference"
-    let fields:Vec<str>=[key,hash,text,kind,session,if unresolved { "false" } else { "true" }]
+    let fields:Vec<str>=[key,hash,text,kind,session.clone(),if unresolved { "false" } else { "true" }]
     let args=std.json.encode(fields)
     if !write_step(db,r#"UPDATE memory_creation_proposals SET recurrence_count=recurrence_count+1,last_seen_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),session_id=?1->>4
         WHERE proposal_key=?1->>0 AND candidate_hash=?1->>1 AND source_type='builtin_memory' AND content=?1->>2 AND kind=?1->>3 AND status='pending'

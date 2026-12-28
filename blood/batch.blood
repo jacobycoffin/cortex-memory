@@ -83,20 +83,21 @@ priv fn turn_remember(db: u64, arg: str) -> str needs { SQLite, CueRegex } {
     "[${std.json.encode(uid)},${std.json.encode(fresh)}]"
 }
 
-priv fn turn_begin(s: RankSession, query: str, ctx: str, cap: u64, rewrite:bool) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
+fn turn_begin(s: RankSession, query: str, ctx: str, cap: u64, rewrite:bool, top:u64, strict:bool) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
     if !safe_field(query) || query.len()>2000 || refused_write("","",query) || protected_class(query)!="technical" { return "" }
     let .Some(plan) = recall_plan(query) else { return "" }
     if plan.temporal_mode!="current" { return "" }
     let started = SQLite.micros()
-    let constraints = turn_constraints(s.db)
+    let constraints = if strict { "" } else { turn_constraints(s.db) }
     if !plan.needs_memory { if trace_enabled() { emit_slots("batch",[]) }; return "{\"context\":${std.json.encode(constraints)},\"task_id\":null,\"rendered\":[],\"dropped\":[]}" }
     let budget = if plan.token_budget<cap { plan.token_budget } else { cap }
-    let n: u64 = if plan.limit<6 { plan.limit } else { 6 }
+    let n: u64 = if plan.limit<top { plan.limit } else { top }
     let retrieval=if rewrite { session_rewrite(s.db,query,ctx) } else { query.clone() }
     if retrieval.is_empty() { return "" }
     let q = expand_terms(retrieval)?
     let raw = rank_pool(s,q)?
-    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE ${turn_fence()} ORDER BY j.key",raw,true)
+    let fence = if strict { provider_fence() } else { turn_fence() }
+    let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE $fence ORDER BY j.key",raw,true)
     let candidates = try { std.json.decode<Vec<Candidate>>(batch_adjust(s.db,eligible,ctx))? } catch { std.json.Bad { .. } => return "" }
     let safe: Vec<Candidate> = []
     for c in candidates {
@@ -197,13 +198,14 @@ SELECT lower(hex(randomblob(16))),task,'render_decision',json_object('reason','R
     one_row(select_rows(db,"SELECT json_quote(task) FROM batch","",false))
 }
 
-priv fn turn_finish(db: u64, arg: str, ctx: str) -> str needs { SQLite } {
+fn turn_finish(db: u64, arg: str, ctx: str, strict:bool) -> str needs { SQLite } {
     let f = try { std.json.decode<BatchFinish>(arg)? } catch { std.json.Bad { .. } => return "" }
     let allowed: Vec<str> = ["helpful","harmful","validated","corrected",""]
     if !allowed.contains(f.outcome) || f.task_id.len()!=32 { return "" }
     let stage = "CREATE TEMP TABLE answer AS SELECT ?1->0->>0 channel,?1->0->>1 session,?1->1->>'task_id' task,?1->1->'used' ids,?1->1->>'outcome' grade,strftime('%Y-%m-%dT%H:%M:%f+00:00','now') stamp"
     if select_rows(db,stage,"[$ctx,${std.json.encode(f)}]",true)!="[]" { return "" }
-    let valid = "CREATE TEMP TABLE basis AS SELECT u.memory_id mid,b.shown visible,u.memory_id IN (SELECT value FROM json_each(a.ids)) credit FROM answer a JOIN usage_records u ON u.task_id=a.task JOIN blood_batch_labels b USING(usage_id) JOIN memories m ON u.memory_id=m.id WHERE b.channel=a.channel AND u.session_id=a.session AND m.updated_at=b.revision AND u.resolved_at IS NULL AND ${turn_fence()} ORDER BY u.rowid"
+    let fence = if strict { provider_fence() } else { turn_fence() }
+    let valid = "CREATE TEMP TABLE basis AS SELECT u.memory_id mid,b.shown visible,u.memory_id IN (SELECT value FROM json_each(a.ids)) credit FROM answer a JOIN usage_records u ON u.task_id=a.task JOIN blood_batch_labels b USING(usage_id) JOIN memories m ON u.memory_id=m.id WHERE b.channel=a.channel AND u.session_id=a.session AND m.updated_at=b.revision AND u.resolved_at IS NULL AND $fence ORDER BY u.rowid"
     if !exec_sql(db,valid) { return "" }
     if scalar(db,"SELECT count(*) FROM basis")==0 && scalar(db,"SELECT count(*) FROM answer a JOIN blood_empty_turn e ON a.task=e.task AND a.channel=e.channel JOIN memory_traces t ON t.task_id=a.task AND t.session_id=a.session WHERE t.completed_at IS NULL AND t.selected_memory_ids_json='[]'")!=1 { return "" }
     if scalar(db,"SELECT (SELECT count(*) FROM basis)=(SELECT count(*) FROM usage_records WHERE task_id=task) AND (SELECT count(*) FROM basis WHERE visible AND credit)=json_array_length(ids) FROM answer")!=1 { return "" }
@@ -214,9 +216,7 @@ priv fn turn_finish(db: u64, arg: str, ctx: str) -> str needs { SQLite } {
     sql.push("INSERT INTO memory_context_outcomes(task_id,memory_id,context_key,context_json,selected,used,outcome,updated_at) SELECT task,mid,'$key','$bucket',visible,credit,outcome,stamp FROM answer,basis JOIN usage_records ON memory_id=mid AND task_id=task; ")
     sql.push("UPDATE recall_budget_observations SET used_count=(SELECT sum(credit) FROM basis),outcome=CASE WHEN rendered_count=0 THEN 'withheld' WHEN json_array_length(ids)=0 THEN 'ignored' ELSE coalesce(nullif(grade,''),'used') END,resolved_at=stamp FROM answer WHERE task_id=task; ")
     sql.push("INSERT INTO memory_experience_events(event_id,event_type,memory_id,task_id,evidence_key,event_day,outcome,metadata_json,created_at) SELECT lower(hex(randomblob(16))),'memory_used',mid,task,'used:'||task||':'||mid,substr(stamp,1,10),'used',json_object('attribution',1.0),stamp FROM basis,answer WHERE credit; ")
-    sql.push("INSERT INTO memory_experience_events(event_id,event_type,memory_id,task_id,evidence_key,event_day,outcome,metadata_json,created_at) SELECT lower(hex(randomblob(16))),'outcome_labeled',mid,task,'outcome:'||task||':'||mid||':'||grade,substr(stamp,1,10),grade,'{}',stamp FROM basis,answer WHERE credit AND grade!=''; ")
-    sql.push("UPDATE memories SET helpful_count=helpful_count+(grade='helpful'),validated_count=validated_count+(grade='validated'),harmful_count=harmful_count+(grade='harmful'),false_positive_count=false_positive_count+(grade='harmful'),last_helpful_at=CASE WHEN grade IN ('helpful','validated') THEN stamp ELSE last_helpful_at END,last_retrieved_at=CASE WHEN grade='harmful' THEN stamp ELSE last_retrieved_at END FROM basis,answer WHERE id=mid AND credit AND grade!=''; ")
-    sql.push("INSERT INTO access_log(memory_id,event,session_id,blood_channel,created_at) SELECT mid,CASE WHEN grade='harmful' THEN 'wrong' ELSE grade END,session,channel,stamp FROM basis,answer WHERE credit AND grade!=''")
+    sql.push(batch_grade_changes())
     if !exec_sql(db,sql) { return "" }
     if !exec_sql(db,r#"UPDATE metacognitive_predictions SET outcome=u.outcome,resolved_at=stamp FROM answer JOIN usage_records u ON u.task_id=task WHERE metacognitive_predictions.task_id=task AND metacognitive_predictions.memory_id=u.memory_id;
 CREATE TEMP VIEW judgments AS SELECT mid,visible,credit,grade FROM basis,answer;
@@ -224,8 +224,7 @@ UPDATE memory_traces SET influence_json=(SELECT json_group_array(json_object('me
 evaluations_json=(SELECT json_group_array(json_patch(json_object('memory_id',mid,'rating',CASE WHEN NOT visible THEN 'Withheld' WHEN credit THEN 'Neutral' ELSE 'Irrelevant' END,'improved_outcome',json('false'),'prevented_error',json('false'),'introduced_incorrect_assumption',json('false'),'duplicated_another_memory',json('false'),'retrieved_but_never_used',json(CASE WHEN visible AND NOT credit THEN 'true' ELSE 'false' END),'reason',CASE WHEN NOT visible THEN 'The memory was retrieved but the rendering budget withheld it, so no answer-use evidence exists.' WHEN credit THEN 'The memory influenced the answer, but no explicit outcome is available yet.' ELSE 'The memory was selected but not used in the answer.' END),CASE WHEN visible THEN '{}' ELSE '{"withheld_by_budget":true}' END)) FROM judgments),
 memory_actions_json='[{"action":"ignored","memory_id":null,"reason":"no durable memory candidate met storage criteria"}]',outcome='completed_unlabeled',completed_at=stamp,updated_at=stamp FROM answer WHERE task_id=task AND completed_at IS NULL;
 INSERT INTO memory_trace_events(event_id,task_id,event_type,payload_json,created_at) SELECT lower(hex(randomblob(16))),task,'task_evaluation',json_object('evaluations',json(evaluations_json),'influence',json(influence_json),'memory_actions',json(memory_actions_json),'outcome',outcome),stamp FROM answer JOIN memory_traces ON task_id=task;
-UPDATE memory_traces SET outcome=grade,evaluations_json=(SELECT json_group_array(json_patch(value,CASE WHEN value->>'memory_id' NOT IN (SELECT mid FROM basis WHERE credit) THEN '{}' ELSE json_object('rating',CASE grade WHEN 'helpful' THEN 'Helpful' WHEN 'validated' THEN 'Essential' WHEN 'corrected' THEN 'Misleading' ELSE 'Harmful' END,'improved_outcome',json(CASE WHEN grade IN ('helpful','validated') THEN 'true' ELSE 'false' END),'prevented_error',json(CASE WHEN grade='validated' THEN 'true' ELSE 'false' END),'introduced_incorrect_assumption',json(CASE WHEN grade IN ('corrected','harmful') THEN 'true' ELSE 'false' END),'reason',CASE grade WHEN 'helpful' THEN 'Explicit feedback says the used memory improved the task outcome.' WHEN 'validated' THEN 'Independent outcome evidence validated the used memory.' WHEN 'corrected' THEN 'The task exposed this used memory as stale or incorrect.' ELSE 'Explicit feedback says this used memory harmed the task outcome.' END) END)) FROM json_each(evaluations_json)) FROM answer WHERE task_id=task AND grade!='';
-INSERT INTO memory_trace_events(event_id,task_id,event_type,payload_json,created_at) SELECT lower(hex(randomblob(16))),task,'outcome_feedback',json_object('evaluations',json(evaluations_json),'outcome',outcome,'source','conversation_feedback'),stamp FROM answer JOIN memory_traces ON task_id=task WHERE grade!='';"#) { return "" }
+"#) || !exec_sql(db,batch_grade_trace()) { return "" }
     select_rows(db,"SELECT json_quote(mid) FROM basis,answer WHERE credit AND grade!='' ORDER BY mid","",false)
 }
 
@@ -249,8 +248,22 @@ fn batch_command(path: str, op: str, arg: str, cap: u64) -> str needs { SQLite, 
     let out = ""
     if !exec_sql(s.db,"CREATE TABLE IF NOT EXISTS blood_turn_origin(mid TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE, body TEXT NOT NULL,born TEXT NOT NULL,ctx TEXT NOT NULL)") || select_rows(s.db,"CREATE TEMP TABLE launch AS SELECT ?1 ctx",ctx,true)!="[]" { return "" }
     if op=="remember" { out = turn_remember(s.db,arg) }
-    if op=="begin" { out = turn_begin(s,arg,ctx,cap,std.sys.Env.var("CORTEX_BLOOD_REWRITE")==.Some("yes"))? }
-    if op=="finish" { out = turn_finish(s.db,arg,ctx) }
+    if op=="begin" { out = turn_begin(s,arg,ctx,cap,std.sys.Env.var("CORTEX_BLOOD_REWRITE")==.Some("yes"),6,false)? }
+    if op=="finish" { out = turn_finish(s.db,arg,ctx,false) }
     if out.is_empty() || !exec_sql(s.db,"COMMIT") { return "" }
     out
+}
+
+// The host can receive a grade on the following turn, after attribution.
+fn batch_grade_changes() -> str {
+    let sql = ""
+    sql.push("INSERT INTO memory_experience_events(event_id,event_type,memory_id,task_id,evidence_key,event_day,outcome,metadata_json,created_at) SELECT lower(hex(randomblob(16))),'outcome_labeled',mid,task,'outcome:'||task||':'||mid||':'||grade,substr(stamp,1,10),grade,'{}',stamp FROM basis,answer WHERE credit AND grade!=''; ")
+    sql.push("UPDATE memories SET helpful_count=helpful_count+(grade='helpful'),validated_count=validated_count+(grade='validated'),harmful_count=harmful_count+(grade='harmful'),false_positive_count=false_positive_count+(grade='harmful'),last_helpful_at=CASE WHEN grade IN ('helpful','validated') THEN stamp ELSE last_helpful_at END,last_retrieved_at=CASE WHEN grade='harmful' THEN stamp ELSE last_retrieved_at END FROM basis,answer WHERE id=mid AND credit AND grade!=''; ")
+    sql.push("INSERT INTO access_log(memory_id,event,session_id,blood_channel,created_at) SELECT mid,CASE WHEN grade='harmful' THEN 'wrong' ELSE grade END,session,channel,stamp FROM basis,answer WHERE credit AND grade!=''")
+    sql
+}
+
+fn batch_grade_trace() -> str {
+    r#"UPDATE memory_traces SET outcome=grade,evaluations_json=(SELECT json_group_array(json_patch(value,CASE WHEN value->>'memory_id' NOT IN (SELECT mid FROM basis WHERE credit) THEN '{}' ELSE json_object('rating',CASE grade WHEN 'helpful' THEN 'Helpful' WHEN 'validated' THEN 'Essential' WHEN 'corrected' THEN 'Misleading' ELSE 'Harmful' END,'improved_outcome',json(CASE WHEN grade IN ('helpful','validated') THEN 'true' ELSE 'false' END),'prevented_error',json(CASE WHEN grade='validated' THEN 'true' ELSE 'false' END),'introduced_incorrect_assumption',json(CASE WHEN grade IN ('corrected','harmful') THEN 'true' ELSE 'false' END),'reason',CASE grade WHEN 'helpful' THEN 'Explicit feedback says the used memory improved the task outcome.' WHEN 'validated' THEN 'Independent outcome evidence validated the used memory.' WHEN 'corrected' THEN 'The task exposed this used memory as stale or incorrect.' ELSE 'Explicit feedback says this used memory harmed the task outcome.' END) END)) FROM json_each(evaluations_json)) FROM answer WHERE task_id=task AND grade!='';
+INSERT INTO memory_trace_events(event_id,task_id,event_type,payload_json,created_at) SELECT lower(hex(randomblob(16))),task,'outcome_feedback',json_object('evaluations',json(evaluations_json),'outcome',outcome,'source','conversation_feedback'),stamp FROM answer JOIN memory_traces ON task_id=task WHERE grade!='';"#
 }

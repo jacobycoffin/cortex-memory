@@ -1,0 +1,72 @@
+namespace cortex
+
+fn grade_hint() -> str {
+    return "Cortex grade: was this right? `cortex +` / `cortex -` changes how these memories rank next time."
+}
+
+fn semantic_output(text:str) -> str needs { CueRegex } {
+    let item=r#"(M:[0-9a-f]{8}|\[M:[0-9a-f]{8}\]\(https?://[^[:space:])]+\))"#
+    let legacy="^Cortex memory:[[:blank:]]*$item([[:blank:]]*,[[:blank:]]*$item){0,2}$$"
+    let trace=r#"^Cortex recall:[[:blank:]]*([0-9]{1,3} memor(y|ies) recalled|\[[0-9]{1,3} memor(y|ies) recalled · View trace\]\(https?://[^[:space:])]+\))$"#
+    let out=""
+    let first=true
+    for line in text.split("\n") {
+        let clean=line.trim()
+        if clean==grade_hint() || cue(clean,legacy)>0 || cue(clean,trace)>0 { continue }
+        if !first { out.push("\n") }
+        first=false
+        out.push(line)
+    }
+    let end=out.len()
+    while end>0 && (out.byte(end-1)==32 || (out.byte(end-1)>=9 && out.byte(end-1)<=13)) { end-=1 }
+    cut_text(out,0,end)
+}
+
+fn hermes_output(mut h:HermesState, text:str) -> str needs { CueRegex } {
+    if text.is_empty() || !h.options.memory_receipts { return "null" }
+    let out=semantic_output(text)
+    let n=h.shown.len()
+    if n>0 && !h.emitted {
+        let noun=if n==1 { "memory" } else { "memories" }
+        let url=h.options.memory_receipt_url
+        out.push("\n\nCortex recall: ")
+        if !url.is_empty() { out.push("[$n $noun recalled · View trace]($url?trace=${h.task})") }
+        else { out.push("$n $noun recalled") }
+        if h.options.memory_feedback_hint { out.push("\n${grade_hint()}") }
+        h.emitted=true
+    }
+    if out==text { return "null" }
+    std.json.encode(out)
+}
+
+fn hermes_grade(text:str) -> str needs { CueRegex } {
+    let signs=spans_for(text,r#"(^|[[:space:]])(cortex[[:space:]]*[+-])([[:space:],.;:!?]|$)"#)
+    if signs.len()>0 { return if text.byte(signs[1]-1)==43 { "validated" } else { "corrected" } }
+    if cue(text,r#"\bM:[0-9a-f]{8}\b"#)!=0 { return "" }
+    if cue(text,r#"\b(that('s| is) wrong|not right|outdated|incorrect|didn('t| not) work|still broken|you forgot)\b"#)>0 { return "harmful" }
+    if ambiguous_feedback(text) { return "" }
+    if cue(text,r#"\b(that worked|works now|perfect|exactly|great|thanks|thank you|solved|fixed it)\b"#)>0 { return "helpful" }
+    ""
+}
+
+priv fn answer_terms(text:str) -> Vec<str> needs { CueRegex } {
+    let stop="about after again also because before could from have into memory completed done should task that the their there these they this through using what when where which with would your".split(" ")
+    let spans=spans_for(text,r#"()([a-z0-9_~./:@+-]{3,})"#)
+    let terms:Vec<str>=[]
+    for i in 0..(spans.len()/2) {
+        let word=lower_ascii(cut_text(text,spans[2*i],spans[2*i+1]))
+        if word.ends_with(".") { word=cut_text(word,0,word.len()-1) }
+        if word.len()>=3 && !stop.contains(word) && !terms.contains(word) { terms.push(word) }
+    }
+    terms
+}
+
+// Conservative lexical attribution. No credit from the mechanical footer.
+fn hermes_used(body:str, answer:str) -> bool needs { CueRegex } {
+    let a=answer_terms(body)
+    let b=answer_terms(answer)
+    let shared:u64=0
+    for word in a { if b.contains(word) { shared+=1 } }
+    let size=if a.len()<b.len() { a.len() } else { b.len() }
+    shared>=2 && shared*100>=18*size
+}

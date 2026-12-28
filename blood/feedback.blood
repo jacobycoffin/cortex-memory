@@ -20,8 +20,12 @@ fn receipt_index(p: Provider, text: str) -> u64 needs { CueRegex } {
     index
 }
 
+fn ambiguous_feedback(text:str) -> bool needs { CueRegex } {
+    cue(text,r#"\?|\b(wish|at first|initially|temporarily|maybe|might|unsure|uncertain)\b|\b(but|however|though|although)\b.{0,80}\b(not|didn('t| not)|doesn('t| not)|fails?|failed|broken|worse|problem|issue)\b"#) != 0
+}
+
 fn receipt_outcome(text: str) -> str needs { CueRegex } {
-    if cue(text,r#"\?|\b(wish|at first|initially|temporarily|maybe|might|unsure|uncertain)\b|\b(but|however|though|although)\b.{0,80}\b(not|didn('t| not)|doesn('t| not)|fails?|failed|broken|worse|problem|issue)\b"#) != 0 { return "" }
+    if ambiguous_feedback(text) { return "" }
     if cue(text,r#"\b(not relevant|irrelevant|wrong context|didn('t| not) apply|doesn('t| not) apply)\b"#) > 0 { return "irrelevant" }
     if cue(text,r#"\b(wrong|outdated|incorrect|not right|false)\b"#) > 0 { return "wrong" }
     ""
