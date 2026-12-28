@@ -1,0 +1,51 @@
+namespace cortex
+
+// One pair per turn. No queries, evidence text or identity fields. Clients
+// supply observed repeats, outcomes and review counts independently of rank.
+fn evaluation_report(op:str,raw:str) -> str needs { SQLite } {
+    let handle:Vec<u64>=[0]
+    let name=terminated(":memory:")
+    let rc=SQLite.open(name.view_of(),mut handle.view_of_mut(),6,0)
+    let db=handle[0]
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if rc!=0 { return "" }
+    if op=="--label-agreement" { return label_agreement(db,raw) }
+    let sql=r#"WITH turns AS (
+        SELECT value->>0 client,value->>1 session,value->>2 turn,value->>3 needed,value->>4 corrected,value pair
+        FROM json_each(?1) WHERE type='array' AND json_array_length(value)=7
+        AND value->>0 IN ('cli','mcp','hermes','mac') AND json_type(value,'$[1]')='integer' AND value->>1>=1
+        AND json_type(value,'$[2]')='integer' AND value->>2>=1
+        AND json_type(value,'$[3]') IN ('true','false') AND json_type(value,'$[4]') IN ('true','false')
+        AND (value->>3 OR NOT value->>4)),
+      arms AS (
+        SELECT t.*,CASE j.key WHEN 5 THEN 'fixed' ELSE 'candidate' END policy,
+          j.value->>0 shown,j.value->>1 relevant,j.value->>2 stale,j.value->>3 repeats,
+          j.value->>4 outcome,j.value->>5 reviews
+        FROM turns t,json_each(t.pair) j WHERE j.key IN (5,6) AND j.type='array' AND json_array_length(j.value)=6
+        AND NOT EXISTS(SELECT 1 FROM json_each(j.value) WHERE
+          CASE WHEN key=4 THEN type!='null' AND (type!='text' OR value NOT IN ('success','failure','neutral'))
+            WHEN key>=3 AND type='null' THEN 0 ELSE type!='integer' OR value NOT BETWEEN 0 AND 100000 END)),
+      valid AS (SELECT * FROM arms WHERE relevant+stale<=shown AND (needed OR relevant=0)),
+      cohorts AS (SELECT *,0 later FROM valid UNION ALL SELECT *,1 later FROM valid WHERE session>1),
+      results AS (SELECT client,policy,later,json_object(
+          'client',client,'policy',policy,'period',CASE later WHEN 0 THEN 'all' ELSE 'returning' END,
+          'sessions',count(DISTINCT session),'turns',count(*),'needed',sum(needed),
+          'coverage',round(avg(relevant>0) FILTER(WHERE needed),6),
+          'abstentions',sum(shown=0),'correct_abstentions',sum(shown=0 AND NOT needed),
+          'abstention_on_unneeded',round(avg(shown=0) FILTER(WHERE NOT needed),6),
+          'irrelevant_turns',sum(shown>relevant),'irrelevant_items',sum(shown-relevant),
+          'correction_probes',sum(corrected),'stale_items',sum(stale),
+          'correction_uptake',round(avg(relevant>0 AND stale=0) FILTER(WHERE corrected),6),
+          'repeat_observations',count(repeats),'repeated_instructions',sum(repeats),
+          'review_observations',count(reviews),'manual_reviews',sum(reviews),
+          'outcome_observations',count(outcome),'successes',sum(outcome='success'),
+          'failures',sum(outcome='failure'),'neutral',sum(outcome='neutral'),
+          'success_rate',round(avg(outcome='success') FILTER(WHERE outcome!='neutral'),6)) obj
+        FROM cohorts GROUP BY client,policy,later ORDER BY client,policy,later)
+      SELECT json_object('paired_turns',json_array_length(?1),'cohorts',json_group_array(json(obj))) FROM results
+      HAVING json_valid(?1) AND json_type(?1)='array' AND json_array_length(?1) BETWEEN 1 AND 4096
+        AND (SELECT count(*) FROM valid)=2*json_array_length(?1)
+        AND NOT EXISTS(SELECT 1 FROM turns GROUP BY client,session,turn HAVING count(*)>1)"#
+    one_row(select_rows(db,sql,raw,true))
+}

@@ -7,6 +7,8 @@ PIN = "7a43be7987b98aabce69f6f49541b3f5359fef2a80d0c2a33def8a1338c3b8ac"
 labels = (ROOT/'tests/parity/fixtures/frozen.json').read_bytes()
 assert sha256(labels).hexdigest() == PIN
 with fixture() as (s, db, c):
+    db = db.resolve()  # SQLite NOFOLLOW rejects Darwin system /var aliases.
+
     env = {'PATH':'','HOME':str(db.parent)}
     for i, doc in enumerate(json.loads((ROOT/'fixture.json').read_text())['documents']):
         subprocess.run([ROOT/'cortex-bin','--write-db',db,'remember',f'doc-{i}',doc],
