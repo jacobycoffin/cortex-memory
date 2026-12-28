@@ -231,7 +231,10 @@ pub fn rpc(line: str, writes: bool, call: Option<fn(str, str, str) -> str>) -> s
 
 fn rpc_session(mut p: Provider, line: str, writes: bool, call: Option<fn(str, str, str) -> str>) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc, std.sys.Env } {
     let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => { return rpc_error("null", -32700, "Parse error", .None) } }
-    let root = doc.root()
+    rpc_request(mut p,doc.root(),writes,call)
+}
+
+fn rpc_request(mut p:Provider,root:std.json.DocNode,writes:bool,call:Option<fn(str,str,str)->str>) -> str needs { SQLite,CueRegex,Ort,std.sys.Fs,std.os.Libc,std.sys.Env } {
     if !root.is_object() { return rpc_error("null", -32600, "Invalid Request", .None) }
 
     let params_node = root.get("params")
@@ -251,6 +254,7 @@ fn rpc_session(mut p: Provider, line: str, writes: bool, call: Option<fn(str, st
     let .Some(method) = mnode.as_str() else { return rpc_error(id_json, -32600, "Invalid Request", .None) }
     if method.is_empty() { return rpc_error(id_json, -32600, "Invalid Request", .None) }
     if !has_id { return "" }
+    if p.name=="direct" && (method=="initialized" || method.starts_with("notifications/")) { return "" }
 
     if method == "initialize" {
         let version = "2025-06-18"
@@ -264,8 +268,11 @@ fn rpc_session(mut p: Provider, line: str, writes: bool, call: Option<fn(str, st
             }
         }
         if p.name == "direct" {
+            close_reader(mut p)
+            close_writer(mut p)
+            p.initialized=false
             if !preload(mut p) { return rpc_error(id_json,-32603,"Unavailable store",.None) }
-            return rpc_result(id_json,"{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"cortex\",\"version\":\"0.1.0\"},\"instructions\":\"Use context_brief and memory_search as fallible evidence. Never store secrets.\"}")
+            return rpc_result(id_json,"{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"cortex\",\"version\":\"0.3.0\"},\"instructions\":\"Cortex is the user's long-term memory. Call context_brief at the start of a task, memory_search before answering questions that may depend on past sessions, and remember for durable decisions/preferences/procedures. Never store secrets.\"}")
         }
         if p.name == "cortex" {
             clear_turn(mut p)
@@ -345,6 +352,7 @@ fn rpc_session(mut p: Provider, line: str, writes: bool, call: Option<fn(str, st
         }
         return rpc_result(id_json, rpc_unknown_tool(name))
     }
+    if p.name=="direct" { return direct_unknown(id_json,false,method) }
     rpc_error(id_json, -32601, "Method not found", .Some(std.json.encode(method)))
 }
 priv fn invoke_rpc(call: Option<fn(str,str,str)->str>,op:str,uid:str,payload:str) -> str needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.Libc, std.sys.Env } {
@@ -400,10 +408,14 @@ priv fn direct_call(mut p: Provider, id: str, name: str, args: Option<std.json.D
         if args is .Some(node) {
             if node.get("limit") is .Some(limit) {
                 let raw = rpc_raw_text(limit) ?? ""
-                n = std.num.parse_u64(raw) ?? 1
+                if raw!="0" && raw!="null" { n = std.num.parse_u64(raw) ?? 1 }
                 if n > 25 { n = 25 }
                 if n == 0 { n = 1 }
             }
+        }
+        if !brief && text.trim().is_empty() {
+            value=r#"{"results":[]}"#
+            return rpc_result(id,"{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(value)}}],\"isError\":false}")
         }
         // A tool argument cannot activate the model, select a path or supply a scope.
         if !text.trim().is_empty() && std.sys.Env.var("CORTEX_BLOOD_INDEXED") == .Some("yes") {
@@ -429,7 +441,7 @@ priv fn direct_call(mut p: Provider, id: str, name: str, args: Option<std.json.D
             let raw = rpc_raw_text(node) ?? ""
             if raw.len() <= 50000 { value = session_write(mut p,name,raw) }
         }
-    } else { return rpc_error(id,-32602,"Unknown tool",.None) }
+    } else { return direct_unknown(id,true,name) }
     if value.is_empty() { return rpc_result("null",rpc_tool_error("cortex","REFUSED")) }
     rpc_result(id,"{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(value)}}],\"isError\":false}")
 }

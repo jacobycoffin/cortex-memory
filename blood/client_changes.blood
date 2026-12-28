@@ -1,0 +1,55 @@
+namespace cortex
+
+// Only an exact, still-current local direct write may be revised. Do not
+// modify someone else's reviewed evidence or resurrect a revoked record.
+fn client_correct(db:u64,id:str,revision:u64,text:str) -> str needs { SQLite,CueRegex } {
+    let hash=body_hash(text,false)
+    if hash.is_empty() || revision==0 { return "" }
+    let fields:Vec<str>=[id.clone(),text.clone(),hash]
+    let data=std.json.encode(fields)
+    let eligible="SELECT m.id FROM memories m JOIN blood_direct_origin d ON d.mid=m.id AND d.born=m.created_at AND d.source=m.source_type AND d.body=m.content_hash JOIN memory_versions v ON v.memory_id=m.id AND v.system_to IS NULL AND v.content=m.content WHERE m.id=?1->>0 AND v.version_id=$revision AND m.source_type='mcp' AND m.approval_state='unreviewed' AND m.state='active' AND m.pinned=0 AND m.protected=0 AND ${direct_fence(db,false)}"
+    let holds=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
+    if holds<0 { return "" }
+    if holds!=0 { eligible.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=m.id AND released_at IS NULL)") }
+    let sql="UPDATE memories SET content=?1->>1,content_hash=?1->>2,correction_count=correction_count+1,protected=1,updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id IN ($eligible) AND NOT EXISTS(SELECT 1 FROM memories WHERE content_hash=?1->>2)"
+    if !write_step(db,sql,data) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if !write_step(db,"UPDATE blood_direct_origin SET body=?1->>2 WHERE mid=?1->>0",data) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if !correction_history(db,id) || !write_step(db,"INSERT INTO memory_fts(memory_id,content) VALUES(?1->>0,?1->>1)",data) || !reindex_features(db,id,text) || !present_tx(db,id,false) { return "" }
+    one_row(select_rows(db,"SELECT json_object('id',m.id,'revision',v.version_id,'corrected',json('true')) FROM memories m JOIN memory_versions v ON v.memory_id=m.id AND v.system_to IS NULL AND v.content=m.content WHERE m.id=?1->>0 AND m.content=?1->>1 AND m.content_hash=?1->>2 AND ${direct_fence(db,false)}",data,true))
+}
+
+// No channel column exists in the shared episode schema. The caller must
+// enforce a standalone launch before writing into the replay pool.
+fn client_episode(db:u64,session:str,user:str,assistant:str) -> str needs { SQLite,CueRegex } {
+    if cue(session,r#"^[a-zA-Z0-9_.:-]{1,128}$"#)!=1 || credential(session) { return "" }
+    let parts:Vec<str>=[session.clone(),user.clone(),assistant.clone()]
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i>0 { bytes.push_byte(0) }
+        for j in 0..parts[i].len() { bytes.push_byte(parts[i].byte(j)) }
+    }
+    let digest=hex_digest(bytes.view_of(),64)
+    if digest.is_empty() { return "" }
+    let data=std.json.encode(parts)
+    let sql="INSERT INTO episodes(session_id,user_content,assistant_content,created_at,content_hash) VALUES(?1->>0,?1->>1,?1->>2,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),'$digest') ON CONFLICT(content_hash) DO NOTHING"
+    if !write_step(db,sql,data) { return "" }
+    let created=scalar(db,"SELECT changes()")==1
+    if select_rows(db,"SELECT 1 FROM episodes WHERE content_hash='$digest' AND session_id=?1->>0 AND user_content=?1->>1 AND assistant_content=?1->>2",data,true)!="[1]" { return "" }
+    std.json.encode(created)
+}
+
+// Undo only the immediately following archive. A prior revision cannot
+// reactivate a subsequent archive, a corrected body or a revoked membership.
+fn client_restore(db:u64,id:str,revision:u64) -> str needs { SQLite,CueRegex } {
+    if revision==0 { return "" }
+    let same="SELECT m.id FROM memories m JOIN blood_direct_origin d ON d.mid=m.id AND d.source=m.source_type AND d.born=m.created_at AND d.body=m.content_hash JOIN memory_versions a ON a.memory_id=m.id AND a.system_to IS NULL AND a.state='archived' AND a.content=m.content AND a.system_from=m.updated_at JOIN memory_versions v ON v.memory_id=m.id AND v.version_id=$revision AND v.state='active' AND v.system_to=a.system_from AND v.content=m.content WHERE m.id=?1 AND m.state='archived' AND m.source_type='mcp' AND m.approval_state='unreviewed' AND m.pinned=0 AND m.protected=0 AND v.version_id=(SELECT max(version_id) FROM memory_versions WHERE memory_id=m.id AND version_id<a.version_id) AND EXISTS(SELECT 1 FROM lifecycle_events WHERE memory_id=m.id AND from_state='active' AND to_state='archived' AND reason=a.reason AND created_at=a.system_from)"
+    let holds=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")
+    if holds<0 { return "" }
+    if holds!=0 { same.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=m.id AND released_at IS NULL)") }
+    let sql="UPDATE memories SET state='active',updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id IN ($same)"
+    if !write_step(db,sql,id) || scalar(db,"SELECT changes()")!=1 { return "" }
+    // Recheck current authority inside the transaction, before committing.
+    if !version_tx(db,id,"restore",false) || !write_step(db,"INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) SELECT id,'archived','active','restore',updated_at FROM memories WHERE id=?1",id) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if client_item(db,id,false).is_empty() { return "" }
+    "true"
+}
