@@ -111,6 +111,7 @@ TEST_NATIVE = {
     "tests/parity/password_reset.py": ("password.blood", "auth_io.c"),
     "tests/parity/planner.py": ("planner.blood", "cognition.blood"),
     "tests/parity/policy.py": ("policy.blood", "policy_data.blood"),
+    "tests/parity/privacy.py": ("privacy.blood", "lifecycle.blood", "erase.blood", "policy.blood", "warm.blood", "writer.blood"),
     "tests/parity/preamble.py": ("preamble.blood",),
     "tests/parity/preflight.py": ("preflight.blood", "refinery.blood"),
     "tests/parity/prompt.py": ("prompt.blood",),

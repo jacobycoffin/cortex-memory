@@ -97,10 +97,10 @@ holds here are the deletion and channel decisions already in DIFFERENCES.
 * **R5** — Native encoder and FTS/feature ranking exist (bge.py, reader.py); SQLite vector fusion and cross-encoder selection lack a shared model-backed candidate pool.
 * **R6** — No request worker, revision-keyed background cache or deadline cancellation channel; timings is retrospective only.
 * **R7** — Local model only; network acquisition and profile installation excluded.
-* **S1** — Approved refusal counter replaces secret-bearing redaction flow (P-SEC-01; refusal.py, write_db.py). No per-subject refusal records or legacy receipt scrubber.
-* **S2** — P-SEC-03: Python leaves FTS and embeddings. Certificate scope unresolved; no native erase. erasure_oracle.py characterizes the defect.
-* **S3** — Single-ID holds and reversible suppression (audit.py, lifecycle.py); no custom review dates, expiry worker, bulk commands or deletion. P-SEC-03 for deletion.
-* **S4** — Explicit class grants only (policy.py, consent.py); provider configuration/discovery unavailable and ambiguous or mixed grants fail closed.
+* **S1** — P-SEC-01 refusal counters and fixed-label legacy memory receipts with scrub (refusal.py, write_db.py, privacy.py). No secret-bearing capture, arbitrary labels or per-subject refusal log.
+* **S2** — P-SEC-03 transactional local erase covers FTS, vectors and linked receipts (erase.py, erasure_oracle.py, privacy.py). No backup wiping, ambiguous Unicode matching or scoped deletion.
+* **S3** — Atomic holds, UTC dates, explicit expiry, reversible suppression and confirmed deletion (audit.py, lifecycle.py, privacy.py). No scheduler, custom reasons or protection override.
+* **S4** — Explicit class grants and v3 receipt audit (policy.py, consent.py, privacy.py). Owner-selected store only. No ambient grants or provider configuration discovery.
 * **S5** — Native readiness metadata (readiness.py); no discovery, unsafe file inspection or raw header echo. SQLCipher-enabled target not available for a positive readiness test.
 * **U1** — Headless status and lexical subset only (headless.py, lexical.py). Full CLI routing, output modes and viewer entry points depend on the viewer workstream.
 * **U2** — No HTTP listener, authenticated proxy, assets or pulse endpoint. Viewer/API integration the viewer workstream must define the local serving boundary; no live service authorization.

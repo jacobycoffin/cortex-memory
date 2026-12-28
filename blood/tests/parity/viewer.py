@@ -3,9 +3,10 @@ import http.client, os, secrets, shutil, socket, sys
 from reader import ROOT, Path, isolate, tempfile, subprocess, json, add
 
 
-def request(route, code, payload=None, auth=True, origin=None):
+def request(route, code, payload=None, auth=True, origin=None, extra=None):
     headers = {'Content-Type':'application/json'}
     if auth: headers['Authorization']='Bearer '+token
+    if extra: headers.update(extra)
     if payload is not None or origin: headers['Origin']=origin or url
     con=http.client.HTTPConnection('127.0.0.1',port,timeout=6)
     body=json.dumps(payload) if payload is not None else None
@@ -144,6 +145,12 @@ with tempfile.TemporaryDirectory() as tmp:
             request('/health',401,auth=False)
             assert request('/health',200)['store_schema']==34
             request(route,401,auth=False)
+            request(route,401,extra={'Authorization':'Bearer '+secrets.token_hex(32)})
+            request(route,403,extra={'Host':'foreign.invalid'})
+            request(route,403,extra={'Forwarded':'for=192.0.2.1'})
+            request('/api/trace',401,auth=False)
+            request('/api/trace',404)
+            request(route,403,origin='https://private.invalid')
             request(route,403,origin='https://invalid.example')
             if not enabled:
                 assert not request(route,200)['memories']
@@ -151,7 +158,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 store._conn.execute("update memories set entities_json=? where id in (?,?)",(json.dumps(['Beacon']),a,b));store._conn.commit()
                 for other in (b,c): assert store.add_edge(a,other,'related',evidence_type='manual',explanation='fixture')
             request('/api/memory?id='+a,401,auth=False)
-            assert request('/api/memory?id='+a,200)==store.explain(a)
+            if not enabled: request('/api/memory?id='+a,403)
             if not enabled:
                 store._conn.execute("insert into lifecycle_events(memory_id,from_state,to_state,reason,created_at) values(?,'cold','active','Checked <b>lamp</b>','2099-01-01')",(a,))
                 store._conn.commit()
@@ -163,6 +170,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert request('/api/phone',200)['total']==0
                 with store._conn:
                     store._conn.execute("UPDATE memories SET approval_state='operator_approved'")
+            assert request('/api/memory?id='+a,200)==store.explain(a)
             recent=phone_surface.recent(store)
             observed=request('/api/phone',200)
             for record in recent['items']:
@@ -172,10 +180,24 @@ with tempfile.TemporaryDirectory() as tmp:
                 store._conn.execute("UPDATE memories SET scope_json=? WHERE id=?",(json.dumps({'channel':'amber'}),a))
             assert phone_surface.recent(store)['total']==3
             scoped=request('/api/phone',200)
+            graph=request(route,200)
+            assert graph['stats']=={'memories':2,'edges':0}
+            assert graph['edges']==[] and {item['id'] for item in graph['memories']}=={b,c}
+            assert a not in json.dumps(graph) and 'lantern' not in json.dumps(graph)
+            assert not graph['decision_log'] and not graph['pending']
+            for endpoint in ('/api/attention-learning','/api/pulse','/health','/api/memory?id='+a,'/api/trace'):
+                request(endpoint,403)
+            request('/api/history',403,dict(since='1900-01-01',until='2099-01-01',entity='Beacon'))
             assert scoped['total']==2 and all(row['id']!=a for row in scoped['items'])
             with store._conn:
                 store._conn.execute("UPDATE memories SET scope_json='{}' WHERE id=?",(a,))
             assert request('/api/phone',200)==recent
+            with store._conn:
+                store._conn.execute("insert into meta(key,value) values('blood_privacy_pause','1')")
+            assert request(route,200)['stats']=={'memories':0,'edges':0}
+            assert not request('/api/phone',200)['items']
+            with store._conn:
+                store._conn.execute("delete from meta where key='blood_privacy_pause'")
             expected=store.dashboard_snapshot()
             before=store._conn.execute('pragma data_version').fetchone()[0]
             from _cortex_bench_src import as_of, entity_timeline
@@ -238,4 +260,31 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             server.terminate();server.wait(timeout=5)
     store.close()
+    # The same token must never authorize a different database at the old path.
+    root=Path(tmp)/'active'
+    root.mkdir()
+    db=root/'store.db'
+    def replace_store(label):
+        fresh=Store(db)
+        add(fresh,label)
+        fresh.close()
+        db.chmod(0o600)
+    replace_store('Private store one.')
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    url='http://127.0.0.1:'+str(port)
+    server=subprocess.Popen([binary,'--db',db,'dashboard','--port',str(port),'--no-open'],env=env,text=True,stdout=-1)
+    try:
+        assert server.stdout.readline().strip()==url+'/'
+        request(route,200)
+        db.chmod(0o644)
+        request(route,503)
+        db.chmod(0o600)
+        root.rename(Path(tmp)/'old')
+        root.mkdir()
+        replace_store('Private store two.')
+        request(route,503)
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
     print('snapshot projections, auth, origin, size, stale preview, action change and replay passed')
