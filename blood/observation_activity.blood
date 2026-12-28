@@ -1,0 +1,49 @@
+namespace cortex
+
+// Caller supplies a trusted launch context, never a browser-provided scope.
+// Handles belong to this snapshot only. No durable ID is returned.
+fn search_activity(db:u64,ctx:str) -> str needs { SQLite } {
+    if ctx.is_empty() { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='blood_observation_scope' AND type='table'")==0 {
+        return r#"{"version":1,"events":[],"gap":"no_history"}"#
+    }
+    let sql=r#"WITH scope AS MATERIALIZED (
+        SELECT task_id,stamp FROM blood_observation_scope WHERE channel=?1->>0 AND session=?1->>1
+        AND stamp BETWEEN strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-5 minutes') AND strftime('%Y-%m-%dT%H:%M:%f+00:00','now')
+        ORDER BY stamp DESC,rowid DESC LIMIT 33),
+    recent AS MATERIALIZED (
+        SELECT s.task_id,s.stamp,r.mode,r.prepare_ms,r.selected_count,r.candidate_count,r.rendered_count,t.completed_at,t.outcome,
+            CASE WHEN json_valid(r.stage_ms_json) THEN r.stage_ms_json ELSE '{}' END stages
+        FROM (SELECT * FROM scope LIMIT 32) s
+        LEFT JOIN recall_runs r ON r.task_id=s.task_id AND r.session_id=?1->>1
+        LEFT JOIN memory_traces t ON t.task_id=s.task_id AND t.session_id=?1->>1
+        ORDER BY s.stamp DESC LIMIT 32),
+    timeline AS (SELECT json_object('handle',lower(hex(randomblob(16))),
+        'age_ms',max(0,cast(round((julianday('now')-julianday(stamp))*86400000) AS INTEGER)),
+        'surface',CASE mode WHEN 'provider' THEN 'provider' WHEN 'external_adapter' THEN 'batch' ELSE 'unknown' END,
+        'elapsed_ms',CASE WHEN prepare_ms BETWEEN 0 AND 1e9 THEN round(prepare_ms,3) END,
+        'stage_ms',(SELECT json_group_object(key,round(value,3)) FROM json_each(stages)
+            WHERE key IN ('fts','scoring','select','render') AND type IN ('real','integer') AND value BETWEEN 0 AND 1e9),
+        'candidates',cast(candidate_count AS INTEGER),'selected',cast(selected_count AS INTEGER),
+        'rendered',CASE WHEN mode='external_adapter' THEN cast(rendered_count AS INTEGER) END,
+        'reported_used',CASE WHEN completed_at IS NOT NULL THEN (SELECT count(*) FROM usage_records u WHERE u.task_id=r.task_id AND u.used=1 AND u.resolved_at IS NOT NULL) END,
+        'outcome',CASE WHEN outcome IN ('pending','completed_unlabeled','helpful','validated','corrected','harmful') THEN outcome ELSE 'unknown' END,
+        'gap',CASE WHEN mode IS NULL OR outcome IS NULL THEN 'missing_trace'
+            WHEN (SELECT count(DISTINCT key) FROM json_each(stages) WHERE key IN ('fts','scoring','select','render')
+                AND type IN ('real','integer') AND value BETWEEN 0 AND 1e9)<4 THEN 'missing_timing'
+            WHEN mode='provider' THEN 'downstream_unknown' WHEN completed_at IS NULL THEN 'awaiting_feedback' END,
+        'slots',(SELECT json_group_array(json_object('rank',cast(e.rank AS INTEGER),
+            'rendered',CASE WHEN mode='external_adapter' THEN cast(b.shown AS INTEGER) END,
+            'reported_used',CASE WHEN u.resolved_at IS NOT NULL THEN cast(u.used AS INTEGER) END))
+            FROM (SELECT rank,memory_id FROM recall_events WHERE turn_id=r.task_id AND event_type='ranked' ORDER BY rank LIMIT 32) e
+            LEFT JOIN usage_records u ON u.task_id=r.task_id AND u.memory_id=e.memory_id AND u.session_id=?1->>1
+            LEFT JOIN blood_batch_labels b ON b.usage_id=u.usage_id AND b.channel=?1->>0)) item
+        FROM recent r ORDER BY stamp)
+    SELECT json_object('version',1,'events',json_group_array(json(item)),'gap',
+        CASE WHEN (SELECT count(*) FROM scope)>32 THEN 'truncated' WHEN count(*)=0 THEN 'no_recent_activity' END) FROM timeline"#
+    // A provider-only store has no batch labels.
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='blood_batch_labels'")==0 {
+        sql=std.text.replace(sql,"LEFT JOIN blood_batch_labels b","LEFT JOIN (SELECT NULL usage_id,NULL shown,NULL channel) b")
+    }
+    one_row(select_rows(db,sql,ctx,true))
+}

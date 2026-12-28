@@ -27,7 +27,7 @@ priv fn hermes_begin(mut p:Provider, mut h:HermesState, query:str) -> str needs 
             if !block.text.contains("<") && !block.text.contains(">") { prior=block.text.clone() }
         }
     }
-    let raw=turn_begin(s,compact_query(query),h.ctx,h.options.token_budget,false,h.options.top_k,true)?
+    let raw=turn_begin(s,compact_query(query),h.ctx,h.options.token_budget,false,h.options.top_k,true,false)?
     let turn=try { std.json.decode<HermesTurn>(raw)? } catch { std.json.Bad { .. } => return "" }
     let contents=select_rows(s.db,"SELECT json_quote(m.content) FROM json_each(?1) j JOIN memories m ON m.id=j.value WHERE ${provider_fence()} ORDER BY j.key",std.json.encode(turn.rendered),true)
     let bodies=try { std.json.decode<Vec<str>>(contents)? } catch { std.json.Bad { .. } => return "" }

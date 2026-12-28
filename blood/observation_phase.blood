@@ -1,0 +1,17 @@
+namespace cortex
+
+// Distinct opt-in from the candidate stream. One operation per line.
+// No caller text, IDs or paths. Failures writing diagnostics never change
+// the result of a committed operation.
+fn observation_start() -> u64 needs { SQLite,std.sys.Env } {
+    if std.sys.Env.var("CORTEX_BLOOD_PHASES")!=.Some("stderr") || trace_enabled() { return 0 }
+    SQLite.micros()
+}
+
+fn observation_end(start:u64,phase:str,ok:bool) needs { SQLite,std.sys.Stdio } {
+    if start==0 || (phase!="recall" && phase!="write" && phase!="prune" && phase!="consolidate") { return }
+    let end=SQLite.micros()
+    if end<start { return }
+    let line="{\"version\":1,\"phase\":\"$phase\",\"duration_ms\":${end-start}e-3,\"ok\":${std.json.encode(ok)}}\n"
+    let _=try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(line))?; true } catch { std.sys.IoError { .. } => false }
+}
