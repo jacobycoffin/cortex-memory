@@ -1,0 +1,186 @@
+namespace cortex
+
+// Operator-only contract. Project comes from the trusted launcher. No scope,
+// task or time is inferred from the last request on the stream.
+@derive(std.Json)
+struct Attention {
+    query:str, as_of:str, task:str, selection:str, limit:u64, budget:u64,
+    weight:f64, floor:f64, neighbors:u64, depth:u64, threshold:f64,
+    skip:bool, suppress_preferences:bool, rerank:bool=false
+}
+
+fn allocation(task:str) -> Vec<u64> {
+    let t=lower_ascii(task)
+    if t=="shell" || t=="filesystem" || t=="github" { return [8,900] }
+    if t=="data_analysis" { return [7,800] }
+    if t=="web_research" { return [6,700] }
+    if t=="memory" { return [5,600] }
+    if t=="calendar" || t=="email" { return [4,420] }
+    [6,620]
+}
+
+fn attention_hits(mut pool:Vec<Scored>,a:Attention) -> str {
+    if a.selection=="diverse" { return select_hits(mut pool,a.limit,a.budget,false) }
+    let rows:Vec<Pick>=[]
+    for r in pool {
+        if r.rejection==0 && r.hit.score>0.0 && r.hit.cost>0 { rows.push(r.hit.clone()) }
+    }
+    let density=a.selection=="density"
+    rows.sort_by { x,y =>
+        let left=if density { x.score/x.cost.to_f64() } else { x.score }
+        let right=if density { y.score/y.cost.to_f64() } else { y.score }
+        if left!=right { if left>right { .Less } else { .Greater } }
+        else if x.score==y.score { x.id.cmp(y.id) }
+        else if x.score>y.score { .Less } else { .Greater }
+    }
+    let picks:Vec<Pick>=[]
+    let spent=0u64
+    let minimum:f64=0.0
+    for r in rows {
+        let value=if density { r.score/r.cost.to_f64() } else { r.score }
+        if minimum==0.0 { minimum=value*(if density { 0.35 } else { 0.85 }) }
+        if picks.len()>=a.limit || value<minimum { break }
+        if r.cost>a.budget-spent { continue }
+        spent+=r.cost
+        picks.push(r.clone())
+    }
+    std.json.encode(picks)
+}
+
+fn semantic_evidence(sim:f64,floor:f64) -> f64 {
+    let anchor=maximum(0.45,floor)
+    let ceiling=maximum(0.80,anchor+0.05)
+    if sim<=anchor { return 0.0 }
+    if sim>=ceiling { return 1.0 }
+    let x=(sim-anchor)/(ceiling-anchor)
+    x*x
+}
+
+fn attention_scope(db:u64,project:str,a:Attention) -> str needs { SQLite,CueRegex } {
+    let scope="json(m.scope_json)='{}'"
+    if !project.is_empty() {
+        if project.len()>128 || !safe_field(project) || credential(project) || cue(project,r#"^[a-z0-9_.:-]+$"#)!=1 { return "" }
+        scope="($scope OR json(m.scope_json)=json_object('project','$project'))"
+    }
+    let dated=!a.as_of.is_empty()
+    let gate=applicability(dated)
+    // The only extra hard requirement we can establish is the exact
+    // launcher project. The outer scope predicate excludes all composites.
+    if !project.is_empty() {
+        gate=std.text.replace(gate,"m.context_mode='standalone'","(m.context_mode='standalone' OR (m.context_mode='context_dependent' AND json(m.scope_json)!='{}' AND json(m.entities_json)='[]'))")
+    }
+    let sql="m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND $scope AND $gate"
+    if a.suppress_preferences { sql.push(" AND m.kind!='preference'") }
+    if dated {
+        let at=a.as_of
+        if !safe_field(at) || cue(at,r#"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?(Z|[-+]((0[0-9]|1[0-3]):[0-5][0-9]|14:00))?)?$"#)!=1 ||
+            select_rows(db,"SELECT julianday(?1) IS NOT NULL AND date(substr(?1,1,10),'+0 days') IS substr(?1,1,10)",at,true)!="[1]" { return "" }
+        let start=historical_us("coalesce(m.valid_from,m.created_at)")
+        let stop=historical_us("m.valid_to")
+        let target=historical_us("'$at'")
+        sql.push(" AND $start <= $target AND (m.valid_to IS NULL OR $stop >= $target) AND ((m.valid_from IS NOT NULL AND m.valid_to IS NOT NULL) OR NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id))")
+    }
+    sql
+}
+
+fn attention_prior(fence:str,dated:bool,cap:u64,limit:u64) -> str {
+    let extra="project_hits AS (SELECT m.id FROM memories m WHERE m.context_mode='context_dependent' AND $fence ORDER BY m.metadata_completeness DESC,m.importance DESC,m.updated_at DESC,m.id LIMIT $cap), "
+    let source="SELECT id FROM project_hits"
+    if !dated {
+        let count=std.num.min(limit,2)
+        extra.push("due AS MATERIALIZED (SELECT m.id FROM prospective_items p JOIN memories m ON m.id=p.memory_id WHERE p.status='open' AND m.kind='prospective' AND julianday(p.due_at)<=julianday('now') AND $fence ORDER BY julianday(p.due_at),m.importance DESC,m.id LIMIT $count), ")
+        source.push(" UNION SELECT id FROM due")
+    }
+    // The initial request supplies four arrays, graph and vector lookups
+    // supply two. Never promote a late arrival to a graph restart seed.
+    let sql=prior_projection(false,fence)
+    sql=std.text.replace(sql,"WITH raw AS (","WITH ${extra}raw AS (SELECT id uid,NULL bm,NULL fs,NULL ns,NULL anchor FROM ($source) WHERE json_array_length(?1)>2 UNION ALL ")
+    if dated { return sql }
+    std.text.replace(sql,"'base',","'base',0.18*(id IN due)+")
+}
+
+fn attention_search(path:str,project:str,folder:str,request:str,mut tokenizer:Option<Tokenizer>) -> str needs { SQLite,CueRegex,Ort,std.os.Libc,std.sys.Fs } fails { std.Malformed } {
+    let a=try { std.json.decode<Attention>(request)? } catch { std.json.Bad { .. } => return "" }
+    if a.query.len()>2000 || !safe_field(a.query) || credential(a.query) || a.limit>20 || a.budget>4000 ||
+        a.depth>2 || a.neighbors>128 || a.weight<0.0 || a.weight>100.0 || a.floor< -1.0 || a.floor>1.0 ||
+        a.threshold<0.0 || a.threshold>1.0 || (a.selection!="diverse" && a.selection!="density" && a.selection!="confidence") { return "" }
+    let .Some(plan)=recall_plan(a.query) else { return "" }
+    if a.skip || !plan.needs_memory || a.limit==0 || a.budget==0 { return "[]" }
+    if !a.task.is_empty() && a.task!="auto" {
+        let cap=allocation(a.task)
+        a.limit=std.num.min(a.limit,cap[0])
+        a.budget=std.num.min(a.budget,cap[1])
+    }
+    if !path.starts_with("/") || !safe_field(path) { return "" }
+    let valid=try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
+    if !valid { return "" }
+    let .Some(s)=prepare_rank(path,a.limit) else { return "" }
+    defer release_rank(s)
+    if a.task=="auto" {
+        let cap=allocation(task_class(s.db,a.query))
+        a.limit=std.num.min(a.limit,cap[0])
+        a.budget=std.num.min(a.budget,cap[1])
+    }
+    let fence=attention_scope(s.db,project,a)
+    if fence.is_empty() { return "" }
+    let prior=prepare_read(s.db,attention_prior(fence,!a.as_of.is_empty(),s.cap,a.limit))
+    if prior==0 { return "" }
+    defer SQLite.finalize(prior)
+    let scoped=RankSession {db:s.db,lex:s.lex,features:s.features,cap:s.cap,prior,fence,depth:a.depth,threshold:a.threshold}
+    let vector:Vec<f32>=[]
+    if a.weight>0.0 {
+        if folder.is_empty() { return "" }
+        if !tokenizer.is_some() {
+            if !pinned_encoder(folder) || Ort.load(std.bytes.of_str("$folder/model_optimized.onnx"))!=1 { return "" }
+            tokenizer=Tokenizer.load("$folder/tokenizer.json")
+        }
+        let .Some(tok)=tokenizer else { return "" }
+        let .Some(q)=embedding(tok,a.query) else { return "" }
+        vector=q
+    }
+    fused_snapshot(scoped,vector,a,false,false,a.limit,"")?
+}
+
+// Only a recorded use earns reinforcement. This is a read, never an access.
+fn attention_usage(db:u64,mut pool:Vec<Scored>,threshold:f64) -> bool needs { SQLite } {
+    if pool.is_empty() || scalar(db,"SELECT EXISTS(SELECT 1 FROM access_log WHERE event='used')")==0 { return true }
+    let ids:Vec<str>=[]
+    for row in pool { ids.push(row.hit.id.clone()) }
+    let raw=select_rows(db,"SELECT json_object('id',memory_id,'score',min(0.09,0.03*ln(1.0+count(*)))) FROM access_log WHERE event='used' AND memory_id IN (SELECT value FROM json_each(?1)) GROUP BY memory_id",std.json.encode(ids),true)
+    let boosts=try { std.json.decode<Vec<GraphWeight>>(raw)? } catch { std.json.Bad { .. } => return false }
+    for i in 0..pool.len() {
+        for boost in boosts {
+            if pool[i].hit.id!=boost.id { continue }
+            pool[i].hit.score+=boost.score
+            if pool[i].rejection==4 && pool[i].hit.score>=threshold { pool[i].rejection=0 }
+            break
+        }
+    }
+    true
+}
+
+fn attention_pairs(db:u64,picks:str) -> str needs { SQLite } {
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='near_miss_pairs'")
+    if exists==0 { return picks.clone() }
+    if exists!=1 { return "" }
+    let sql=r#"WITH chosen AS (SELECT key pos,value obj,value->>'id' id,value->>'score' score FROM json_each(?1)),
+        pairs AS (SELECT left_id,right_id FROM near_miss_pairs ORDER BY created_at DESC LIMIT 100000),
+        dropped AS (SELECT CASE WHEN a.score<=b.score THEN a.id ELSE b.id END FROM pairs
+            JOIN chosen a ON a.id=left_id JOIN chosen b ON b.id=right_id)
+        SELECT obj FROM chosen WHERE id NOT IN dropped ORDER BY pos"#
+    select_rows(db,sql,picks,true)
+}
+
+fn pinned_encoder(folder:str) -> bool needs { SQLite } {
+    let digest:Vec<u8>=Vec.filled(32,0)
+    let model=terminated("$folder/model_optimized.onnx")
+    let tokens=terminated("$folder/tokenizer.json")
+    if SQLite.model_digest(model.view_of(),66465124,mut digest.view_of_mut())!=1 || digest_hex(digest,64)!="51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431" { return false }
+    if SQLite.model_digest(tokens.view_of(),711396,mut digest.view_of_mut())!=1 || digest_hex(digest,64)!="d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66" { return false }
+    true
+}
+
+fn trim_semantic(mut neighbors:Vec<SemanticHit>,k:u64) {
+    neighbors.sort_by { a,b => if a.sim==b.sim { a.id.cmp(b.id) } else if a.sim>b.sim { .Less } else { .Greater } }
+    if neighbors.len()>k { neighbors.truncate(k) }
+}

@@ -122,6 +122,11 @@ fn graph_boost(s: RankSession, mut pool: Vec<Scored>) -> bool needs { SQLite } {
 }
 
 fn expand_graph(s:RankSession,mut pool:Vec<Scored>,mut safe:Vec<Candidate>,query:str) -> bool needs { SQLite,CueRegex } fails { std.Malformed } {
+    let trace:Vec<Pick>=[]
+    expand_observed(s,mut pool,mut safe,query,mut trace)?
+}
+
+fn expand_observed(s:RankSession,mut pool:Vec<Scored>,mut safe:Vec<Candidate>,query:str,mut trace:Vec<Pick>) -> bool needs { SQLite,CueRegex } fails { std.Malformed } {
     if pool.is_empty() || scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")==0 { return graph_boost(s,mut pool) }
     let seeds:Vec<Pick>=[]
     for row in pool { seeds.push(row.hit.clone()) }
@@ -132,9 +137,14 @@ fn expand_graph(s:RankSession,mut pool:Vec<Scored>,mut safe:Vec<Candidate>,query
     sql.push(r#" ORDER BY weight DESC,evidence_count DESC LIMIT 288)
         SELECT DISTINCT json_object('id',m.id) FROM adj JOIN memories m ON m.id=adj.id
           WHERE m.id NOT IN (SELECT value->>'id' FROM json_each(?1)) AND "#)
-    sql.push(provider_fence())
+    let fence=if s.fence.is_empty() { provider_fence() } else { s.fence.clone() }
+    if s.depth>1 {
+        sql=std.text.replace(sql,"SELECT DISTINCT json_object('id',m.id) FROM adj",", frontier AS (SELECT m.id FROM adj JOIN memories m ON m.id=adj.id WHERE $fence), second AS (SELECT CASE WHEN src_id IN frontier THEN dst_id ELSE src_id END id FROM edges e WHERE (src_id IN frontier OR dst_id IN frontier) AND weight>0 ${active_association_gate(s.db)} ORDER BY weight DESC,evidence_count DESC LIMIT 288) SELECT DISTINCT json_object('id',m.id) FROM (SELECT id FROM frontier UNION SELECT id FROM second) adj")
+    }
+    sql.push(fence)
     let ids=select_rows(s.db,sql,std.json.encode(seeds),true)
     if ids.is_empty() { return false }
+    if !s.fence.is_empty() && trace_enabled() { trace=seeds.clone() }
     if ids=="[]" { return graph_boost(s,mut pool) }
     let raw=edge_gate(s.db,bound_rows(s.prior,"[$ids,[]]"))
     let extra=try { std.json.decode<Vec<Candidate>>(raw)? } catch { std.json.Bad { .. } => return false }
@@ -144,12 +154,13 @@ fn expand_graph(s:RankSession,mut pool:Vec<Scored>,mut safe:Vec<Candidate>,query
             allowed.push(Pick {id:c.id.clone(),score:-1.0,cost:c.cost})
         }
     }
+    if !trace.is_empty() { for edge in allowed { trace.push(edge.clone()) } }
     if !graph_votes(s,mut pool,mut allowed) { return false }
     for vote in allowed {
         if vote.score<=0.0 { continue }
         for c in extra {
             if c.id!=vote.id { continue }
-            let scored=score_candidates([c.clone()],query,0.16,false)?
+            let scored=score_candidates([c.clone()],query,s.threshold,s.depth>1)?
             if scored.is_empty() { continue }
             scored[0].graph=vote.score
             scored[0].hit.score+=0.06*vote.score
@@ -171,7 +182,7 @@ fn graph_votes(s:RankSession,mut pool:Vec<Scored>,mut neighbors:Vec<Pick>) -> bo
         // With no transitions the common restart factor cancels at peak normalization.
         let sql = if scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)") == 0 {
             "WITH top AS (SELECT value->>'id' id,value->>'score' score FROM json_each(?1) ORDER BY score DESC,id LIMIT 10) SELECT json_object('id',id,'score',score/max(score) OVER ()) FROM top WHERE score>0"
-        } else { graph_sql(false,true,active_association_gate(s.db)) }
+        } else { graph_sql(s.depth>1,true,active_association_gate(s.db)) }
         let boosts = select_rows(s.db,sql,std.json.encode(seeds),true)
         let weights = try { std.json.decode<Vec<GraphWeight>>(boosts)? } catch { std.json.Bad { .. } => return false }
         for i in 0..neighbors.len() {

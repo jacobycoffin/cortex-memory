@@ -1,0 +1,51 @@
+namespace cortex
+
+// Keep repeated terms. Stage one's query_words discards multiplicity, which
+// changes both term saturation and length normalization in this second pass.
+fn attention_terms(text:str) -> Vec<str> needs { CueRegex } {
+    let lower=lower_ascii(text)
+    let stop=" the and for with that this from into over under was were are you your our its it a an of to in on is be as at by or if we i me my do did does "
+    let offsets=spans_for(lower,r#"()([a-z0-9][a-z0-9_'-]*)"#)
+    let tokens:Vec<str>=[]
+    for i in 0..(offsets.len()/2) {
+        let word=cut_text(lower,offsets[i*2],offsets[i*2+1])
+        if word.len()>1 && !stop.contains(" $word ") { tokens.push(word.clone()) }
+    }
+    tokens
+}
+
+fn attention_rerank(db:u64,query:str,safe:Vec<Candidate>,mut pool:Vec<Scored>,threshold:f64) -> bool needs { SQLite,CueRegex } {
+    let q=attention_terms(query)
+    if q.is_empty() || pool.len()<2 { return true }
+    let head:Vec<Pick>=[]
+    for row in pool { head.push(row.hit.clone()) }
+    head.sort_by { x,y => if x.score==y.score { x.id.cmp(y.id) } else if x.score>y.score { .Less } else { .Greater } }
+    let docs:Vec<Vec<str>>=[]
+    for i in 0..std.num.min(head.len(),50) {
+        for c in safe {
+            if c.id==head[i].id { docs.push(attention_terms(c.body)); break }
+        }
+    }
+    if docs.len()!=std.num.min(head.len(),50) { return false }
+    let sql=r#"WITH docs AS MATERIALIZED (SELECT key slot,value body,json_array_length(value) n FROM json_each(?1->1)),
+        stats AS (SELECT count(*) total,avg(n) mean FROM docs),
+        q AS (SELECT value term,count(*) copies FROM json_each(?1->0) GROUP BY value),
+        counts AS (SELECT slot,n,term,copies,count(*) freq FROM docs JOIN json_each(body) j JOIN q ON q.term=j.value GROUP BY slot,term),
+        matches AS (SELECT *,copies*count(*) OVER (PARTITION BY term) df FROM counts),
+        scores AS (SELECT docs.slot,coalesce(sum(copies*ln((total+1.0)/(df+0.5))*freq*2.2/
+                (freq+1.2*(0.25+0.75*docs.n/mean))),0.0) score FROM docs CROSS JOIN stats LEFT JOIN matches USING(slot) GROUP BY docs.slot),
+        span AS (SELECT min(score) low,max(score)-min(score) width FROM scores)
+        SELECT CASE WHEN width>0 THEN 0.05*(score-low)/width ELSE 0.0 END FROM scores CROSS JOIN span ORDER BY slot"#
+    let raw=select_rows(db,sql,"[${std.json.encode(q)},${std.json.encode(docs)}]",true)
+    let delta=try { std.json.decode<Vec<f64>>(raw)? } catch { std.json.Bad { .. } => return false }
+    if delta.len()!=docs.len() { return false }
+    for i in 0..pool.len() {
+        for j in 0..delta.len() {
+            if pool[i].hit.id!=head[j].id { continue }
+            pool[i].hit.score+=delta[j]
+            if pool[i].rejection==4 && pool[i].hit.score>=threshold { pool[i].rejection=0 }
+            break
+        }
+    }
+    true
+}
