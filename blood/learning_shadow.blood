@@ -1,0 +1,96 @@
+namespace cortex
+
+fn learning_shadow_op(op:str) -> bool {
+    op=="authority-shadow" || op=="person-shadow" || op=="calibration-report" || op=="weight-evidence" || op=="procedure-rank" || op=="influence-check" || op=="outcome-report"
+}
+
+fn learning_shadow(db:u64,op:str,arg:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    if op=="authority-shadow" { return authority_shadow(db,arg) }
+    if op=="person-shadow" { return person_shadow(arg) }
+    if op=="influence-check" { return influence_check(db,arg)? }
+    if op=="procedure-rank" { return procedure_rank(db,arg) }
+    if !arg.is_empty() { return "" }
+    if op=="weight-evidence" { return weight_evidence(db) }
+    if op=="outcome-report" {
+        let history=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_outcomes'")==0 { "SELECT NULL memory_id,NULL outcome WHERE 0" } else { "SELECT memory_id,outcome FROM memory_outcomes" }
+        return select_rows(db,"WITH h AS ($history) SELECT json_object('outcomes',count(*),'memories',count(DISTINCT memory_id),'successes',count(*) FILTER(WHERE outcome='success'),'failures',count(*) FILTER(WHERE outcome='failure'),'weighting',json('false'),'note','a failure is a data point, not an accusation: the harmful flag needs several') FROM h","",false)
+    }
+    calibration_report(db)
+}
+
+// Preserve the reference distinction between mean confidence (all) and
+// Brier loss (judged only). Wrong takes precedence even on a used row.
+priv fn calibration_report(db:u64) -> str needs { SQLite } {
+    let wrong="SELECT NULL id WHERE 0"
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='self_corrections'")==1 {
+        wrong.push(" UNION SELECT superseded_id FROM self_corrections WHERE superseded_id<>''")
+    }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='disputes'")==1 {
+        wrong.push(" UNION SELECT left_id FROM disputes WHERE left_id<>winner_id UNION SELECT right_id FROM disputes WHERE right_id<>winner_id")
+    }
+    let sql="WITH wrong_ids AS ($wrong), "
+    sql.push(r#"facts AS (SELECT id,coalesce(nullif(kind,''),'unknown') k,confidence c FROM memories WHERE confidence IS NOT NULL LIMIT 20000),
+        grades AS (SELECT k,c,CASE WHEN id IN (SELECT id FROM wrong_ids) THEN 0
+          WHEN id IN (SELECT memory_id FROM access_log WHERE event='used') THEN 1 END y FROM facts),
+        stats AS (SELECT k,count(*) n,count(y) j,total(y) r,count(*) FILTER(WHERE y=0) w,
+          avg(c) mean,coalesce(avg((c-y)*(c-y)),0) loss,coalesce(avg(y),0) acc FROM grades GROUP BY k),
+        scores AS (SELECT *,CASE WHEN j>=20 AND w>=5 THEN acc END cap FROM stats ORDER BY j DESC,k)
+        SELECT json_object('kinds',json_group_array(json_object('kind',k,'judged',j,'right',cast(r AS INTEGER),'wrong',w,
+        'brier',round(loss,4),'mean_confidence',round(mean,4),'observed_accuracy',round(acc,4),'ceiling',round(cap,4),
+        'overconfident',json(iif(mean>cap+1e-9,'true','false')),
+        'note',CASE WHEN j<20 THEN 'only '||j||' judged fact(s); '||(n-j)||' unjudged'
+         WHEN w<5 THEN w||' wrong of '||j||' judged - too few negatives to calibrate against'
+         WHEN mean>cap+1e-9 THEN 'stated confidence exceeds what this kind has earned'
+         ELSE 'stated confidence is within what this kind has earned' END)),
+        'judged',coalesce(sum(j),0),'total',coalesce(sum(n),0),'judged_share',coalesce(round(total(j)/sum(n),4),0),
+        'note','unjudged facts are excluded: counting them as successes is how a calibration study talks itself into a good number') FROM scores"#)
+    select_rows(db,sql,"",false)
+}
+
+// Last influence for a selected candidate wins. Keep tasks with no resolved
+// candidates. No proposal creation or scoring override.
+priv fn weight_evidence(db:u64) -> str needs { SQLite } {
+    let sql=r#"WITH signals(signal,weight) AS (VALUES ('lexical',0.20),('phrase',0.06),('semantic',0.06),
+        ('activation',0.09),('utility',0.11),('importance',0.06),('confidence',0.05),('source_reliability',0.06),
+        ('currentness',0.06),('memory_type',0.03),('uniqueness',0.02),('graph',0.06),('neighborhood',0.04)),
+        recent AS (SELECT task_id,coalesce(nullif(substr(trim(task_type),1,80),''),'general') t,
+          created_at,candidate_memories_json candidates,influence_json influence FROM memory_traces ORDER BY created_at DESC LIMIT 50000),
+        tasks AS MATERIALIZED (SELECT * FROM recent WHERE julianday(created_at)>=julianday('now','-7 days')),
+        resolved AS MATERIALIZED (SELECT t,c.value->'components' parts,
+          (SELECT i.value->>'influenced' FROM json_each(influence) i
+           WHERE i.value->>'memory_id'=c.value->>'memory_id' AND i.value->>'memory_id'<>''
+           ORDER BY i.key DESC LIMIT 1) used
+          FROM tasks,json_each(candidates) c WHERE c.value->>'selected'=1),
+        counts AS (SELECT t,count(*) n FROM tasks GROUP BY t),
+        samples AS (SELECT t,signal,weight,used,min(1.0,max(0.0,cast(coalesce(parts->>signal,0) AS REAL))) v
+          FROM counts CROSS JOIN signals LEFT JOIN resolved USING(t)),
+        means AS (SELECT t,signal,weight,avg(v) FILTER(WHERE used=1) a,avg(v) FILTER(WHERE used=0) b,
+          count(*) FILTER(WHERE used=1) u,count(*) FILTER(WHERE used=0) d FROM samples GROUP BY t,signal),
+        groups_by_task AS (SELECT t,n,u,d,json_group_array(json_object('signal',signal,'current_weight',weight,
+          'used_mean',round(a,6),'unused_mean',round(b,6),'separation',round(a-b,6),'used_samples',u,'unused_samples',d)) signals
+          FROM counts JOIN means USING(t) GROUP BY t ORDER BY u+d DESC,t)
+        SELECT json_object('lookback_days',7,'minimum_resolved',8,'task_types',json_group_array(json_object(
+          'task_type',t,'tasks',n,'resolved',u+d,'used',u,'precision',round(1.0*u/(u+d),6),'signals',json(signals))),
+          'claim_boundary','Signal separation is observational evidence from attributed selected memories. It does not prove that changing a weight will improve precision.')
+        FROM groups_by_task HAVING NOT EXISTS(SELECT 1 FROM counts WHERE t GLOB '*[^A-Za-z0-9_ -]*')"#
+    select_rows(db,sql,"",false)
+}
+
+priv fn procedure_rank(db:u64,at:str) -> str needs { SQLite,CueRegex } {
+    if select_rows(db,"SELECT julianday(?1) IS NOT NULL",at,true)!="[1]" { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='procedure_outcomes'")==0 { return "[]" }
+    let sql=r#"WITH runs AS (SELECT procedure_id pid,count(*) FILTER(WHERE outcome='success') s,
+        count(*) FILTER(WHERE outcome='failure') f,coalesce(max(0.0,julianday(?1)-max(julianday(at))),0.0) idle
+        FROM procedure_outcomes GROUP BY procedure_id),
+        parts AS (SELECT *,round((s+1.0)/(s+1.5*f+2.0),3) smooth,round(min(1.0,(s+f)/4.0),3) evidence,
+        round(pow(0.5,idle/45.0),3) decay FROM runs),
+        scores AS (SELECT *,round(smooth*evidence*decay,4) score FROM parts)
+        SELECT json_object('procedure_id',pid,'confidence',score,'successes',s,'failures',f,'idle_days',round(idle,1),
+        'parts',json_object('smoothed_success',smooth,'evidence',evidence,'decay',decay),
+        'verdict',CASE WHEN s+f=0 THEN 'untested' WHEN f>s THEN 'suspect' WHEN score>=0.6 THEN 'trusted'
+        WHEN idle>180 THEN 'stale' ELSE 'learning' END) FROM scores
+        WHERE pid NOT GLOB '*[^a-zA-Z0-9_-]*' AND length(pid) BETWEEN 1 AND 80 ORDER BY score DESC,pid LIMIT 20"#
+    let ranked=select_rows(db,sql,at,true)
+    if credential(ranked) { return "" }
+    ranked
+}

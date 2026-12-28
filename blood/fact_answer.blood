@@ -62,3 +62,23 @@ fn fact_answer(db:u64,text:str,constraints:bool) -> str needs { SQLite,CueRegex 
     let verdict=if deny.is_empty() { if support.is_empty() { "unknown" } else { "affirmative" } } else if support.is_empty() { "negative" } else { "both" }
     "{\"support\":${std.json.encode(support)},\"deny\":${std.json.encode(deny)},\"verdict\":\"$verdict\"}"
 }
+
+// Attach a classification only to the exact local body selected by the
+// operator. Imported prose and long documents do not carry a polarity.
+fn polarity_tx(db:u64,uid:str,body:str) -> bool needs { SQLite,CueRegex } {
+    if credential(body) || protected_class(body)!="technical" || body_hash(body,false).is_empty() { return false }
+    let text=lower_ascii(body.trim())
+    let polarity="affirmative"
+    let marker=""
+    if text.is_empty() || text.len()>400 || text.starts_with("vault note:") || text.starts_with("section:") ||
+        text.starts_with("path:") || text.split(". ").len()+text.split("! ").len()+text.split("? ").len()>=6 {
+        polarity="unclassified"
+    } else if fact_negative(text) {
+        let spans=negators(text)
+        marker=cut_text(text,spans[0],spans[1])
+        polarity="negative"
+    }
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS memory_polarity(memory_id TEXT PRIMARY KEY,polarity TEXT NOT NULL,negator TEXT,created_at TEXT NOT NULL)") { return false }
+    let values:Vec<str>=[uid.clone(),polarity,marker]
+    write_step(db,"INSERT INTO memory_polarity VALUES(?1->>0,?1->>1,?1->>2,strftime('%Y-%m-%dT%H:%M:%f+00:00','now')) ON CONFLICT(memory_id) DO UPDATE SET polarity=excluded.polarity,negator=excluded.negator",std.json.encode(values))
+}

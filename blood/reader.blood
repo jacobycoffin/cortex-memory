@@ -182,10 +182,11 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         if ids.len() != 2 && ids.len() != 3 { return "" }
         sql = provenance_sql()
     } else if op == "preamble" { bind_value = false }
-    else if op == "belief" || op == "outcomes" {
+    else if op == "belief" || op == "belief-stale" || op == "outcomes" {
         if !safe_field(arg) || credential(arg) { return "" }
-        if op == "belief" { sql = belief_query() }
+        if op != "outcomes" { sql = belief_query(op=="belief-stale") }
     } else if (op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts") && arg.is_empty() { bind_value=false }
+    else if learning_shadow_op(op) { bind_value=false }
     else if learning_report(op) && arg.is_empty() { bind_value=false }
     else if op=="association-polarity" || op=="relation-proposals" || ((op=="relations-report" || op=="association-report" || op=="episode-support") && arg.is_empty()) { bind_value=false }
     else if op=="tool-choice" || op=="command-evidence" || op=="tool-outcome" || ((op=="tool-links" || op=="tool-call-summary") && arg.is_empty()) { bind_value=false }
@@ -350,6 +351,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         else if op=="triage" { result=triage_preview(db,arg) }
         else if op == "replay" { result = verified_replay(db,arg) }
         else if op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts" { result=replay_counts(db,op) }
+        else if learning_shadow_op(op) { result=learning_shadow(db,op,arg)? }
         else if learning_report(op) { result=learning_counts(db,op) }
         else if op=="association-polarity" { result=association_polarity(arg) }
         else if op=="relation-proposals" { result=relation_proposals(db,arg) }
