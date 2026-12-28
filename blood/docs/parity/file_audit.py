@@ -144,6 +144,9 @@ TEST_NATIVE = {
 # Explicit reviewed mapping for the 18 native evidence files named in
 # tests/parity/REQUESTS.md cells -> differential scripts that exercise them.
 NATIVE_TESTS = {
+    "hermes_profile.blood": ("tests/parity/hermes_host.py",),
+    "hermes_host.blood": ("tests/parity/hermes_host.py",),
+    "hermes_receipts.blood": ("tests/parity/hermes_host.py",),
     "anchoring.blood": ("tests/parity/anchoring_cli.py", "tests/parity/admission.py"),
     "admission.blood": ("tests/parity/admission.py",),
     "admission_limits.blood": ("tests/parity/limits.py",),
@@ -736,8 +739,8 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(('reader.blood','ranking.blood'), ('tests/parity/entity_rank.py',),
                 'Default ASCII whole-name anchors, expansion and scoring for global current primary records. Not Unicode casefolding, historical, large pool limits or all context terms.')
         if path == 'hermes_config.py':
-            native, diff, remaining = done_row(('adapter_config.blood','main.blood'), ('tests/parity/adapter_config.py',),
-                'Explicit stdin preview of known flat scalar defaults and fallback. No general YAML, unknown settings, live discovery, writes or activation.')
+            native, diff, remaining = done_row(('adapter_config.blood','main.blood','hermes_host.blood'), ('tests/parity/adapter_config.py','tests/parity/hermes_host.py'),
+                'Explicit flat scalar preview plus typed synthetic host options. No general YAML, unknown settings, live discovery, writes or activation.')
         if path in ('scripts/check_live_drift.py',):
             native, diff, remaining = done_row(('symbol_drift.blood', 'notes_io.c', 'main.blood'), ('tests/parity/symbol_drift.py',),
                 'Explicit recursive non-Git snapshots, simple ASCII defs, async defs, classes and methods. Lexical subset only; no general Python AST, Git tracking or deployment.')
@@ -934,6 +937,9 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path in ('hermes_provider.py','plugin.yaml'):
             native, diff, remaining = done_row(native + ('provider.blood','builtin_event.blood','main.blood'), diff + ('tests/parity/builtin_event.py',),
                 'Matched declared name, provider registration and standalone builtin add/replace on pending technical records. No hosted hooks, full API or automatic metadata handling.')
+        if path == 'hermes_provider.py':
+            native, diff, remaining = done_row(native + ('hermes_host.blood','hermes_receipts.blood','batch.blood'), diff + ('tests/parity/hermes_host.py',),
+                'Synthetic host callbacks, one outstanding turn, strict current evidence, staged semantic capture and technical episodes. No live Hermes, fleet, full tool API or embedding fusion.')
         if path == 'serializers.py':
             native, diff, remaining = done_row(native + ('reports.blood',), diff + ('tests/parity/console.py',),
                 'Trace and decision list/object fallback for invalid or wrong-shaped JSON. Not all nested values, score rounding or other serializers.')
