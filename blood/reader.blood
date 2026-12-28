@@ -284,7 +284,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         sql = calibration_query()
     } else if op == "stats" && arg.is_empty() {
         sql = stats_query()
-        value = "[${std.json.encode(path)},${size}]"
+        value = "[${std.json.encode(input_path)},${size}]"
     } else {
         sql = operator_query(op)
         if sql.is_empty() || arg.is_empty() { return "" }

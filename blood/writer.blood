@@ -164,11 +164,7 @@ fn change_tx(db: u64, op: str, uid: str, payload: str, grant: str) -> bool needs
     } else if op == "correct" {
         let allowed = "id=$id AND source_type='blood_local' AND state='active' AND approval_state='unreviewed' AND (protected=0 OR correction_count>0) AND pinned=0$fence"
         if !write_step(db,"UPDATE memories SET content=$content,content_hash=$key,confidence=max(0.55,confidence),correction_count=correction_count+1,protected=1,updated_at=$now WHERE $allowed",input) || scalar(db,"SELECT changes()") != 1 { return false }
-        if !version_tx(db,uid,"corrected",false) || !dirty_tx(db,uid,"evidence corrected: corrected") { return false }
-        if !write_step(db,"INSERT INTO access_log(memory_id,event,query,created_at) SELECT id,'corrected','corrected',updated_at FROM memories WHERE id=?1",uid) { return false }
-        let event = "INSERT INTO reconsolidation_events(event_id,memory_id,prior_version_id,new_version_id,trigger_access_at,corrected_at,status) SELECT ${storage_uuid()},id,(SELECT version_id FROM memory_versions WHERE memory_id=?1 ORDER BY version_id DESC LIMIT 1 OFFSET 1),(SELECT max(version_id) FROM memory_versions WHERE memory_id=?1),coalesce(last_used_at,last_retrieved_at),updated_at,'pending' FROM memories WHERE id=?1"
-        if !write_step(db,event,uid) { return false }
-        if !write_step(db,"DELETE FROM memory_embeddings WHERE memory_id=?1",uid) || !write_step(db,"DELETE FROM memory_fts WHERE memory_id=?1",uid) { return false }
+        if !correction_history(db,uid) { return false }
     } else { return false }
     write_step(db,"INSERT INTO memory_fts(memory_id,content) VALUES($id,$content)",input) && reindex_features(db,uid,fields[1]) && present_tx(db,uid,false)
 }
@@ -240,4 +236,12 @@ fn write_db(path: str, op: str, uid: str, payload: str, grant: str) -> str needs
     }
     if SQLite.close(db) != 0 { return "ERROR\n" }
     result
+}
+fn correction_history(db:u64,uid:str) -> bool needs { SQLite } {
+    if !version_tx(db,uid,"corrected",false) || !dirty_tx(db,uid,"evidence corrected: corrected") { return false }
+    if !write_step(db,"INSERT INTO access_log(memory_id,event,query,created_at) SELECT id,'corrected','corrected',updated_at FROM memories WHERE id=?1",uid) { return false }
+    let event = "INSERT INTO reconsolidation_events(event_id,memory_id,prior_version_id,new_version_id,trigger_access_at,corrected_at,status) SELECT ${storage_uuid()},id,(SELECT version_id FROM memory_versions WHERE memory_id=?1 ORDER BY version_id DESC LIMIT 1 OFFSET 1),(SELECT max(version_id) FROM memory_versions WHERE memory_id=?1),coalesce(last_used_at,last_retrieved_at),updated_at,'pending' FROM memories WHERE id=?1"
+    if !write_step(db,event,uid) { return false }
+    if !write_step(db,"DELETE FROM memory_embeddings WHERE memory_id=?1",uid) || !write_step(db,"DELETE FROM memory_fts WHERE memory_id=?1",uid) { return false }
+    true
 }
