@@ -291,7 +291,7 @@ fn recall_db(path: str, query: str, limit: i64) -> (u8, str) needs { SQLite, std
         }
         return (3, recall_error_json(query, "unreadable: unavailable private store"))
     }
-    let name = terminated(path)
+    let name = terminated(sqlite_path(path))
     let handle: Vec<u64> = [0]
     let rc = SQLite.open(name.view_of(), mut handle.view_of_mut(), DB_READ, 0)
     let db = handle[0]

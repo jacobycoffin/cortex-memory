@@ -810,15 +810,28 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path in ('summary_regen.py',):
             native, diff, remaining = done_row(('derivations.blood', 'reader.blood'), ('tests/parity/derivations.py',),
                 'Aggregate excerpt drift for proposed candidates; ASCII whitespace, intact schema, no proposal mutation.')
-        if path in ('rust/crates/cortex-view/src/main.rs', 'rust/crates/cortex-view/src/cli.rs', 'rust/crates/cortex-view/src/pulse.rs', 'rust/crates/cortex-view/src/dream.rs', 'rust/crates/cortex-view/src/run.rs', 'rust/crates/cortex-view/src/lib.rs', 'rust/crates/cortex-view/src/glyphs.rs', 'rust/crates/cortex/src/view.rs'):
-            native, diff, remaining = done_row(('terminal_view.blood', 'pulse.blood', 'main.blood'), ('tests/parity/terminal_view.py',),
-                'Standalone and combined Rust --once pulse/dream on private v34 stores. Pipe output, no ANSI redraw, watch loop, discovery, unavailable-store diagnostics or interval flags.')
-        if path in ('rust/crates/cortex-http/src/config.rs', 'rust/crates/cortex-http/src/lib.rs', 'rust/crates/cortex-http/src/main.rs', 'rust/crates/cortex-http/src/pulse.rs', 'rust/crates/cortex-http/src/reply.rs', 'rust/crates/cortex-http/src/serve.rs', 'rust/crates/cortex-http/src/state.rs', 'rust/crates/cortex-http/src/util.rs'):
-            native, diff, remaining = done_row(('pulse.blood', 'viewer.blood', 'loopback.c'), ('tests/parity/rust_http.py',),
-                'Standalone and combined loopback pulse response/status, query dimensions and freshness. No generic HTTP equivalence, external binding or signal reload.')
-        if path in ('rust/crates/cortex-http/src/assets.rs', 'rust/crates/cortex-http/src/auth.rs'):
-            native, diff, remaining = done_row(('viewer.blood', 'loopback.c'), ('tests/parity/rust_http.py',),
-                'Root HTML status, type, no-store and anonymous refusal on pulse. Rust uses synthetic session cookies; native uses bearer. No matching file cache, sessions, throttling or login routes.')
+        if path_subsystem[path] == 'rust-service' and path.endswith('.rs'):
+            service = ('service.blood', 'main.blood', 'package.blood')
+            paired = ('tests/parity/service.py',)
+            if '/cortex-http/' in path:
+                native, diff, remaining = done_row(
+                    service + ('service_http.blood', 'service_auth.blood', 'service_io.c', 'auth_io.c',
+                               'loopback.c', 'pulse.blood', 'viewer.blood'),
+                    paired + ('tests/parity/rust_http.py',),
+                    'Loopback only, serial connections, explicit upstream, private standard auth files, '
+                    'fresh asset/auth reads instead of caching. No remote deployment or concurrency parity.')
+            elif '/cortex-view/' in path or path.endswith('/view.rs'):
+                native, diff, remaining = done_row(
+                    service + ('terminal_view.blood', 'pulse.blood', 'loopback.c'),
+                    paired + ('tests/parity/terminal_view.py',),
+                    'Pipe polling, one-shot TTY color and interrupt checks. No continuous TTY stress, '
+                    'full timestamp grammar or arbitrary stored labels.')
+            else:
+                native, diff, remaining = done_row(
+                    service + ('headless.blood', 'lexical.blood', 'surface.blood', 'pulse.blood'),
+                    paired + ('tests/parity/headless.py', 'tests/parity/lexical.py'),
+                    'Explicit service dispatch with private local files. Native gated writes replace writer '
+                    'subprocesses. No Rust library ABI, all malformed input diagnostics or writer failure parity.')
         if path.startswith('rust/') and path.endswith('/Cargo.toml'):
             native, diff, remaining = done_row(('package.blood','main.blood','terminal_view.blood','viewer.blood','headless.blood'),
                 ('tests/parity/rust_package.py','tests/parity/rust_http.py','tests/parity/terminal_view.py'),
@@ -907,9 +920,6 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path in ('scripts/install.sh', 'scripts/install_local.sh', 'scripts/smoke_install_upgrade.sh', 'scripts/uninstall_local.sh'):
             native, diff, remaining = done_row(('packaging/offline_lifecycle.sh', 'packaging/install_local.sh', 'packaging/deploy_check.sh'), ('tests/parity/isolated_package.py',),
                 'Explicit detection signals and synthetic install/reinstall/removal data invariants only. Native retains code by reversible detach; Python smoke includes migration. No plugin installation on a real host, loader, timers or updates.')
-        if path in ('rust/crates/cortex-http/src/proxy.rs',):
-            native, diff, remaining = done_row(('viewer.blood',), ('tests/parity/rust_http.py',),
-                'Actual pinned Python handler direct and via both proxies vs native local memory 200/404. No forwarding or cookie sessions in Blood; snapshot 503 vs 200 when upstream is down.')
         if path in ('scripts/deploy_plugin.py', 'scripts/install_git_hooks.sh'):
             native, diff, remaining = done_row(('packaging/source_audit.sh',), ('tests/parity/source_audit.py',),
                 'Trusted disposable repo only. HEAD top-level module inventory counts and configured local pre-push marker; no staging, backup, live deployment, hook execution or native hook installation.')
