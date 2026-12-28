@@ -16,7 +16,7 @@ fn warm_step(db:u64, mut state:WarmState, line:str) -> str needs { SQLite, CueRe
     if req.tick<state.tick || req.query.len()>4096 || credential(req.query) { return "" }
     state.tick=req.tick
     let rev=scalar(db,"PRAGMA data_version")
-    if rev<0 { return "" }
+    if rev<0 || scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
     let value:i32=-1
     if req.op=="clear" && req.query.is_empty() {
         state.memo=.None
@@ -29,7 +29,7 @@ fn warm_step(db:u64, mut state:WarmState, line:str) -> str needs { SQLite, CueRe
             }
         }
         if value<0 {
-            value=scalar(db,"SELECT count(*) FROM memories")
+            value=scalar(db,"SELECT count(*) FROM memories m WHERE ${privacy_local()} AND ${privacy_source()}")
             if value<0 { return "" }
             if req.op=="count" { state.memo_misses+=1 }
             state.memo=.Some(WarmEntry { key:"", revision:rev, tick:req.tick, value, speculative:false })
@@ -53,7 +53,7 @@ fn warm_step(db:u64, mut state:WarmState, line:str) -> str needs { SQLite, CueRe
         }
         if value<0 {
             if !speculative { state.misses+=1 }
-            let rows=select_rows(db,fts_statement(false,40),key,true)
+            let rows=select_rows(db,privacy_candidates(fts_statement(false,40)),key,true)
             if rows.is_empty() { return "" }
             let data=try { std.json.decode<Vec<WarmHit>>(rows)? } catch { std.json.Bad { .. } => return "" }
             value=data.len().to_i32()

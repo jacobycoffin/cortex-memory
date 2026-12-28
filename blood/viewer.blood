@@ -8,11 +8,14 @@ extern service Loopback {
 }
 
 // Local trusted operator view, not a provider. One WAL snapshot per refresh.
-fn dashboard(path: str, reviews: bool) -> str needs { SQLite, std.os.Libc } {
+fn dashboard(path: str, reviews: bool) -> str needs { SQLite, CueRegex, std.os.Libc } {
     let db = surface_open(path,false)
     if db == 0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    let ids=viewer_ids(db)
+    if ids.is_empty() { return "" }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 || !viewer_complete(db,ids) { return viewer_projection(db,ids) }
     let stats = one_row(select_rows(db,stats_query(),"[\"\",0]",true))
     if stats.is_empty() { return "" }
     let counts = one_row(select_rows(db,"SELECT json_remove(?1,'$$.db_bytes','$$.db_path')",stats,true))
@@ -127,7 +130,7 @@ priv fn review_http(path: str, body: str, apply: bool) -> str needs { SQLite, Cu
     http_reply("200 OK","application/json","{\"preview\":\"$hash\",\"rows\":$rows}")
 }
 
-priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc } {
+priv fn answer_http(mut writes:Vec<u64>,fd: i32, path: str, host: str, token: str, reviews: bool) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc } {
     let data = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(4096,0)
     let end: u64 = 0
@@ -162,6 +165,7 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
         if seen.contains(key) || key == "transfer-encoding" { return http_status("400 Bad Request") }
         seen.push(key.clone())
         let value = cut_text(line,key.len()+1,line.len()).trim()
+        if key=="forwarded" || key.starts_with("x-forwarded-") || key=="x-real-ip" { return http_status("403 Forbidden") }
         if key == "host" { found = value == host }
         if key == "authorization" { auth = value == "Bearer $token" }
         if key == "origin" {
@@ -177,6 +181,12 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
     if route == "GET / HTTP/1.1" { return http_reply("200 OK","text/html",viewer_html()) }
     if route == "GET /viewer.js HTTP/1.1" { return http_reply("200 OK","text/javascript",viewer_js()) }
     if !auth { return http_status("401 Unauthorized") }
+    if route!="GET /api/snapshot HTTP/1.1" && route!="GET /api/phone HTTP/1.1" {
+        let gate=surface_open(path,false)
+        if gate==0 { return http_status("503 Unavailable") }
+        defer SQLite.close(gate)
+        if !exec_sql(gate,"BEGIN") || scalar(gate,"SELECT ${privacy_open()}")!=1 || !viewer_complete(gate,viewer_ids(gate)) { return http_status("403 Forbidden") }
+    }
     if route=="GET /health HTTP/1.1" {
         let result=viewer_health(path)
         if result.is_empty() { return http_status("503 Unavailable") }
@@ -220,11 +230,15 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
     let text = data.to_str() ?? ""
     if text.len() != end+length { return http_status("400 Bad Request") }
     if history { return historical(path,cut_text(text,end,text.len())) }
+    if apply { writes.push(1) }
     review_http(path,cut_text(text,end,text.len()),apply)
 }
 
 fn viewer(path: str, port: u64, token: str, reviews: bool) needs { Loopback, SQLite, CueRegex, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
     if token.len()<32 || token.len()>128 || cue(token,r#"^[a-z0-9_-]+$"#)!=1 || dashboard(path,reviews).is_empty() { std.os.exit(2) }
+    let anchor=surface_open(path,false)
+    if anchor==0 { std.os.exit(2); return }
+    defer SQLite.close(anchor)
     let server = Loopback.listen(port)
     if server < 0 { std.os.exit(2) }
     let host = "127.0.0.1:$port"
@@ -233,7 +247,14 @@ fn viewer(path: str, port: u64, token: str, reviews: bool) needs { Loopback, SQL
         let fd = Loopback.accept(server)
         if fd == -2 { return }
         if fd < 0 { std.os.exit(1) }
-        let response = answer_http(fd,path,host,token,reviews)
+        let revision=scalar(anchor,"PRAGMA data_version")
+        let response=http_status("503 Unavailable")
+        let private_store=try { private_size(path)?.is_some() } catch { std.os.Errno { .. } => false }
+        if revision>=0 && private_store && SQLite.same_file(anchor)==1 {
+            let writes:Vec<u64>=[]
+            response=answer_http(mut writes,fd,path,host,token,reviews)
+            if SQLite.same_file(anchor)!=1 || (scalar(anchor,"PRAGMA data_version")!=revision && writes.is_empty() ) { response=http_status("503 Unavailable") }
+        }
         let _ = Loopback.finish(fd,std.bytes.of_str(response))
     }
 }

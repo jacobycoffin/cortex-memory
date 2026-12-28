@@ -28,6 +28,7 @@ priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str
     if db == 0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,if showing { "BEGIN" } else { "BEGIN IMMEDIATE" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
     // Resolve all prefixes before changing any status. An ambiguous prefix must
     // never become unique just because an earlier argument consumed its rival.
     let targets:Vec<str>=[]

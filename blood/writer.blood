@@ -124,7 +124,9 @@ fn change_tx(db: u64, op: str, uid: str, payload: str, grant: str) -> bool needs
     let holds = scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'")
     if holds < 0 { return false }
     let fence = if holds == 0 { "" } else { " AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=memories.id AND released_at IS NULL)" }
-    if op == "outcome" { return outcome_tx(db,uid,payload) }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 { return false }
+    if op=="archive" || op=="restore" || op=="correct" || op=="link" { fence.push(" AND ${privacy_local()}") }
+    if op == "outcome" { return select_rows(db,"SELECT 1 FROM memories WHERE id=?1 AND state IN ('active','cold') AND ${privacy_local()}$fence",uid,true)=="[1]" && outcome_tx(db,uid,payload) }
     if op == "vault-note" { return document_tx(db,uid,payload,fence) }
     if op == "archive" || op == "restore" { return payload == "manual" && state_tx(db,uid,op,fence) }
     if op == "link" { return link_tx(db,uid,payload,fence) }
@@ -198,7 +200,8 @@ priv fn batch_tx(db: u64, events: Vec<Vec<str>>) -> bool needs { SQLite, CueRege
     exec_sql(db,"COMMIT")
 }
 
-fn write_db(path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    let path=sqlite_path(input_path)
     let reject = refused_write("",uid,payload)
     let events: Vec<Vec<str>> = []
     if !reject && op == "batch" {
@@ -219,6 +222,7 @@ fn write_db(path: str, op: str, uid: str, payload: str, grant: str) -> str needs
     if db == 0 { return "ERROR\n" }
     let result = "ERROR\n"
     if rc == 0 && exec_sql(db,"PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE") && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if scalar(db,"SELECT ${privacy_open()}")!=1 { SQLite.close(db); return "ERROR\n" }
         if reject {
             if refusal_tx(db) { result = "REFUSED\n" }
         } else if op == "workflow" && grant == "technical" {

@@ -39,7 +39,7 @@ async function api(route, payload) {
     if (res.status===409) throw Error('Review changed. Refresh before deciding.');
     if (!res.ok) throw Error('Request refused.');
     const result=await res.json(); if(current===generation) return result;
-  } catch(e) { if(current===generation) el('status').textContent=e.message; }
+  } catch(e) { if(current===generation){lock();el('status').textContent=e.message;} }
 }
 function list() {
   rows.replaceChildren(); trail=[];
@@ -134,6 +134,7 @@ el('timeline').onclick=()=>{
 el('health').onclick=()=>{
   rows.replaceChildren();trail=[];
   const a=data.attention_learning,r=data.refinery;
+  if(!a||!r){add('p','Full reports are unavailable in this view.');return;}
   add('article','Library · '+r.view_counts.all+' records');
   add('p',r.view_counts.readable+' readable · '+r.view_counts.reference+' reference · '+r.needs_clarity_count+' need clarity');
   add('small',r.presentations.stale+' stale presentations · '+r.presentations.missing+' missing');
@@ -148,6 +149,21 @@ async function refresh(){
   el('summary').textContent=data.stats.memories+' memories · '+data.stats.edges+' links';
   el('inbox').textContent='Review ('+data.pending.length+')';list();
 }
+// Expire the displayed snapshot on revocation, replacement or loss of
+// authentication. Do not reuse the result across lock or unlock cycles.
+let polling=false;
+setInterval(async()=>{
+  if(!key||!data||polling)return;
+  polling=true;
+  const current=generation;
+  try{
+    const res=await fetch('/api/snapshot',{headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(4000)});
+    const fresh=res.ok?await res.json():null;
+    if(current===generation&&(!fresh||JSON.stringify(fresh)!==JSON.stringify(data)))lock();
+  }catch(e){if(current===generation)lock();}
+  finally{polling=false;}
+},5000);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)lock();});
 el('unlock').onsubmit=e=>{e.preventDefault();key=el('key').value;el('key').value='';refresh();};
 el('lock').onclick=lock;el('inbox').onclick=inbox;el('refresh').onclick=refresh;
 el('search').onsubmit=e=>{e.preventDefault();list();};window.addEventListener('pagehide',lock);

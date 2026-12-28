@@ -34,7 +34,7 @@ fn triage_preview(db:u64,arg:str) -> str needs { SQLite } {
     select_rows(db,sql,"",false)
 }
 
-priv fn life_plan(db: u64) -> bool needs { SQLite } {
+fn life_plan(db: u64) -> bool needs { SQLite } {
     if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='memory_volatility'") != 0 {
         if !exec_sql(db,"INSERT INTO volatility SELECT memory_id,CASE volatility WHEN 'ephemeral' THEN 0.5 WHEN 'seasonal' THEN 0.75 WHEN 'durable' THEN 1.5 ELSE 1 END FROM memory_volatility") { return false }
     }
@@ -94,7 +94,7 @@ priv fn walk_receipt(db: u64) -> bool needs { SQLite } {
     exec_sql(db,sql) && scalar(db,"SELECT changes()") == 1
 }
 
-priv fn life_one(db: u64, op: str, uid: str) -> bool needs { SQLite } {
+fn life_one(db: u64, op: str, uid: str) -> bool needs { SQLite } {
     if !exec_sql(db,"CREATE TABLE IF NOT EXISTS suppressions(memory_id TEXT PRIMARY KEY,reason TEXT,until TEXT,created_at TEXT NOT NULL)") { return false }
     let sql = "INSERT INTO moves SELECT id,state,'active','restore ladder: restored' FROM memories WHERE id=?1 AND state IN ('active','cold','archived','tombstoned','suppressed')"
     if op == "suppress" {
@@ -146,7 +146,8 @@ fn lifecycle(path: str, op: str, uid: str) -> str needs { SQLite, CueRegex, std.
     lifecycle_cutoff(path,op,uid,0.78)?
 }
 
-fn lifecycle_cutoff(path:str,op:str,uid:str,threshold:f64) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+fn lifecycle_cutoff(input_path:str,op:str,uid:str,threshold:f64) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    let path=sqlite_path(input_path)
     if !threshold.is_finite() || threshold<0.0 { return "" }
     if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() || refused_write("",uid,"") { return "" }
     let handle: Vec<u64> = [0]

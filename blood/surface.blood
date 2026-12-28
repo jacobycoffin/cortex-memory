@@ -26,6 +26,7 @@ fn direct_write(path: str, name: str, args: str, cli_mode: bool) -> str needs { 
 // Caller must close or roll back any transaction left open on early return.
 fn direct_write_tx(db: u64, name: str, args: str, cli_mode: bool) -> str needs { SQLite, CueRegex, std.os.Libc } {
     if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
     // Inspect decoded values before deriving keys or trusting any metadata.
     let raw = select_rows(db,"SELECT json_quote(value) FROM json_tree(?1) WHERE type='text'",args,true)
     let fields = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
@@ -377,10 +378,13 @@ fn direct_render(s:RankSession,picks:str,pool:Vec<Scored>,audit:str,brief:bool,l
     text
 }
 
-fn direct_stats(path: str) -> str needs { SQLite, std.os.Libc } {
+fn direct_stats(path: str) -> str needs { SQLite, CueRegex, std.os.Libc } {
     let db = surface_open(path,false)
     if db == 0 { return "" }
     defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
+    // Do not let aggregate counters enumerate other projects or hidden rows.
+    if scalar(db,"SELECT count(*) FROM memories m WHERE (${direct_fence(db,false)}) IS NOT TRUE")!=0 { return "" }
     let sql = "SELECT json_object('memories',(SELECT count(*) FROM memories),'edges',(SELECT count(*) FROM edges),'episodes',(SELECT count(*) FROM episodes),'recall_runs',(SELECT count(*) FROM recall_runs),'pending_memory_creation_proposals',(SELECT count(*) FROM memory_creation_proposals WHERE status='pending'),'states',(SELECT json_group_object(k,n) FROM (SELECT state k,count(*) n FROM memories GROUP BY state)),'semantic_recall',json('false'),'preload',json('false'))"
     one_row(select_rows(db,sql,"",false))
 }

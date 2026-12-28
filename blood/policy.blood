@@ -25,6 +25,14 @@ fn protected_class(text: str) -> str needs { CueRegex } {
             seen = name.clone()
         }
     }
+    if class_hit(normalized,"legal") {
+        if seen!="technical" || class_hit(normalized,"third_party_personal") { return "deny" }
+        return "legal"
+    }
+    if class_hit(normalized,"third_party_personal") && seen!="relationship" {
+        if seen!="technical" { return "deny" }
+        return "third_party_personal"
+    }
     seen
 }
 

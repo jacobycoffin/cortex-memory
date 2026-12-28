@@ -284,7 +284,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         sql = calibration_query()
     } else if op == "stats" && arg.is_empty() {
         sql = stats_query()
-        value = "[${std.json.encode(path)},${size}]"
+        value = "[${std.json.encode(input_path)},${size}]"
     } else {
         sql = operator_query(op)
         if sql.is_empty() || arg.is_empty() { return "" }
@@ -449,7 +449,8 @@ fn open_rank(path: str, limit: u64, trial: bool) -> Option<RankSession> needs { 
     open_lookup(path,limit,trial,false,false)
 }
 
-fn open_lookup(path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Option<RankSession> needs { SQLite } {
+fn open_lookup(input_path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Option<RankSession> needs { SQLite } {
+    let path=sqlite_path(input_path)
     if trial && (archive || evidence) { return .None }
     let name = terminated(path)
     let handle: Vec<u64> = [0]
@@ -461,9 +462,9 @@ fn open_lookup(path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Opti
         return .None
     }
     let cap = if limit > 5 { limit*8 } else { 40 }
-    let lex=lookup_filter(fts_statement(false,cap),archive,evidence)
+    let lex=lookup_filter(privacy_candidates(fts_statement(false,cap)),archive,evidence)
     // Python feature_search does not receive evidence_lookup.
-    let features=lookup_filter(feature_statement(cap),archive,false)
+    let features=lookup_filter(privacy_candidates(feature_statement(cap)),archive,false)
     let s = RankSession {db,cap,lex:prepare_read(db,lex),features:prepare_read(db,features),prior:prepare_read(db,rank_statement())}
     if s.lex == 0 || s.features == 0 || s.prior == 0 { release_rank(s); return .None }
     .Some(s)
@@ -658,7 +659,7 @@ priv fn entity_phrase(text:str) -> str fails { std.Malformed } {
 
 priv fn entity_pool(db:u64,query:str,cap:u64) -> str needs { SQLite } fails { std.Malformed } {
     if scalar(db,"SELECT EXISTS(SELECT 1 FROM memories WHERE entities_json!='[]')")==0 { return "[]" }
-    let source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.context_mode='standalone' AND m.scope_json='{}' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes') AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') "
+    let source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND ${privacy_source()} AND m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.context_mode='standalone' AND m.scope_json='{}' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes') AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') "
     let raw=select_rows(db,"SELECT json_quote(name) FROM (SELECT e.value name $source GROUP BY e.value ORDER BY count(*) DESC LIMIT 2000) WHERE length(trim(name))>=3 AND name GLOB '*[a-zA-Z]*' AND instr(name,'›')=0 ORDER BY length(name) DESC,lower(name),name","",false)
     let names=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "[]" }
     let padded=" ${entity_phrase(query)?} "

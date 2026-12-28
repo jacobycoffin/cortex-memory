@@ -1,0 +1,152 @@
+namespace cortex
+
+// No bearer identity in query text. Owner is the private store selected by the
+// host. Rows with explicit additional requirements need a separate grant.
+fn privacy_open() -> str {
+    "NOT EXISTS(SELECT 1 FROM meta WHERE key='blood_privacy_pause')"
+}
+
+// Used before LIMIT on FTS and feature candidates, including cache fills.
+fn privacy_candidates(sql:str) -> str {
+    std.text.replace(sql,"WHERE m.state IN","WHERE ${privacy_source()} AND json(m.scope_json)='{}' AND m.context_mode IN ('standalone','context_dependent') AND m.state IN")
+}
+
+fn privacy_local() -> str {
+    "scope_json='{}' AND context_mode='standalone' AND preconditions_json='{}' AND applicable_systems_json='[]' AND applicable_versions_json='[]'"
+}
+
+// Follow no implicit grants through derived evidence. A future adapter can
+// replace this conservative veto only with validation of the entire ancestry.
+fn privacy_source() -> str {
+    "${privacy_open()} AND m.dirty=0 AND NOT EXISTS(SELECT 1 FROM memory_dependencies dep WHERE dep.memory_id=m.id)"
+}
+
+fn privacy_request(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    if args.len()<3 || args.len()>104 { return "" }
+    let op=args[2]
+    if op=="delete" {
+        if args.len()!=4 && (args.len()!=7 || args[4]!="--confirm" || args[5]!=args[3]) { return "" }
+        let confirm=if args.len()==7 { args[5].clone() } else { "" }
+        let token=if args.len()==7 { args[6].clone() } else { "" }
+        return erase_plan(args[1],args[3],confirm,token,"local-id",true)
+    }
+    let db=surface_open(args[1],true)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
+    let result=privacy_tx(db,args)
+    if result.is_empty() || !exec_sql(db,"COMMIT") { return "" }
+    result
+}
+
+priv fn privacy_tx(db:u64,args:Vec<str>) -> str needs { SQLite,CueRegex } {
+    let op=args[2]
+    if args.len()==3 {
+        if op=="pause" || op=="resume" {
+            let sql=if op=="pause" { "INSERT OR REPLACE INTO meta(key,value) VALUES('blood_privacy_pause','1')" } else { "DELETE FROM meta WHERE key='blood_privacy_pause'" }
+            if !exec_sql(db,sql) { return "" }
+        } else if op=="expire" {
+            if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='suppressions'")==0 { return "{\"lifted\":0}" }
+            if !exec_sql(db,"INSERT INTO moves SELECT id,state,'active','suppression lifted' FROM suppressions s JOIN memories m ON m.id=s.memory_id,clock WHERE state='suppressed' AND julianday(s.until)<=julianday(stamp) AND id NOT IN guarded") || !life_apply(db) { return "" }
+            let n=scalar(db,"SELECT count(*) FROM moves")
+            if n<0 || !exec_sql(db,"DELETE FROM suppressions WHERE memory_id IN (SELECT id FROM moves)") || scalar(db,"SELECT changes()")!=n { return "" }
+            return "{\"lifted\":$n}"
+        } else if op!="status" { return "" }
+        return privacy_status(db)
+    }
+    if op=="policy" && args.len()==6 { return policy_receipt(db,args[3],args[4],args[5]) }
+    if op=="redaction" || op=="scrub" {
+        if args.len()!=4 { return "" }
+        return legacy_receipt(db,args[3],op=="scrub")
+    }
+    let dated=op=="hold" || op=="suppress"
+    if !dated && op!="release" && op!="unsuppress" { return "" }
+    let start:u64=if dated { 4 } else { 3 }
+    if args.len()<=start { return "" }
+    let date=if dated { args[3].clone() } else { "" }
+    if dated && date!="-" && (date.len()!=10 || select_rows(db,"SELECT 1 WHERE date(?1,'+0 days')=?1",date,true)!="[1]") { return "" }
+    let seen:Vec<str>=[]
+    for i in start..args.len() {
+        let uid=args[i]
+        if uid.len()>128 || !safe_field(uid) || credential(uid) || seen.contains(uid) { return "" }
+        seen.push(uid.clone())
+        if op=="hold" || op=="release" {
+            if hold_tx(db,op,uid).is_empty() { return "" }
+        } else {
+            if !exec_sql(db,"DELETE FROM moves") || !life_one(db,op,uid) { return "" }
+        }
+        if dated && date!="-" {
+            let pair:Vec<str>=[uid.clone(),date.clone()]
+            let field=if op=="hold" { "legal_holds SET review_at" } else { "suppressions SET until" }
+            if !write_step(db,"UPDATE $field=(?1->>1)||'T00:00:00+00:00' WHERE memory_id=?1->>0",std.json.encode(pair)) || scalar(db,"SELECT changes()")!=1 { return "" }
+        }
+    }
+    "{\"processed\":${seen.len()}}"
+}
+
+priv fn privacy_status(db:u64) -> str needs { SQLite } {
+    let sql="SELECT json_object('paused',NOT (${privacy_open()}),'suppressed',count(*) FILTER(WHERE state='suppressed'),'tombstoned',count(*) FILTER(WHERE state='tombstoned')"
+    let tables:Vec<str>=["legal_holds","suppressions","redaction_receipts","deletions","rtbf_certificates","sensitive_policy_decisions","consent_decisions","secret_refusals"]
+    for t in tables {
+        let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='$t'")
+        if exists<0 { return "" }
+        let count=if t=="secret_refusals" { "coalesce(sum(count),0)" } else { "count(*)" }
+        let condition=if t=="legal_holds" { " WHERE released_at IS NULL" } else { "" }
+        let value=if exists==0 { "0" } else { "(SELECT $count FROM $t$condition)" }
+        sql.push(",'$t',$value")
+        if t=="legal_holds" || t=="suppressions" {
+            let label=if t=="legal_holds" { "due" } else { "expired" }
+            let where=if t=="legal_holds" { "released_at IS NULL AND julianday(review_at)" } else { "julianday(until)" }
+            let due=if exists==0 { "0" } else { "(SELECT count(*) FROM $t WHERE $where<=julianday('now'))" }
+            sql.push(",'$label',$due")
+        }
+    }
+    one_row(select_rows(db,"$sql) FROM memories","",false))
+}
+
+// The operator evaluates an existing row. No arbitrary content, labels or
+// grants are persisted. This receipt cannot authorize a later operation.
+priv fn privacy_body(db:u64,uid:str) -> str needs { SQLite,CueRegex } {
+    if !safe_field(uid) || uid.len()>128 || credential(uid) { return "" }
+    let rows=select_rows(db,"SELECT json_quote(content) FROM memories WHERE id=?1 AND ${privacy_local()} AND length(CAST(content AS BLOB)) BETWEEN 1 AND 8192",uid,true)
+    let bodies=try { std.json.decode<Vec<str>>(rows)? } catch { std.json.Bad { .. } => return "" }
+    if bodies.len()!=1 { return "" }
+    bodies[0].clone()
+}
+
+priv fn policy_receipt(db:u64,uid:str,action:str,grant:str) -> str needs { SQLite,CueRegex } {
+    if action!="recall" && action!="derive" && action!="export" { return "" }
+    let body=privacy_body(db,uid)
+    if body.is_empty() || credential(body) { return "" }
+    let d=sensitive_decision(body,action,grant,3)
+    if grant!="-" && !d.consented { return "" }
+    let hash=hex_digest(std.bytes.of_str(body),16)
+    if hash.len()!=16 || !exec_sql(db,"CREATE TABLE IF NOT EXISTS sensitive_policy_decisions(content_hash TEXT NOT NULL,action TEXT NOT NULL,domain TEXT NOT NULL,decision TEXT NOT NULL,rule_id TEXT NOT NULL,policy_version INTEGER NOT NULL,decided_at TEXT NOT NULL,memory_id TEXT,PRIMARY KEY(content_hash,action))") { return "" }
+    if !write_step(db,"INSERT OR REPLACE INTO sensitive_policy_decisions SELECT '$hash','$action','${d.domain}','${d.decision}','${d.rule_id}',3,stamp,?1 FROM clock",uid) || scalar(db,"SELECT changes()")!=1 { return "" }
+    std.json.encode(d)
+}
+
+priv fn legacy_receipt(db:u64,uid:str,scrub:bool) -> str needs { SQLite,CueRegex } {
+    if !safe_field(uid) || uid.len()>128 || credential(uid) || select_rows(db,"SELECT 1 FROM guarded WHERE id=?1",uid,true)!="[]" { return "" }
+    if !exec_sql(db,"CREATE TABLE IF NOT EXISTS redaction_receipts(receipt_id TEXT PRIMARY KEY,subject_id TEXT NOT NULL,subject_kind TEXT NOT NULL,labels TEXT NOT NULL,count INTEGER NOT NULL,created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_redaction_receipts_subject ON redaction_receipts(subject_id)") { return "" }
+    if scrub {
+        if !write_step(db,"DELETE FROM redaction_receipts WHERE subject_id=?1 AND subject_kind='memory'",uid) { return "" }
+        return "{\"removed\":${scalar(db,"SELECT changes()")}}"
+    }
+    let body=privacy_body(db,uid)
+    if body.is_empty() { return "" }
+    let names:Vec<str>=["api key","aws key","github token","google key","jwt","private key","slack token"]
+    let joined=""
+    let n:u64=0
+    for name in names {
+        if lower_ascii(body).contains("[redacted $name]") {
+            if n>0 { joined.push(",") }
+            joined.push(name)
+            n+=1
+        }
+    }
+    if n==0 || credential(body) { return "" }
+    let key=hex_digest(std.bytes.of_str("$uid:$joined"),20)
+    if key.len()!=20 || !write_step(db,"INSERT INTO redaction_receipts SELECT '$key',?1,'memory','$joined',$n,stamp FROM clock WHERE true ON CONFLICT(receipt_id) DO UPDATE SET count=excluded.count WHERE subject_id=excluded.subject_id AND subject_kind='memory' AND labels=excluded.labels",uid) || scalar(db,"SELECT changes()")!=1 { return "" }
+    "{\"count\":$n}"
+}

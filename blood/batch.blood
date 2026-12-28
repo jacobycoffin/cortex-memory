@@ -238,6 +238,7 @@ fn batch_command(path: str, op: str, arg: str, cap: u64) -> str needs { SQLite, 
         let .Some(s)=prepare_rank(path,6) else { return "" }
         defer release_rank(s)
         if !command(s.db,"BEGIN") || scalar(s.db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+        if scalar(s.db,"SELECT ${privacy_open()}")!=1 { return "" }
         if op=="session-preview" { return session_preview(s.db,arg,ctx) }
         let result=session_rewrite(s.db,arg,ctx)
         if result.is_empty() { return "" }
@@ -247,6 +248,7 @@ fn batch_command(path: str, op: str, arg: str, cap: u64) -> str needs { SQLite, 
     defer release_rank(s)
     if !exec_sql(s.db,"BEGIN IMMEDIATE") || scalar(s.db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
     let out = ""
+    if scalar(s.db,"SELECT ${privacy_open()}")!=1 { return "" }
     if !exec_sql(s.db,"CREATE TABLE IF NOT EXISTS blood_turn_origin(mid TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE, body TEXT NOT NULL,born TEXT NOT NULL,ctx TEXT NOT NULL)") || select_rows(s.db,"CREATE TEMP TABLE launch AS SELECT ?1 ctx",ctx,true)!="[]" { return "" }
     if op=="remember" { out = turn_remember(s.db,arg) }
     if op=="begin" { out = turn_begin(s,arg,ctx,cap,std.sys.Env.var("CORTEX_BLOOD_REWRITE")==.Some("yes"))? }
