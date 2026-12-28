@@ -53,7 +53,7 @@ def run(name, src):
         if name == 'context':
             for module in ('package','contract','policy'):
                 shutil.copy(ROOT/'research/preference'/(module+'.blood'), home)
-            shutil.copy(ROOT/'tests/port/context.blood', home)
+            shutil.copy(ROOT/'tests/port/context.blood.in', Path(home)/'context.blood')
             compiler = shutil.which('blood')
             assert compiler, 'Blood compiler missing'
             result = locked([compiler,'test','--engine','vm','--timeout','60'], cwd=home,
