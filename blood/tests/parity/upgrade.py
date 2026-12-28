@@ -59,9 +59,14 @@ with tempfile.TemporaryDirectory() as tmp:
             c.execute("update meta set value='33' where key='schema_version'")
             c.execute("update memories set context_mode='context_dependent',scope_json=json_object('channel','amber'),applicable_versions_json=json_array('v2')")
         c.backup(n)
+        # The native copy has stale mode postings. Ask the oracle to derive
+        # the correct terms independently from the same stored metadata.
+        with c:
+            c.execute('delete from memory_context_terms')
         Store(oracle).close()
         upgrade()
         assert project(c)==project(n)
+        assert n.execute("select term_value from memory_context_terms where term_type='scope' and term_key='channel'").fetchone()==('amber',)
         assert n.execute('select context_mode,scope_json,applicable_versions_json from memories').fetchone()==('context_dependent','{"channel":"amber"}','["v2"]')
         # Unknown legacy modes must not turn channel-only rows into public rows.
         with c:

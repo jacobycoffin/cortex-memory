@@ -1,4 +1,4 @@
-// One explicitly supplied private directory. No recursive or symlink traversal.
+// Bounded traversal below one explicitly supplied directory. Never follow links.
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
@@ -11,14 +11,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Return NUL-separated name/body pairs. Fail the entire scan on partial reads.
-int32_t cortex_notes(const unsigned char *root, size_t len, unsigned char *out, size_t cap) {
+#include <strings.h>
+// Each frame owns fd. Relative names are assembled only for output.
+// All traversal is descriptor-relative to the verified parent.
+static int32_t scan_notes(int fd, const char *prefix, unsigned depth, unsigned *budget,
+                          unsigned char *out, size_t cap) {
     struct stat st;
     size_t used = 0;
     int32_t result = -1;
-    if (!len || root[len-1] || root[0]!='/' || memchr(root,0,len-1)) return -1;
-    int fd = open((const char *)root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if (fd < 0) return -1;
     DIR *dir = fdopendir(fd);
     if (!dir) { close(fd); return -1; }
     if (fstat(fd,&st) || st.st_uid!=geteuid() || (st.st_mode & 0022)) goto done;
@@ -28,19 +28,41 @@ int32_t cortex_notes(const unsigned char *root, size_t len, unsigned char *out, 
         if (!entry) { if (!errno) result=(int32_t)used; break; }
         const char *name=entry->d_name;
         if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-        size_t n=strlen(name);
-        if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) goto done;
-        if (n<4 || strcmp(name+n-3,".md")) continue;
+        if (!*budget) goto done;
+        --*budget;
+        size_t base=strlen(prefix), len=strlen(name), n=base+len;
+        if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) goto done;
+        if (S_ISDIR(st.st_mode)) {
+            if (name[0]=='.' || !strcmp(name,"node_modules") || !strcmp(name,"attachments") || !strcmp(name,"assets")) continue;
+            if (depth>=12 || n>=128) goto done;
+            int sub=openat(fd,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            if (sub<0) goto done;
+            struct stat child;
+            if (fstat(sub,&child) || child.st_dev!=st.st_dev || child.st_ino!=st.st_ino) {
+                close(sub); goto done;
+            }
+            char path[130];
+            memcpy(path,prefix,base);
+            memcpy(path+base,name,len);
+            path[n]='/'; path[n+1]=0;
+            int32_t added=scan_notes(sub,path,depth+1,budget,out+used,cap-used);
+            if (added<0) goto done;
+            used+=(size_t)added;
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) goto done;
+        if (len<4 || strcmp(name+len-3,".md")) continue;
+        if (!strcasecmp(prefix,"_meta/") && !strcasecmp(name,"build info.md")) continue;
         if (name[0]=='.' || n>128 || st.st_uid!=geteuid() || st.st_nlink!=1 || (st.st_mode & 0022) ||
             st.st_size<=0 || st.st_size>65536 || used+n+2+st.st_size>cap) goto done;
         int file=openat(fd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
         if (file<0) goto done;
         struct stat opened;
         if (fstat(file,&opened) || opened.st_dev!=st.st_dev || opened.st_ino!=st.st_ino ||
-            opened.st_size!=st.st_size || opened.st_nlink!=1 || opened.st_mode!=st.st_mode) {
+            opened.st_uid!=geteuid() || opened.st_size!=st.st_size || opened.st_nlink!=1 || opened.st_mode!=st.st_mode) {
             close(file); goto done;
         }
-        memcpy(out+used,name,n+1); used+=n+1;
+        memcpy(out+used,prefix,base); memcpy(out+used+base,name,len+1); used+=n+1;
         ssize_t count=read(file,out+used,(size_t)st.st_size+1);
         close(file);
         if (count!=st.st_size || memchr(out+used,0,count)) goto done;
@@ -49,6 +71,15 @@ int32_t cortex_notes(const unsigned char *root, size_t len, unsigned char *out, 
 done:
     closedir(dir);
     return result;
+}
+static int snapshot_root(const unsigned char *root,size_t len);
+// Return NUL-separated name/body pairs. Fail the entire scan on partial reads.
+int32_t cortex_notes(const unsigned char *root, size_t len, unsigned char *out, size_t cap) {
+    if (!len || root[len-1] || root[0]!='/' || memchr(root,0,len-1)) return -1;
+    int fd = snapshot_root(root,len);
+    if (fd < 0) return -1;
+    unsigned budget=8192;
+    return scan_notes(fd,"",0,&budget,out,cap);
 }
 #include <stdlib.h>
 extern int32_t cortex_digest(const unsigned char *,size_t,unsigned char *,size_t);
