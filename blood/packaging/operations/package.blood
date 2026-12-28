@@ -1,0 +1,1 @@
+Package { name: "operations", entry: "operations.main", ffi: Ffi { symbols: [] } }
