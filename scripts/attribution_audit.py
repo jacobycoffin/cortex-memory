@@ -29,6 +29,7 @@ import math
 import os
 import sqlite3
 import sys
+from pathlib import Path
 from typing import Any
 
 # Retrievals of active memories that earned no `used` event in the same window.
@@ -174,7 +175,8 @@ def gate_counts(con: sqlite3.Connection) -> tuple[int, int]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--db", default=os.environ.get("CORTEX_DB", "/root/.hermes/cortex/cortex.db"))
+    ap.add_argument("--db", default=os.environ.get("CORTEX_DB") or
+                    str(Path.home() / ".hermes" / "cortex" / "cortex.db"))
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--sample", type=int, default=20)
     ap.add_argument("--chars", type=int, default=700)
