@@ -1,0 +1,45 @@
+namespace cortex
+
+// Retire only pending proposals. Preserve claims, excerpts and the original
+// signature in the audit table. Free the unique pair key for a replacement.
+fn regenerate(db:u64,actor:str,undo:bool) -> str needs { SQLite,CueRegex } {
+    if actor.is_empty() || actor.len()>80 || !safe_field(actor) || compact_query(actor)!=actor || !replay_view(db) { return "" }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS blood_summary_reviews(
+        run_id TEXT NOT NULL,candidate_id TEXT NOT NULL,signature TEXT NOT NULL,actor TEXT NOT NULL,
+        reviewed TEXT NOT NULL,replacement TEXT,undone TEXT,PRIMARY KEY(run_id,candidate_id))"#) { return "" }
+    if undo {
+        if !write_step(db,"CREATE TEMP TABLE revert AS SELECT * FROM blood_summary_reviews WHERE run_id=?1 AND undone IS NULL",actor) { return "" }
+        let n=scalar(db,"SELECT count(*) FROM revert")
+        if n<1 || scalar(db,r#"SELECT count(*) FROM revert r JOIN summary_candidates c USING(candidate_id)
+            WHERE c.status='superseded' AND c.reviewed_at=r.reviewed AND c.reviewed_by=r.actor AND c.source_signature='retired:'||r.candidate_id
+            AND (r.replacement IS NULL OR EXISTS(SELECT 1 FROM summary_candidates x WHERE x.candidate_id=r.replacement
+            AND x.source_signature=r.signature AND x.status='proposed' AND x.reviewed_at IS NULL AND x.approved_memory_id IS NULL))"#)!=n { return "" }
+        // Never reinstate a proposal whose source was subsequently forgotten.
+        if scalar(db,"SELECT count(*) FROM summary_candidate_sources JOIN revert USING(candidate_id) WHERE memory_id NOT IN replayable")!=0 { return "" }
+        if !exec_sql(db,r#"UPDATE summary_candidates SET status='superseded',source_signature='retired:'||candidate_id,
+            reviewed_at=(SELECT stamp FROM clock),reviewed_by='regeneration undo' WHERE candidate_id IN (SELECT replacement FROM revert);
+            UPDATE summary_candidates AS c SET status='proposed',reviewed_at=NULL,reviewed_by=NULL,source_signature=r.signature
+            FROM revert r WHERE c.candidate_id=r.candidate_id;
+            UPDATE blood_summary_reviews SET undone=(SELECT stamp FROM clock) WHERE run_id=(SELECT run_id FROM revert LIMIT 1)"#) { return "" }
+        return select_rows(db,"SELECT json_object('restored',count(*)) FROM revert","",false)
+    }
+    if !exec_sql(db,"CREATE TEMP TABLE renewal AS SELECT ${storage_uuid()} run_id; CREATE TEMP TABLE stale(id TEXT PRIMARY KEY)") { return "" }
+    let raw=select_rows(db,r#"SELECT json_array(candidate_id,excerpt,coalesce(substr(m.content,1,65537),''),iif(m.id IN replayable,'live','retired'))
+        FROM (SELECT candidate_id FROM summary_candidates WHERE status='proposed' AND reviewed_at IS NULL AND approved_memory_id IS NULL
+        ORDER BY created_at DESC LIMIT 50) JOIN summary_candidate_sources s USING(candidate_id) LEFT JOIN memories m ON m.id=s.memory_id"#,"",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    for row in rows {
+        if row[2].len()>65536 { return "" }
+        let comparison:Vec<str>=[compact_query(row[2]),row[1].clone()]
+        if row[3]=="live" && select_rows(db,"SELECT substr(?1->>0,1,320)=(?1->>1)",std.json.encode(comparison),true)=="[1]" { continue }
+        if !write_step(db,"INSERT OR IGNORE INTO stale VALUES(?1)",row[0]) { return "" }
+    }
+    if !write_step(db,r#"INSERT INTO blood_summary_reviews(run_id,candidate_id,signature,actor,reviewed)
+        SELECT run_id,candidate_id,source_signature,?1,stamp FROM summary_candidates,renewal,clock WHERE candidate_id IN stale"#,actor) ||
+        !exec_sql(db,r#"UPDATE summary_candidates SET status='superseded',source_signature='retired:'||candidate_id,
+        reviewed_at=(SELECT stamp FROM clock),reviewed_by=(SELECT actor FROM blood_summary_reviews JOIN renewal USING(run_id) LIMIT 1)
+        WHERE candidate_id IN stale"#) || !cycle_summaries(db,true) { return "" }
+    if !exec_sql(db,r#"UPDATE blood_summary_reviews SET replacement=(SELECT candidate_id FROM summary_candidates WHERE source_signature=signature)
+        WHERE run_id=(SELECT run_id FROM renewal)"#) { return "" }
+    select_rows(db,"SELECT json_object('run_id',run_id,'applied',(SELECT count(*) FROM stale),'created',(SELECT count(*) FROM bundles)) FROM renewal","",false)
+}

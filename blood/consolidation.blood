@@ -5,7 +5,8 @@ namespace cortex
 priv fn cluster_candidates(db: u64) -> bool needs { SQLite } {
     let sql = ""
     sql.push(r#"CREATE TEMP TABLE ranked AS SELECT id,kind,context_mode,scope_json,preconditions_json,applicable_systems_json,applicable_versions_json, "#)
-    sql.push(r#"subject,predicate,object_value,state,pinned,protected FROM memories WHERE state IN ('active','cold') "#)
+    sql.push(r#"subject,predicate,object_value,state,pinned,protected FROM memories WHERE state IN ('active','cold') AND NOT stranded AND NOT dirty AND kind<>'prospective' "#)
+    if scalar(db,"SELECT count(*) FROM sqlite_temp_master WHERE name='replayable'")==1 { sql.push("AND id IN replayable ") }
     sql.push(r#"ORDER BY pinned DESC,protected DESC,validated_count+confirmed_count+success_count DESC,confidence*trust DESC,importance DESC,created_at ASC LIMIT 2500; "#)
     sql.push(r#"CREATE TEMP TABLE pool AS WITH vectors AS (SELECT memory_id,feature,weight,row_number() OVER(PARTITION BY memory_id ORDER BY weight DESC,feature) r FROM memory_features JOIN ranked ON id=memory_id), "#)
     sql.push(r#"keys AS (SELECT *,CASE WHEN feature GLOB 'tok:*' AND substr(feature,5) GLOB '*[./:@]*' THEN 1 WHEN feature GLOB 'concept:*' THEN 2 WHEN feature GLOB 'tok:*' THEN 3 END priority FROM vectors WHERE r<=32), "#)
@@ -44,6 +45,9 @@ priv fn cluster_at(db:u64,shadow:bool,threshold:f64) -> str needs { SQLite } {
     if !exec_sql(db,"CREATE TEMP TABLE cluster_policy(cutoff REAL NOT NULL)") ||
        !write_step(db,"INSERT INTO cluster_policy VALUES(?1)",std.json.encode(threshold)) ||
        !cluster_candidates(db) { return "" }
+    if scalar(db,"SELECT count(*) FROM sqlite_temp_master WHERE name='sweep'")==1 {
+        if !exec_sql(db,"DELETE FROM chosen WHERE canonical NOT IN (SELECT memory_id FROM batch WHERE ok) AND member NOT IN (SELECT memory_id FROM batch WHERE ok); UPDATE batch SET ok=0 WHERE memory_id NOT IN (SELECT id FROM ranked)") { return "" }
+    }
     let flag = if shadow { "1" } else { "0" }
     let sql = "CREATE TEMP TABLE job AS SELECT ${storage_uuid()} run_id,$flag dry_run; "
     sql.push(r#"INSERT INTO consolidation_runs SELECT run_id,dry_run,(SELECT count(DISTINCT canonical) FROM chosen),(SELECT count(*) FROM chosen), "#)

@@ -1,0 +1,54 @@
+namespace cortex
+
+// Re-evaluate after state changes. Historical witnesses remain auditable but
+// cannot supply new associations, summaries or consolidation candidates.
+fn replay_view(db:u64) -> bool needs { SQLite } {
+    let sql="CREATE TEMP VIEW replayable AS SELECT m.id FROM memories m WHERE "
+    sql.push(base_fence())
+    sql.push(r#" AND m.state IN ('active','cold') AND NOT m.stranded AND NOT m.dirty
+        AND m.scope_json='{}' AND m.quarantine_reason IS NULL AND m.id NOT IN guarded
+        AND NOT EXISTS(SELECT 1 FROM prospective_items p WHERE p.memory_id=m.id AND p.status NOT IN ('open','due'))"#)
+    exec_sql(db,sql)
+}
+
+fn night_plan(db:u64,arg:str,due:bool) -> str needs { SQLite } {
+    let cap:u64=if arg.is_empty() { if due { 2 } else { 50 } } else { std.num.parse_u64(arg) ?? return "" }
+    if cap>5000 || !replay_view(db) { return "" }
+    if due {
+        let limit=std.num.min(5,std.num.max(1,cap))
+        return select_rows(db,"SELECT json_object('memory_id',id,'due_at',due_at,'prospective_due_score',1.0) FROM prospective_items JOIN memories ON memory_id=id WHERE id IN replayable AND kind='prospective' AND status='open' AND julianday(due_at)<=julianday('now') ORDER BY due_at,importance DESC,id LIMIT $limit","",false)
+    }
+    let sql=r#"WITH inputs AS (SELECT id,min(3.0,coalesce(total,0.0)) regret,
+        1.0/(1+used_count+.25*retrieved_count) unexercised,
+        min(1.0,max(0.0,coalesce((julianday('now')-julianday(coalesce(nullif(last_used_at,''),nullif(last_retrieved_at,''),created_at)))/30,0))) staleness,
+        importance,1.0-confidence uncertainty FROM memories LEFT JOIN
+        (SELECT memory_id,sum(score) total FROM pruning_regret GROUP BY memory_id) ON memory_id=id WHERE id IN replayable),
+        scored AS (SELECT id,2*regret+1.5*unexercised+staleness+.5*(importance+uncertainty) score,
+        json_object('regret',round(regret,3),'unexercised',round(unexercised,3),'staleness',round(staleness,3),
+        'importance',round(importance,3),'uncertainty',round(uncertainty,3)) signals FROM inputs),
+        selected AS (SELECT * FROM scored WHERE score>0 ORDER BY score DESC,id LIMIT "#
+    sql.push("$cap) SELECT json_object('per_night',$cap,'readable',json('true'),'reason','','candidates',count(*),'deferred',max(0,count(*)-$cap),")
+    sql.push(r#"'excluded',(SELECT json_group_object(state,n) FROM (SELECT state,count(*) n FROM memories WHERE id NOT IN replayable GROUP BY state)),
+        'entries',(SELECT json_group_array(json_object('memory_id',id,'score',round(score,4),'signals',json(signals),
+        'reason',(SELECT key||' ('||value||')' FROM json_each(signals) ORDER BY value DESC LIMIT 1))) FROM selected)) FROM scored WHERE score>0"#)
+    select_rows(db,sql,"",false)
+}
+
+fn dependency_reviews(db:u64) -> bool needs { SQLite } {
+    let sql=r#"WITH evidence AS (
+        SELECT d.memory_id,sum(d.weight*m.confidence*m.currentness_confidence) numerator,sum(d.weight) denominator
+        FROM memory_dependencies d JOIN memories m ON m.id=d.evidence_id WHERE d.active AND
+        (m.id IN replayable OR (d.relation='consolidated_from' AND m.state='archived' AND NOT m.stranded))
+        GROUP BY d.memory_id), repairs AS (
+        SELECT memories.id,iif(memory_id IS NULL,'quarantine','recalculate') action,
+        round(coalesce(numerator/coalesce(nullif(denominator,0),1),0.0),6) confidence
+        FROM memories LEFT JOIN evidence ON id=memory_id WHERE dirty AND state IN ('active','cold') AND NOT stranded)
+        INSERT INTO sleep_proposals(proposal_id,run_id,kind,src_id,score,rationale,details_json,created_at) SELECT "#
+    sql.push(storage_uuid())
+    sql.push(r#",run_id,'dependency_repair',id,min(1,max(0,1-confidence)),
+        'Derived-memory evidence changed; proposed action is '||action||' and requires the normal repair path.',
+        json_object('action',action,'confidence',confidence),stamp FROM repairs,cycle,clock WHERE NOT EXISTS(
+        SELECT 1 FROM sleep_proposals WHERE kind='dependency_repair' AND src_id=id AND dst_id IS NULL
+        AND status IN ('proposed','applied','revert_review'))"#)
+    exec_sql(db,sql)
+}

@@ -47,7 +47,7 @@ fn retention_query(holds: bool) -> str { retention_windows(holds,90,180) }
 
 priv fn retention_windows(holds:bool,cold:u64,archive:u64) -> str {
     let sql = ""
-    sql.push(r#"WITH pool AS (SELECT id AS uid FROM memories WHERE pinned=0 AND protected=0 AND state IN ('active','cold') "#)
+    sql.push(r#"WITH pool AS (SELECT id AS uid FROM memories WHERE pinned=0 AND protected=0 AND NOT stranded AND NOT dirty AND state IN ('active','cold') "#)
     sql.push(r#"AND importance<0.85 AND kind NOT IN ('identity','preference','prospective') "#)
     if holds { sql.push(" AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.memory_id=memories.id AND h.released_at IS NULL)") }
     sql.push("), ")

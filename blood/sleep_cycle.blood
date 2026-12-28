@@ -1,7 +1,7 @@
 namespace cortex
 
 // One model-off operator cycle. Do not claim completion for unsupported
-// policies, dirty dependency repair, scoped data or remote reflection.
+// policies, automatic dependency repair, scoped data or remote reflection.
 fn cycle_cli(args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno, std.Malformed } {
     let undo=args[2]=="sleep-undo"
     let apply=false
@@ -51,7 +51,7 @@ fn cycle_cli(args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails
         if budget>=384 && endpoint && model { return "" }
     }
     if !args[1].starts_with("/") || !safe_field(args[1]) || private_size(args[1])?.is_none() { return "" }
-    let .Some(session)=open_rank(args[1],5,true) else { return "" }
+    let .Some(session)=open_rank(sqlite_path(args[1]),5,true) else { return "" }
     defer release_rank(session)
     let db=session.db
     if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
@@ -64,9 +64,9 @@ fn cycle_cli(args:Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fails
 priv fn run_cycle(session:RankSession,apply:bool,threshold:f64,cold:u64,archive:u64) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
     let db=session.db
     let mode=if apply { "apply" } else { "shadow" }
-    if scalar(db,"SELECT count(*) FROM memories WHERE scope_json<>'{}' OR dirty OR id IN (SELECT id FROM guarded)")!=0 || scalar(db,"SELECT count(*) FROM policy_versions WHERE domain IN ('connection','retention') AND status='active'")!=0 { return "" }
+    if scalar(db,"SELECT count(*) FROM memories WHERE scope_json<>'{}' OR id IN (SELECT id FROM guarded)")!=0 || scalar(db,"SELECT count(*) FROM policy_versions WHERE domain IN ('connection','retention') AND status='active'")!=0 { return "" }
     if !exec_sql(db,"CREATE TEMP TABLE cycle AS SELECT ${storage_uuid()} run_id,'$mode' mode,strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-'||hours||' hours') cutoff FROM clock,limits; INSERT INTO sleep_runs(run_id,mode,status,cutoff_at,started_at,reflection_token_budget) SELECT run_id,mode,'running',cutoff,stamp,budget FROM cycle,clock,limits") { return "" }
-    if !replay_evidence(session,threshold)? || !cycle_edges(db,apply) { return "" }
+    if !replay_view(db) || !replay_evidence(session,threshold)? || !cycle_edges(db,apply) { return "" }
     if maintenance_windows(db,false,cold,archive).is_empty() { return "" }
     let uuid=storage_uuid()
     let lifecycle="INSERT INTO sleep_proposals(proposal_id,run_id,kind,src_id,score,rationale,details_json,created_at) SELECT $uuid,run_id,'lifecycle',id,1.0-score,reason,json_object('next_state',action,'reason',reason),stamp FROM scores,cycle,clock WHERE mode='apply' OR NOT EXISTS(SELECT 1 FROM sleep_proposals p WHERE p.src_id=scores.id AND p.dst_id IS NULL AND p.kind='lifecycle' AND p.status IN ('proposed','applied','revert_review'))"
@@ -77,7 +77,7 @@ priv fn run_cycle(session:RankSession,apply:bool,threshold:f64,cold:u64,archive:
     }
     if cluster_tx(db,true).is_empty() { return "" }
     if !exec_sql(db,"INSERT INTO sleep_proposals(proposal_id,run_id,kind,src_id,dst_id,score,evidence_count,rationale,details_json,created_at) SELECT $uuid,run_id,'consolidation',canonical,member,round(similarity,6),2,'Two memories are near-duplicates; review a reversible fold behind the stronger canonical memory.',json_object('prior_state',prior),stamp FROM chosen,cycle,clock WHERE NOT EXISTS(SELECT 1 FROM sleep_proposals WHERE kind='consolidation' AND src_id=canonical AND dst_id=member AND status IN ('proposed','applied','revert_review'))") { return "" }
-    if !cycle_context(db) || !cycle_summaries(db) { return "" }
+    if !dependency_reviews(db) || !cycle_context(db) || !cycle_summaries(db,false) { return "" }
     let sql=r#"WITH p AS (SELECT * FROM sleep_proposals WHERE run_id=(SELECT run_id FROM cycle))
         SELECT json_object('run_id',run_id,'mode',mode,'status','completed','cutoff_at',cutoff,
         'episodes_scanned',(SELECT count(*) FROM replay),'episodes_replayed',(SELECT count(*) FROM replay),
@@ -89,7 +89,7 @@ priv fn run_cycle(session:RankSession,apply:bool,threshold:f64,cold:u64,archive:
         'summary_candidates',(SELECT count(*) FROM bundles),'applied_changes',(SELECT count(*) FROM p WHERE status='applied'),
         'reflection_token_budget',budget,'reflection_estimated_tokens',0,'reflection_billed_tokens',NULL,'reflection_status',CASE WHEN budget=0 THEN 'disabled' WHEN budget<384 THEN 'skipped_budget_too_small' ELSE 'skipped_provider_not_configured' END) FROM cycle,limits"#
     let out=one_row(select_rows(db,sql,"",false))
-    if out.is_empty() || scalar(db,"SELECT count(*) FROM memories WHERE dirty")!=0 { return "" }
+    if out.is_empty() { return "" }
     if !write_step(db,r#"UPDATE sleep_runs SET status='completed',episodes_scanned=?1->>'episodes_scanned',episodes_replayed=?1->>'episodes_replayed',
         association_proposals=?1->>'association_proposals',interference_proposals=?1->>'interference_proposals',edge_decay_proposals=?1->>'edge_decay_proposals',
         lifecycle_candidates=?1->>'lifecycle_candidates',consolidation_candidates=?1->>'consolidation_candidates',applied_changes=?1->>'applied_changes',
@@ -112,7 +112,7 @@ priv fn replay_evidence(session:RankSession,threshold:f64) -> bool needs { SQLit
     let episodes=select_rows(db,"SELECT json_array(cast(id AS TEXT),body) FROM replay","",false)
     let inputs=try { std.json.decode<Vec<Vec<str>>>(episodes)? } catch { std.json.Bad { .. } => return false }
     for row in inputs {
-        let query=compact_query(row[1])
+        let query=clip_chars(compact_query(row[1]),8000)?
         if credential(query) || query.len()>8000 { return false }
         let expanded=expand_terms(query)?
         let raw=rank_pool(session,expanded)?
@@ -126,7 +126,8 @@ priv fn replay_evidence(session:RankSession,threshold:f64) -> bool needs { SQLit
         let hash=hex_digest(std.bytes.of_str(key),24)
         if hash.len()!=24 || !write_step(db,"INSERT INTO witnesses VALUES(?1,'$hash')",key) { return false }
     }
-    return exec_sql(db,r#"CREATE TEMP TABLE all_pairs AS SELECT a,b FROM observations UNION SELECT src_id,dst_id FROM sleep_association_evidence;
+    return exec_sql(db,r#"DELETE FROM observations WHERE a NOT IN replayable OR b NOT IN replayable;
+        CREATE TEMP TABLE all_pairs AS SELECT a,b FROM observations UNION SELECT src_id,dst_id FROM sleep_association_evidence WHERE src_id IN replayable AND dst_id IN replayable;
         CREATE TEMP TABLE similarities AS WITH mass AS (SELECT memory_id,sum(weight) n FROM memory_features GROUP BY memory_id)
         SELECT a,b,min(1.0,coalesce((SELECT sum(min(x.weight,y.weight)) FROM memory_features x JOIN memory_features y USING(feature) WHERE x.memory_id=a AND y.memory_id=b),0)/max(1.0,min(l.n,r.n))) sim
         FROM all_pairs JOIN mass l ON l.memory_id=a JOIN mass r ON r.memory_id=b;
@@ -145,7 +146,7 @@ priv fn cycle_edges(db:u64,apply:bool) -> bool needs { SQLite } {
         WHERE s.state IN ('active','cold') AND d.state IN ('active','cold') GROUP BY a,b HAVING n>=(SELECT needed FROM limits) ORDER BY n DESC,score DESC LIMIT 250)
         SELECT * FROM votes,cycle,limits WHERE (helpful>0 OR (episodes>=3 AND sim>=.35)) AND NOT EXISTS(
         SELECT 1 FROM sleep_proposals WHERE src_id=a AND dst_id=b AND kind IN ('association','association_reinforcement') AND evidence_count>=total
-        AND iif(mode='shadow',status IN ('proposed','expired','operator_denied','policy_filtered'),status='applied'));
+        AND (status IN ('operator_denied','policy_filtered') OR iif(mode='shadow',status IN ('proposed','expired'),status='applied')));
         INSERT INTO sleep_proposals(proposal_id,run_id,kind,src_id,dst_id,status,score,evidence_count,rationale,details_json,created_at) SELECT "#
     sql.push(uuid)
     sql.push(r#",run_id,iif(EXISTS(SELECT 1 FROM edges WHERE src_id=a AND dst_id=b AND relation IN ('related','co_used','co_observed','sleep_replay')),'association_reinforcement','association'),
@@ -166,7 +167,7 @@ priv fn cycle_edges(db:u64,apply:bool) -> bool needs { SQLite } {
         if !exec_sql(db,save) { return false }
     }
     let decay=r#"CREATE TEMP TABLE decay AS SELECT e.*,max(.05,e.weight*.95) next FROM edges e LEFT JOIN sleep_edge_downscale_state s USING(src_id,dst_id,relation),cycle
-        WHERE relation IN ('related','co_used','co_observed','sleep_replay') AND weight>.05 AND weight<=.45 AND evidence_count<=2 AND julianday(last_reinforced_at)<=julianday('now','-'||(SELECT days FROM limits)||' days')
+        WHERE e.src_id IN replayable AND e.dst_id IN replayable AND relation IN ('related','co_used','co_observed','sleep_replay') AND weight>.05 AND weight<=.45 AND evidence_count<=2 AND julianday(last_reinforced_at)<=julianday('now','-'||(SELECT days FROM limits)||' days')
         AND (s.src_id IS NULL OR s.source_last_reinforced_at<>e.last_reinforced_at) AND (mode='apply' OR NOT EXISTS(SELECT 1 FROM sleep_proposals p WHERE p.src_id=e.src_id AND p.dst_id=e.dst_id AND kind='edge_downscale' AND status IN ('proposed','applied','revert_review')))
         ORDER BY weight,last_reinforced_at LIMIT 250;
         INSERT INTO sleep_proposals(proposal_id,run_id,kind,src_id,dst_id,status,score,evidence_count,rationale,details_json,created_at) SELECT "#
@@ -185,13 +186,20 @@ priv fn cycle_edges(db:u64,apply:bool) -> bool needs { SQLite } {
 
 priv fn cycle_context(db:u64) -> bool needs { SQLite, CueRegex } {
     let sql="INSERT INTO sleep_proposals(proposal_id,run_id,kind,src_id,dst_id,score,evidence_count,rationale,details_json,created_at) "
-    sql.push(r#"WITH claims AS (SELECT id,subject,predicate,object_value,confidence*currentness_confidence strength,row_number() OVER(PARTITION BY subject,predicate ORDER BY confidence*currentness_confidence DESC) pos FROM memories WHERE state IN ('active','cold') AND subject IS NOT NULL AND predicate IS NOT NULL AND object_value IS NOT NULL) SELECT "#)
+    sql.push(r#"WITH claims AS (SELECT id,subject,predicate,object_value,confidence*currentness_confidence strength,row_number() OVER(PARTITION BY subject,predicate ORDER BY confidence*currentness_confidence DESC) pos FROM memories WHERE id IN replayable AND subject IS NOT NULL AND predicate IS NOT NULL AND object_value IS NOT NULL) SELECT "#)
     sql.push(storage_uuid())
     sql.push(r#",run_id,'interference_review',x.id,y.id,min(x.strength,y.strength),2,'Two active structured claims disagree; keep both visible until validity or source evidence resolves them.',json_object('subject',subject,'predicate',predicate),stamp
         FROM claims x JOIN claims y USING(subject,predicate),cycle,clock WHERE x.id<y.id AND x.pos<=8 AND y.pos<=8 AND lower(x.object_value)<>lower(y.object_value)
         AND NOT EXISTS(SELECT 1 FROM sleep_proposals WHERE kind='interference_review' AND src_id=x.id AND dst_id=y.id AND status IN ('proposed','applied','revert_review')) LIMIT 100"#)
     if !exec_sql(db,sql) { return false }
-    let raw=select_rows(db,r#"SELECT json_array(id,content,context_mode) FROM (SELECT * FROM memories WHERE state IN ('active','cold') ORDER BY metadata_completeness,updated_at LIMIT 1000)
+    let raw=select_rows(db,r#"SELECT json_array(id,content,context_mode) FROM (SELECT * FROM memories m WHERE id IN replayable
+        OR (context_mode='context_dependent' AND state IN ('active','cold') AND NOT stranded AND NOT dirty
+            AND quarantine_reason IS NULL AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now'))
+            AND NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id)
+            AND NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id)
+            AND EXISTS(SELECT 1 FROM memory_recall_memberships r JOIN memory_recall_sets s USING(recall_set_id)
+                WHERE r.memory_id=m.id AND r.eligibility='primary' AND r.revoked_at IS NULL AND s.status='active'))
+        ORDER BY metadata_completeness,updated_at LIMIT 1000)
         WHERE ((context_mode='context_dependent' AND metadata_completeness<.75) OR (context_mode='standalone' AND trim(coalesce(source_context,''))='' AND entities_json='[]')) AND NOT EXISTS(SELECT 1 FROM sleep_proposals WHERE kind='context_review' AND src_id=id AND dst_id IS NULL AND status IN ('proposed','applied','revert_review'))"#,"",false)
     let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return false }
     for row in rows {
@@ -204,10 +212,10 @@ priv fn cycle_context(db:u64) -> bool needs { SQLite, CueRegex } {
     true
 }
 
-priv fn cycle_summaries(db:u64) -> bool needs { SQLite, CueRegex } {
+fn cycle_summaries(db:u64,renew:bool) -> bool needs { SQLite, CueRegex } {
     if !exec_sql(db,"CREATE TEMP TABLE bundles(id TEXT PRIMARY KEY); CREATE TEMP VIEW claims AS SELECT id,subject,CASE WHEN subject<>'' AND predicate<>'' AND object_value<>'' THEN substr(subject||' '||replace(predicate,'_',' ')||' '||object_value||'.',1,320) ELSE substr(content,1,300)||iif(substr(substr(content,1,300),-1) IN ('.','!','?'),'','.') END claim FROM memories") { return false }
     let raw=select_rows(db,r#"SELECT json_array(e.src_id,e.dst_id,min(src_id,dst_id),max(src_id,dst_id),s.content,d.content,e.relation) FROM edges e JOIN memories s ON s.id=e.src_id JOIN memories d ON d.id=e.dst_id
-        WHERE s.state IN ('active','cold') AND d.state IN ('active','cold') AND e.relation NOT IN ('contradicts','supersedes','consolidates')
+        WHERE s.id IN replayable AND d.id IN replayable AND e.relation NOT IN ('contradicts','supersedes','consolidates')
         AND (e.relation IN ('derived_from','supports','sleep_replay','co_used') OR e.evidence_count>=2 OR e.weight>=.30)
         ORDER BY e.evidence_count DESC,e.weight DESC,e.last_reinforced_at DESC LIMIT 200"#,"",false)
     let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return false }
@@ -218,6 +226,7 @@ priv fn cycle_summaries(db:u64) -> bool needs { SQLite, CueRegex } {
         bytes.push_str_range(row[3],0,row[3].len())
         let hash=hex_digest(bytes.view_of(),64)
         if hash.len()!=64 { return false }
+        if renew && scalar(db,"SELECT count(*) FROM blood_summary_reviews JOIN renewal USING(run_id) WHERE signature='$hash'")!=1 { continue }
         let insert="INSERT INTO summary_candidates(candidate_id,source_signature,title,summary_text,status,created_at) SELECT ${storage_uuid()},'$hash','Evidence bundle · '||substr(coalesce(nullif(a.subject,''),nullif(b.subject,''),replace(?1->>6,'_',' ')),1,80),"
         insert.push(r#"a.claim||' [M:'||substr(a.id,1,8)||'] '||b.claim||' [M:'||substr(b.id,1,8)||']','proposed',stamp FROM claims a,claims b,clock WHERE a.id=(?1->>0) AND b.id=(?1->>1) AND lower(a.claim)<>lower(b.claim) AND NOT EXISTS(SELECT 1 FROM summary_candidates WHERE source_signature="#)
         insert.push("'$hash')")
@@ -225,8 +234,11 @@ priv fn cycle_summaries(db:u64) -> bool needs { SQLite, CueRegex } {
         if scalar(db,"SELECT changes()")==0 { continue }
         if !exec_sql(db,"INSERT INTO bundles SELECT candidate_id FROM summary_candidates WHERE source_signature='$hash'") { return false }
         let claims="INSERT INTO summary_candidate_claims(candidate_id,ordinal,claim_text) SELECT candidate_id,j.key+1,claim FROM summary_candidates,json_each(?1) j JOIN claims m ON m.id=j.value WHERE j.key<2 AND source_signature='$hash'"
-        let sources="INSERT INTO summary_candidate_sources(candidate_id,claim_ordinal,memory_id,excerpt) SELECT candidate_id,j.key+1,m.id,substr(content,1,320) FROM summary_candidates,json_each(?1) j JOIN memories m ON m.id=j.value WHERE j.key<2 AND source_signature='$hash'"
-        if !write_step(db,claims,std.json.encode(row)) || !write_step(db,sources,std.json.encode(row)) { return false }
+        let normalized=row.clone()
+        normalized[4]=compact_query(row[4])
+        normalized[5]=compact_query(row[5])
+        let sources="INSERT INTO summary_candidate_sources(candidate_id,claim_ordinal,memory_id,excerpt) SELECT candidate_id,j.key+1,m.id,substr(json_extract(?1,printf('$$[%d]',j.key+4)),1,320) FROM summary_candidates,json_each(?1) j JOIN memories m ON m.id=j.value WHERE j.key<2 AND source_signature='$hash'"
+        if !write_step(db,claims,std.json.encode(row)) || !write_step(db,sources,std.json.encode(normalized)) { return false }
     }
     true
 }
@@ -243,7 +255,10 @@ priv fn undo_cycle(db:u64,id:str) -> str needs { SQLite } {
         DELETE FROM sleep_edge_downscale_state WHERE (src_id,dst_id,relation,last_run_id) IN (SELECT src_id,dst_id,relation,run_id FROM restore);
         UPDATE sleep_edge_changes SET reversed_at=(SELECT stamp FROM clock) WHERE change_id IN (SELECT change_id FROM restore);
         INSERT INTO moves SELECT m.id,next_state,prior_state,'undo sleep '||substr(run_id,1,8) FROM sleep_state_changes JOIN cycle USING(run_id) JOIN memories m ON m.id=memory_id
-            WHERE reversed_at IS NULL AND state=next_state AND prior_state IN ('active','cold') AND next_state IN ('cold','archived') AND m.id NOT IN guarded AND NOT pinned AND NOT protected"#) || !life_apply(db) { return "" }
+            WHERE reversed_at IS NULL AND state=next_state AND prior_state IN ('active','cold') AND next_state IN ('cold','archived') AND m.id NOT IN guarded AND NOT pinned AND NOT protected
+            AND NOT m.stranded AND m.updated_at=sleep_state_changes.created_at
+            AND EXISTS(SELECT 1 FROM memory_versions v WHERE v.memory_id=m.id AND v.system_to IS NULL
+                AND v.system_from=m.updated_at AND v.content=m.content AND v.state=m.state)"#) || !life_apply(db) { return "" }
     if !exec_sql(db,r#"UPDATE sleep_state_changes SET reversed_at=(SELECT stamp FROM clock) WHERE run_id=(SELECT run_id FROM cycle) AND reversed_at IS NULL AND memory_id IN (SELECT id FROM moves);
         CREATE TEMP TABLE remaining AS SELECT (SELECT count(*) FROM sleep_state_changes JOIN cycle USING(run_id) WHERE reversed_at IS NULL)+(SELECT count(*) FROM sleep_edge_changes JOIN cycle USING(run_id) WHERE reversed_at IS NULL) n;
         UPDATE sleep_proposals SET status=iif((SELECT n FROM remaining),'revert_review','reverted') WHERE status='applied' AND run_id=(SELECT run_id FROM cycle);

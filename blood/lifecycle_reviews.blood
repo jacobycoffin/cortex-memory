@@ -1,0 +1,48 @@
+namespace cortex
+
+// Only an explicit operator request can close or reopen a commitment.
+// Reopening an archive is limited to our own completed/abandoned history.
+fn commitment_status(db:u64,op:str,id:str) -> str needs { SQLite } {
+    let status=if op=="commitment-done" { "completed" } else if op=="commitment-abandon" { "abandoned" } else { "open" }
+    let target=if status=="open" { "active" } else { "archived" }
+    let sql="INSERT INTO moves SELECT id,state,'$target','prospective memory marked $status' FROM memories m JOIN prospective_items p ON m.id=p.memory_id WHERE id=?1 AND kind='prospective' AND NOT stranded AND id NOT IN guarded AND scope_json='{}' "
+    if status=="open" {
+        sql.push(r#"AND m.state='archived' AND p.status IN ('completed','abandoned') AND p.updated_at=m.updated_at
+            AND EXISTS(SELECT 1 FROM memory_versions v WHERE v.memory_id=m.id AND v.system_to IS NULL
+            AND v.reason='prospective memory marked '||p.status AND v.system_from=m.updated_at AND v.content=m.content)"#)
+    } else { sql.push("AND state IN ('active','cold') AND p.status IN ('open','due')") }
+    if !write_step(db,sql,id) || scalar(db,"SELECT changes()")!=1 || !life_apply(db) { return "" }
+    if !write_step(db,"UPDATE prospective_items SET status='$status',completed_at=iif('$status'='completed',stamp,NULL),abandoned_at=iif('$status'='abandoned',stamp,NULL),updated_at=stamp FROM clock WHERE memory_id=?1",id) || scalar(db,"SELECT changes()")!=1 { return "" }
+    select_rows(db,"SELECT json_object('memory_id',memory_id,'status',status,'due_at',due_at) FROM prospective_items WHERE memory_id=?1",id,true)
+}
+
+// Assign and acknowledge a review date only. Never turn the passage of time
+// into an automatic state transition. Keep a before-image for guarded undo.
+fn expiry_review(db:u64,op:str,id:str) -> str needs { SQLite,CueRegex } {
+    if !safe_field(id) || !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS memory_expiry(
+        memory_id TEXT PRIMARY KEY,expiry_class TEXT NOT NULL,review_after TEXT,created_at TEXT NOT NULL,reviewed_at TEXT);
+        CREATE TABLE IF NOT EXISTS blood_expiry_reviews(
+        event_id INTEGER PRIMARY KEY,memory_id TEXT NOT NULL,before_json TEXT,after_json TEXT,undone_at TEXT);
+        CREATE TEMP VIEW expiry_rows AS SELECT memory_id,json_array(expiry_class,review_after,created_at,reviewed_at) snapshot FROM memory_expiry"#) { return "" }
+    if select_rows(db,"SELECT 1 FROM memories WHERE id=?1 AND state IN ('active','cold') AND id NOT IN guarded AND NOT stranded",id,true)!="[1]" { return "" }
+    if op=="expiry-undo" {
+        if !write_step(db,"CREATE TEMP TABLE prior_expiry AS SELECT * FROM blood_expiry_reviews WHERE memory_id=?1 AND undone_at IS NULL ORDER BY event_id DESC LIMIT 1",id) ||
+            scalar(db,"SELECT count(*) FROM prior_expiry JOIN expiry_rows USING(memory_id) WHERE after_json=snapshot")!=1 { return "" }
+        if !exec_sql(db,r#"DELETE FROM memory_expiry WHERE memory_id IN (SELECT memory_id FROM prior_expiry);
+            INSERT INTO memory_expiry(memory_id,expiry_class,review_after,created_at,reviewed_at)
+            SELECT memory_id,before_json->>0,before_json->>1,before_json->>2,before_json->>3 FROM prior_expiry WHERE before_json IS NOT NULL;
+            UPDATE blood_expiry_reviews SET undone_at=(SELECT stamp FROM clock) WHERE event_id IN (SELECT event_id FROM prior_expiry)"#) { return "" }
+    } else {
+        if !write_step(db,"INSERT INTO blood_expiry_reviews(memory_id,before_json) SELECT ?1,(SELECT snapshot FROM expiry_rows WHERE memory_id=?1)",id) { return "" }
+        if op=="expiry-assign" {
+            let flow=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_volatility'")==1 { "coalesce((SELECT volatility FROM memory_volatility WHERE memory_id=?1),'')" } else { "''" }
+            let input=one_row(select_rows(db,"SELECT json_object('kind',kind,'volatility',$flow,'at',strftime('%Y-%m-%dT%H:%M:%S+00:00',stamp)) FROM memories,clock WHERE id=?1",id,true))
+            let plan=one_row(expiry_preview(db,input))
+            if plan.is_empty() || !write_step(db,"INSERT INTO memory_expiry(memory_id,expiry_class,review_after,created_at) SELECT ?1->>0,?1->>'$$[1].expiry_class',?1->>'$$[1].review_after',stamp FROM clock WHERE true ON CONFLICT(memory_id) DO UPDATE SET expiry_class=excluded.expiry_class,review_after=excluded.review_after","[${std.json.encode(id)},$plan]") { return "" }
+        } else if !write_step(db,r#"UPDATE memory_expiry SET reviewed_at=stamp,review_after=strftime('%Y-%m-%dT%H:%M:%S+00:00',stamp,
+            CASE expiry_class WHEN 'review_30' THEN '+30 days' WHEN 'review_90' THEN '+90 days' END)
+            FROM clock WHERE memory_id=?1 AND expiry_class IN ('review_30','review_90','permanent')"#,id) || scalar(db,"SELECT changes()")!=1 { return "" }
+        if !write_step(db,"UPDATE blood_expiry_reviews SET after_json=(SELECT snapshot FROM expiry_rows WHERE memory_id=?1) WHERE memory_id=?1 AND after_json IS NULL",id) || scalar(db,"SELECT changes()")!=1 { return "" }
+    }
+    select_rows(db,"SELECT json_object('memory_id',memory_id,'expiry_class',expiry_class,'review_after',review_after) FROM memory_expiry WHERE memory_id=?1",id,true)
+}
