@@ -20,7 +20,9 @@ fn record_shadow(db:u64,record:str,threshold:f64) -> bool needs { SQLite } {
     sql.push("k.score<=$threshold AND $fence")
     let grid=one_row(select_rows(db,sql,record,true))
     if grid.is_empty() { return false }
-    let decision=policy_grid(grid)
+    let digest="51b237e6919ddd644c8c64e4379c6ae07cac28ea48f92ab55d7515188df47996"
+    let decision=judge_record(db,true,"jev","pruning",record,digest)
+    if decision!=policy_grid(grid) { return false }
     if decision.is_empty() { return false }
     let write=r#"WITH x AS (SELECT ?1->'$[0].candidate' c, ?1->'$[0].response.answers' a,?1->>'$[0].response.model' model,?1->'$[1].pruning[0]' d)
         INSERT INTO adaptive_pruning_decisions(decision_id,run_id,memory_id,memory_hash,relevance_score,score_evidence_json,action,confidence,reason,status,prior_state,created_at)

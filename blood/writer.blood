@@ -239,6 +239,8 @@ fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str
             result = workflow_tx(db,uid,payload)
         } else if op == "batch" {
             if batch_tx(db,events) { result = "OK\n" }
+        } else if op == "capture" {
+            if grant == "technical" && capture_tx(db,uid,payload) && exec_sql(db,"COMMIT") { result = "OK\n" }
         } else if op == "stage" || op == "review" {
             if grant == "technical" && proposal_tx(db,op,uid,payload) && exec_sql(db,"COMMIT") { result = "OK\n" }
         } else if grant == "technical" || op == "remember" || op == "correct" {

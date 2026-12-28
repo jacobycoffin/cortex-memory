@@ -1,0 +1,166 @@
+namespace cortex
+
+// The trusted caller supplies an existing episode and its audience. Neither
+// the assistant nor text inside an episode can grant scope or approval.
+fn capture_class(role:str,text:str) -> str needs { CueRegex } {
+    if cue(text,r#"\b(just (this|for)|only (this|for)|this (turn|time|reply|answer|response|session|once|week|morning|afternoon|evening)|currently|tonight|at the moment|for now|today|right now|for (the )?next (reply|answer)|temporarily|on this occasion|once only)\b"#)!=0 { return "override" }
+    if cue(text,r#"\b(i|we) (want|need|plan) (you )?to\b"#)!=0 && cue(text,r#"\b(always|never|usually|generally|by default|from now on|whenever)\b"#)==0 { return "fleeting" }
+    if role=="assistant" || cue(text,r#"\b(might|maybe|perhaps|probably|seems?|apparently|possibly|i think)\b"#)!=0 { return "hypothesis" }
+    if role=="user" && cue(text,r#"\b((i|we) (prefer|like|dislike|hate|always|never)|please (always|never))\b"#)==1 { return "preference" }
+    "statement"
+}
+
+fn capture_scope(axis:str,value:str) -> str needs { CueRegex } {
+    if axis=="" && value=="" { return "{}" }
+    if (axis!="channel" && axis!="project") || !safe_field(value) || credential(value) || cue(value,r#"^[a-z0-9_.:-]{1,80}$"#)!=1 { return "" }
+    "{\"$axis\":\"$value\"}"
+}
+
+fn capture_key(hash:str,kind:str,category:str,scope:str) -> str needs { SQLite } {
+    let raw=r#"{"applicable_systems":[],"applicable_versions":[],"candidate_hash":""#
+    raw.push(hash)
+    raw.push("\",\"context_mode\":\"standalone\",\"kind\":\"$kind\",\"preconditions\":{},\"scope\":$scope,\"source_category\":\"$category\",\"source_ref\":\"\",\"source_type\":\"conversation\"}")
+    hex_digest(std.bytes.of_str(raw),64)
+}
+
+fn capture_tx(db:u64,episode:str,input:str) -> bool needs { SQLite,CueRegex } {
+    let parts=try { std.json.decode<Vec<str>>(input)? } catch { std.json.Bad { .. } => return false }
+    if parts.len()!=3 || cue(episode,r#"^[1-9][0-9]{0,17}$"#)!=1 { return false }
+    let role=parts[0].clone()
+    if role!="user" && role!="assistant" { return false }
+    let scope=capture_scope(parts[1],parts[2])
+    if scope.is_empty() || protected_class(parts[2])!="technical" { return false }
+    let raw=select_rows(db,"SELECT json_array(session_id,${role}_content,created_at,content_hash) FROM episodes WHERE id=?1 AND date(created_at) IS NOT NULL",episode,true)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return false }
+    if rows.len()!=1 { return false }
+    let row=rows[0]
+    let text=row[1]
+    if text.len()>8192 || credential(text) || protected_class(text)!="technical" || class_hit(text,"legal") || class_hit(text,"third_party_personal") || !safe_field(row[0]) || row[0].len()>200 || credential(row[0]) || credential(row[2]) || credential(row[3]) { return false }
+    let category=if role=="user" { "USER_STATED" } else { "AGENT_INFERENCE" }
+    let stamp="strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    // Replay is idempotent even when the calendar used for anchoring advances.
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS blood_capture_sources(
+        episode_id INTEGER NOT NULL,role TEXT NOT NULL,scope TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        PRIMARY KEY(episode_id,role));
+        CREATE TABLE IF NOT EXISTS blood_capture_evidence(
+        proposal_id TEXT NOT NULL REFERENCES memory_creation_proposals(proposal_id) ON DELETE CASCADE,
+        episode_id INTEGER NOT NULL,role TEXT NOT NULL,PRIMARY KEY(proposal_id,episode_id),
+        FOREIGN KEY(episode_id,role) REFERENCES blood_capture_sources(episode_id,role))"#) { return false }
+    let fingerprint=hex_digest(std.bytes.of_str(raw),64)
+    let args:Vec<str>=[episode.clone(),role.clone(),scope.clone(),fingerprint]
+    let receipt=std.json.encode(args)
+    let seen=select_rows(db,"SELECT scope=(?1->>2) AND fingerprint=(?1->>3) FROM blood_capture_sources WHERE episode_id=(?1->>0) AND role=(?1->>1)",receipt,true)
+    if seen=="[1]" { return true }
+    if seen!="[]" || !write_step(db,"INSERT INTO blood_capture_sources VALUES(?1->>0,?1->>1,?1->>2,?1->>3)",receipt) || scalar(db,"SELECT changes()")!=1 { return false }
+    if row[2].len()<10 { return false }
+    let day=cut_text(row[2],0,10)
+    for fact in extract_at(text,role,day) {
+        let label=capture_class(role,fact.source_text)
+        if label=="override" || label=="fleeting" { continue }
+        if role=="assistant" {
+            let rule=rejection_check(db,fact.content)
+            if rule.is_empty() { return false }
+            if rule!="[]" { continue }
+        }
+        let check=try { std.json.decode<DuplicateCheck>(preflight(db,fact.content))? } catch { std.json.Bad { .. } => return false }
+        if check.action!="insert" { continue }
+        let hash=body_hash(fact.content,false)
+        let key=capture_key(hash,fact.kind,category,scope)
+        let envelope=one_row(select_rows(db,"SELECT json_set(?1,'$.blood_capture',1,'$.scope',json('$scope'),'$.signal','$label','$.source_category','$category')",std.json.encode(fact),true))
+        if hash.len()!=64 || key.len()!=64 || envelope.is_empty() { return false }
+        let digest=hex_digest(std.bytes.of_str(envelope),64)
+        let uid="cap-$digest"
+        let fields:Vec<str>=[uid,key,hash,envelope,row[0].clone(),episode.clone(),role.clone()]
+        let data=std.json.encode(fields)
+        let insert="INSERT INTO memory_creation_proposals(proposal_id,proposal_key,candidate_hash,content,kind,source_category,session_id,candidate_json,first_seen_at,last_seen_at) SELECT ?1->>0,?1->>1,?1->>2,(?1->>3)->>'content',(?1->>3)->>'kind','$category',?1->>4,?1->>3,$stamp,$stamp WHERE NOT EXISTS(SELECT 1 FROM memory_creation_proposals WHERE proposal_key=(?1->>1))"
+        if !write_step(db,insert,data) { return false }
+        // Never reopen a reviewed item or mutate a foreign proposal.
+        let bind="INSERT INTO blood_capture_evidence SELECT proposal_id,?1->>5,?1->>6 FROM memory_creation_proposals WHERE proposal_key=(?1->>1) AND proposal_id=(?1->>0) AND candidate_json=(?1->>3) AND status='pending' AND recurrence_count<128 AND review_started_at IS NULL AND quarantine_reason IS NULL AND redacted=0"
+        if !write_step(db,bind,data) { return false }
+        if scalar(db,"SELECT changes()")==1 {
+            if !write_step(db,"UPDATE memory_creation_proposals SET recurrence_count=(SELECT count(*) FROM blood_capture_evidence WHERE proposal_id=(?1->>0)),last_seen_at=$stamp WHERE proposal_id=(?1->>0)",data) || scalar(db,"SELECT changes()")!=1 { return false }
+        }
+    }
+    true
+}
+
+// Recheck the envelope and every cited episode inside the review transaction.
+fn captured_pending(db:u64,uid:str,promote:bool) -> bool needs { SQLite,CueRegex } {
+    let select=r#"SELECT json_array(candidate_json,content,candidate_hash,kind,source_category,candidate_json->>'scope',proposal_key,session_id)
+        FROM memory_creation_proposals p WHERE proposal_id=?1 AND status='pending' AND review_started_at IS NULL
+        AND quarantine_reason IS NULL AND redacted=0 AND source_type='conversation' AND source_ref IS NULL
+        AND context_mode='standalone' AND storage_policy='automatic' AND assessment_json='{}'
+        AND candidate_json->>'blood_capture'=1 AND content=candidate_json->>'content' AND kind=candidate_json->>'kind'
+        AND source_category=candidate_json->>'source_category' AND decision_action IS NULL AND review_id IS NULL
+        AND result_memory_id IS NULL AND recurrence_count BETWEEN 1 AND 128 AND recurrence_count=(
+        SELECT count(*) FROM blood_capture_evidence WHERE proposal_id=p.proposal_id)"#
+    let data=try { std.json.decode<Vec<Vec<str>>>(select_rows(db,select,uid,true))? } catch { std.json.Bad { .. } => return false }
+    if data.len()!=1 { return false }
+    let r=data[0]
+    let digest=hex_digest(std.bytes.of_str(r[0]),64)
+    if uid!="cap-$digest" || credential(r[1]) || protected_class(r[1])!="technical" || body_hash(r[1],false)!=r[2] || capture_key(r[2],r[3],r[4],r[5])!=r[6] { return false }
+    let sources=r#"SELECT json_array(s.fingerprint,''||json_array(e.session_id,
+        CASE s.role WHEN 'user' THEN e.user_content ELSE e.assistant_content END,e.created_at,e.content_hash),
+        s.scope,e.session_id,s.role)
+        FROM blood_capture_evidence b LEFT JOIN blood_capture_sources s USING(episode_id,role)
+        LEFT JOIN episodes e ON e.id=b.episode_id WHERE b.proposal_id=?1"#
+    let rows=select_rows(db,sources,uid,true)
+    let refs=try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return false }
+    let first=false
+    for ref in refs {
+        let snapshot="[${ref[1]}]"
+        if hex_digest(std.bytes.of_str(snapshot),64)!=ref[0] || ref[2]!=r[5] || (ref[4]=="user")!=(r[4]=="USER_STATED") { return false }
+        if ref[3]==r[7] { first=true }
+    }
+    if !first { return false }
+    if r[4]=="AGENT_INFERENCE" && rejection_check(db,r[1])!="[]" { return false }
+    if promote {
+        let gate=r#"SELECT count(*)>=3 AND count(DISTINCT session_id)>=2 AND count(DISTINCT date(created_at))>=2
+            FROM blood_capture_evidence b JOIN episodes e ON e.id=b.episode_id WHERE b.proposal_id=?1 AND b.role='user'"#
+        if select_rows(db,gate,uid,true)!="[1]" { return false }
+    }
+    true
+}
+
+fn approve_capture(db:u64,uid:str,id:str,text:str,promote:bool) -> bool needs { SQLite,CueRegex } {
+    let now="strftime('%Y-%m-%dT%H:%M:%f+00:00','now')"
+    let sql="INSERT INTO memories(id,content,content_hash,kind,source_type,source_category,origin_source_category,session_id,approval_state,created_at,updated_at,observed_at,confidence,importance,volatility,scope_json,record_role,role_method,role_version) "
+    sql.push("SELECT '$id',content,candidate_hash,kind,'blood_local','OPERATOR_APPROVED',source_category,session_id,'operator_approved',$now,$now,first_seen_at,min(candidate_json->>'confidence',CASE WHEN candidate_json->>'signal'='hypothesis' THEN 0.55 ELSE 0.88 END),candidate_json->>'importance',candidate_json->>'volatility',candidate_json->'scope','claim','role_classifier','role_classifier_v1' FROM memory_creation_proposals WHERE proposal_id=?1 AND NOT EXISTS(SELECT 1 FROM memory_fts WHERE memory_id='$id') AND NOT EXISTS(SELECT 1 FROM memory_embeddings WHERE memory_id='$id')")
+    if !write_step(db,sql,uid) || scalar(db,"SELECT changes()")!=1 { return false }
+    if !write_step(db,"INSERT INTO memory_context_terms VALUES(?1,'mode','','standalone')",id) || scalar(db,"SELECT changes()")!=1 ||
+        !write_step(db,"INSERT INTO memory_context_terms SELECT ?1,'scope',key,lower(value) FROM memories m,json_each(m.scope_json) WHERE m.id=?1",id) ||
+        !write_step(db,"UPDATE memory_recall_memberships SET reason='Approved after creation review.' WHERE memory_id=?1 AND eligibility='primary' AND revoked_at IS NULL",id) || scalar(db,"SELECT changes()")!=1 ||
+        !decision_tx(db,id,text,false,false) || !version_tx(db,id,"created",true) ||
+        !write_step(db,"INSERT INTO memory_fts(memory_id,content) SELECT id,content FROM memories WHERE id=?1",id) || scalar(db,"SELECT changes()")!=1 ||
+        !reindex_features(db,id,text) || !present_tx(db,id,false) { return false }
+    if !write_step(db,r#"UPDATE memory_presentations SET applies_when=coalesce(
+        (SELECT 'Applies when '||key||': '||value FROM memories m,json_each(m.scope_json) WHERE m.id=?1),'Applies everywhere')
+        WHERE memory_id=?1"#,id) || scalar(db,"SELECT changes()")!=1 { return false }
+    if !promote { return true }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS promotion_evidence(memory_id TEXT NOT NULL,episode_id INTEGER NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',observed_at TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,
+        PRIMARY KEY(memory_id,episode_id))"#) { return false }
+    let cite="INSERT INTO promotion_evidence SELECT '$id',e.id,e.session_id,e.created_at,$now FROM blood_capture_evidence b JOIN episodes e ON e.id=b.episode_id WHERE b.proposal_id=?1"
+    return write_step(db,cite,uid) && select_rows(db,"SELECT changes()=recurrence_count FROM memory_creation_proposals WHERE proposal_id=?1",uid,true)=="[1]"
+}
+
+// Operators can inspect a bounded, scope-labelled queue without receiving
+// entire source episodes. Each pending proposal occupies one row.
+fn capture_queue(db:u64) -> str needs { SQLite,CueRegex } {
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='blood_capture_evidence' AND type='table'")
+    if exists==0 { return "[]" }
+    if exists!=1 { return "" }
+    let sql=r#"SELECT json_object('id',p.proposal_id,'content',p.content,'kind',p.kind,'signal',p.candidate_json->>'signal',
+        'source',p.source_category,'scope',p.candidate_json->'scope','episodes',count(*),
+        'sessions',count(DISTINCT e.session_id),'days',count(DISTINCT date(e.created_at)))
+        FROM memory_creation_proposals p JOIN blood_capture_evidence b USING(proposal_id)
+        JOIN episodes e ON e.id=b.episode_id WHERE p.status='pending' AND p.redacted=0 AND p.quarantine_reason IS NULL
+        AND p.candidate_json->>'blood_capture'=1 AND p.review_started_at IS NULL
+        GROUP BY p.proposal_id HAVING count(*)=p.recurrence_count ORDER BY p.last_seen_at,p.proposal_id LIMIT 100"#
+    let rows=select_rows(db,sql,"",false)
+    let ids=try { std.json.decode<Vec<str>>(select_rows(db,"SELECT json_quote(value->>'id') FROM json_each(?1)",rows,true))? } catch { std.json.Bad { .. } => return "" }
+    for id in ids {
+        if !captured_pending(db,id,false) { return "" }
+    }
+    rows
+}

@@ -40,8 +40,10 @@ fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, C
         return write_step(db,sql,std.json.encode(args)) && scalar(db,"SELECT changes()") == 1
     }
     let local = "proposal_id=?1 AND json_extract(candidate_json,'$$.blood_local')=1 AND quarantine_reason IS NULL AND source_type='conversation' AND kind='semantic' AND context_mode='standalone'"
+    let captured=uid.starts_with("cap-") && select_rows(db,"SELECT candidate_json->>'blood_capture'=1 FROM memory_creation_proposals WHERE proposal_id=?1",uid,true)=="[1]"
+    if captured { local="proposal_id=?1 AND candidate_json->>'blood_capture'=1 AND quarantine_reason IS NULL AND source_type='conversation' AND context_mode='standalone'" }
     if value == "undo" {
-        let reviewed = "$local AND status IN ('remembered','rejected') AND actor='blood-operator' AND review_id IN (SELECT review_id FROM operator_review_decisions WHERE reversed_at IS NULL AND item_key='creation:'||?1)"
+        let reviewed = "$local AND status IN ('remembered','rejected') AND actor='blood-operator' AND review_id IN (SELECT review_id FROM operator_review_decisions WHERE reversed_at IS NULL AND item_key='creation:'||?1 AND src_id IS memory_creation_proposals.result_memory_id AND action=memory_creation_proposals.decision_action)"
         let rows = select_rows(db,"SELECT json_quote(coalesce(result_memory_id,'')) FROM memory_creation_proposals WHERE $reviewed",uid,true)
         let ids = try { std.json.decode<Vec<str>>(rows)? } catch { std.json.Bad { .. } => return false }
         if ids.len() != 1 { return false }
@@ -54,22 +56,28 @@ fn proposal_tx(db: u64, op: str, uid: str, value: str) -> bool needs { SQLite, C
         return write_step(db,"UPDATE operator_review_decisions SET reversed_at=$now WHERE review_id=(SELECT review_id FROM memory_creation_proposals WHERE $reviewed)",uid) && scalar(db,"SELECT changes()") == 1 &&
             write_step(db,"UPDATE memory_creation_proposals SET status='pending',decision_action=NULL,decision_note=NULL,result_memory_id=NULL,review_id=NULL,actor=NULL,decided_at=NULL WHERE $local",uid) && scalar(db,"SELECT changes()") == 1
     }
-    if value != "remember" && value != "reject" { return false }
+    if value != "remember" && value != "reject" && !(captured && value=="promote") { return false }
     // Only the exact locally staged envelope is scope-free. A local marker
     // cannot authorize dropping a later audience or provenance restriction.
     let pending = "$local AND status='pending' AND review_started_at IS NULL AND source_category='AGENT_INFERENCE' AND source_ref IS NULL AND session_id IS NULL AND redacted=0 AND candidate_json=json_object('blood_local',1,'content',content,'kind','semantic')"
+    if captured {
+        if !captured_pending(db,uid,value=="promote") { return false }
+        pending="$local AND status='pending'"
+    }
     let result = "NULL"
     let state = "rejected"
-    if value == "remember" {
+    if value == "remember" || value=="promote" {
         let rows = select_rows(db,"SELECT json_array(content,candidate_hash,proposal_key,${storage_uuid()}) FROM memory_creation_proposals WHERE $pending AND NOT EXISTS(SELECT 1 FROM memories WHERE content_hash=candidate_hash AND state IN ('active','cold'))",uid,true)
         let data = try { std.json.decode<Vec<Vec<str>>>(rows)? } catch { std.json.Bad { .. } => return false }
         if data.len() != 1 { return false }
         let text = data[0][0].clone()
         let id = data[0][3].clone()
-        if credential(text) || protected_class(text) != "technical" || stage_reason(text) != "pending" || body_hash(text,false) != data[0][1] || proposal_key(data[0][1]) != data[0][2] { return false }
+        if credential(text) || protected_class(text) != "technical" || stage_reason(text) != "pending" || body_hash(text,false) != data[0][1] || (!captured && proposal_key(data[0][1]) != data[0][2]) { return false }
         let verdict = try { std.json.decode<DuplicateCheck>(preflight(db,text))? } catch { std.json.Bad { .. } => return false }
         if verdict.action != "insert" { return false }
-        if !change_tx(db,"remember",id,text,"technical") || !write_step(db,"UPDATE memories SET approval_state='operator_approved' WHERE id=?1",id) || scalar(db,"SELECT changes()") != 1 { return false }
+        if captured {
+            if !approve_capture(db,uid,id,text,value=="promote") { return false }
+        } else if !change_tx(db,"remember",id,text,"technical") || !write_step(db,"UPDATE memories SET approval_state='operator_approved' WHERE id=?1",id) || scalar(db,"SELECT changes()") != 1 { return false }
         result = "'$id'"
         state = "remembered"
     }

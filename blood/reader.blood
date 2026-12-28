@@ -234,7 +234,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     else if (op=="context-tags" || op=="scope-coverage") && arg.is_empty() {
         sql=scope_report(op=="context-tags"); bind_value=false
     }
-    else if op=="fact-answer" || op=="constraint-check" || op=="context-fit" || op=="fact-chain" || op=="provenance-report" || op=="abstention-summary" || op=="abstention-check" || op=="latency-profile" || op=="project-plan" || op=="project-preview" || op=="pruning-preview" || op=="triage" || op=="procedure-report" { bind_value=false }
+    else if op=="fact-answer" || op=="constraint-check" || op=="context-fit" || op=="fact-chain" || op=="provenance-report" || op=="abstention-summary" || op=="abstention-check" || op=="latency-profile" || op=="project-plan" || op=="project-preview" || op=="pruning-preview" || op=="triage" || op=="procedure-report" || op=="procedure-gate" || (op=="capture-queue" && arg.is_empty()) { bind_value=false }
     else if report && arg.is_empty() {
         bind_value = false
     } else if (op=="missing-embedding-count" || op=="missing-short-embedding-count") && !arg.is_empty() {
@@ -345,6 +345,8 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         else if op=="latency-profile" { result=latency_profile(db,arg) }
         else if op=="project-plan" { result=project_plan(db,arg) ?? "" }
         else if op=="project-preview" { result=project_preview(db,arg) ?? "" }
+        else if op=="capture-queue" { result=capture_queue(db) }
+        else if op=="procedure-gate" { result=procedure_gate(db,arg) }
         else if op=="procedure-report" { result=procedure_report(db,arg) }
         else if op=="write-rubric" { result=write_rubric(db,arg) }
         else if op=="pruning-preview" { result=prune_preview(db,arg) }
