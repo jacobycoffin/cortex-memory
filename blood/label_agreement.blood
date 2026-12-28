@@ -1,0 +1,26 @@
+namespace cortex
+
+// Each side is a list of [case, targets]. Require explicit attribution
+// for a second independent set. Uncovered cases stay in the denominator.
+fn label_agreement(db:u64,raw:str) -> str needs { SQLite } {
+    let sql=r#"WITH sets AS (
+        SELECT key side,value->>0 author,value->1 cases FROM json_each(?1)
+        WHERE type='array' AND json_array_length(value)=2 AND json_type(value,'$[0]')='text'
+        AND trim(value->>0) NOT IN ('','unattributed') AND json_type(value,'$[1]')='array'),
+      labels AS (SELECT s.side,j.value->>0 cid,j.value->1 ids FROM sets s,json_each(s.cases) j
+        WHERE j.type='array' AND json_array_length(j.value)=2 AND json_type(j.value,'$[0]')='text'
+        AND trim(j.value->>0)!='' AND json_type(j.value,'$[1]')='array'
+        AND NOT EXISTS(SELECT 1 FROM json_each(j.value->1) WHERE type!='text' OR trim(value)='')),
+      pairs AS (SELECT cid,count(*) n,max(ids) FILTER(WHERE side=0) a,max(ids) FILTER(WHERE side=1) b FROM labels GROUP BY cid),
+      score AS (SELECT CASE WHEN n=2 THEN coalesce(
+        1.0*(SELECT count(*) FROM (SELECT value FROM json_each(a) INTERSECT SELECT value FROM json_each(b)))/
+        (SELECT count(*) FROM (SELECT value FROM json_each(a) UNION SELECT value FROM json_each(b))),1.0) END j FROM pairs)
+      SELECT json_object('cases',count(*),'independent',count(j),'single',count(*)-count(j),
+        'independent_share',round(1.0*count(j)/count(*),4),'mean_jaccard',round(avg(j),4),
+        'exact',count(*) FILTER(WHERE j=1),'exact_share',round(avg(j=1),4),'zero_overlap',count(*) FILTER(WHERE j=0))
+      FROM score HAVING count(*)>0 AND json_valid(?1) AND json_type(?1)='array' AND json_array_length(?1) BETWEEN 1 AND 2
+        AND (SELECT count(DISTINCT lower(trim(author))) FROM sets)=json_array_length(?1)
+        AND (SELECT sum(json_array_length(cases)) FROM sets)=(SELECT count(*) FROM labels)
+        AND NOT EXISTS(SELECT 1 FROM labels GROUP BY side,cid HAVING count(*)>1)"#
+    one_row(select_rows(db,sql,raw,true))
+}

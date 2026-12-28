@@ -1,0 +1,104 @@
+namespace cortex
+
+// Filter once before every projection, including linked IDs and counts.
+fn phone_rows(path:str,query:str) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    let db=surface_open(path,false)
+    if db==0 { return http_status("503 Unavailable") }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return http_status("503 Unavailable") }
+    let sql="WITH shown AS MATERIALIZED (SELECT * FROM memories ORDER BY observed_at DESC LIMIT 1000) SELECT json_array(m.id,m.kind,m.state,m.content,substr(m.created_at,1,19),m.approval_state) FROM shown m WHERE ${provider_fence()} AND m.protected=0 ORDER BY m.created_at DESC,m.id DESC"
+    let raw=select_rows(db,sql,"",false)
+    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return http_status("503 Unavailable") }
+    let result="["
+    let n=0u64
+    for row in rows {
+        if row.len()!=6 || row[3].len()>8192 || cue(row[0],r#"^[a-z0-9_-]{1,128}$"#)!=1 { continue }
+        let malformed=false
+        for field in row {
+            if credential(field) { malformed=true; break }
+            for i in 0..field.len() { if field.byte(i)==0 { malformed=true; break } }
+        }
+        if malformed || protected_class(row[3])!="technical" { continue }
+        let body=compact_query(row[3])
+        let sample=clip_chars(body,140) ?? return http_status("503 Unavailable")
+        let preview=sample.clone()
+        if sample.len()<body.len() {
+            let head=clip_chars(body,139) ?? return http_status("503 Unavailable")
+            preview="${head.trim()}…"
+        }
+        if n>0 { result.push(",") }
+        result.push("{\"id\":${std.json.encode(row[0])},\"kind\":${std.json.encode(row[1])},\"state\":${std.json.encode(row[2])},\"text\":${std.json.encode(preview)},\"created_at\":${std.json.encode(row[4])},\"approval_state\":${std.json.encode(row[5])}}")
+        n+=1
+    }
+    result.push("]")
+    companion_page(db,result,query)
+}
+
+priv fn companion_page(db:u64,rows:str,query:str) -> str needs { SQLite,CueRegex } {
+    let bad=http_status("400 Bad Request")
+    let unavailable=http_status("503 Unavailable")
+    let view="list"
+    let kind=""
+    let id=""
+    let term=""
+    let limit=30u64
+    let seen:Vec<str>=[]
+    if !query.is_empty() {
+        for pair in query.split("&") {
+            let parts=pair.split("=")
+            if parts.len()!=2 || seen.contains(parts[0]) { return bad }
+            seen.push(parts[0].clone())
+            let value=pulse_decode(parts[1],true)
+            if value.len()>256 || (!value.is_empty() && (!safe_field(value) || credential(value))) { return bad }
+            if parts[0]=="view" { view=lower_ascii(value) }
+            else if parts[0]=="kind" { kind=value.clone() }
+            else if parts[0]=="memory_id" { id=value.clone() }
+            else if parts[0]=="query" { term=compact_query(value) }
+            else if parts[0]=="limit" {
+                limit=std.num.parse_u64(value) ?? return bad
+                if limit<1 { limit=1 }
+                if limit>100 { limit=100 }
+            } else { return bad }
+        }
+    }
+    let needle=term.clone()
+    for word in term.split(" ") { if viewer_chars(word)>=2 { needle=word.clone(); break } }
+    let args:Vec<str>=[rows.clone(),kind,id,term.clone(),needle]
+    let input=std.json.encode(args)
+    let item=if query.is_empty() { "j.value" } else { "json_set(j.value,'$$.confidence',round(m.confidence,3))" }
+    let sql="WITH visible AS MATERIALIZED (SELECT j.key pos,m.id,m.kind,m.content,substr(m.created_at,1,10) day,$item item FROM json_each(?1->>0) j JOIN memories m ON m.id=(j.value->>'id')) "
+    if view=="detail" || view=="sheet" {
+        if view=="detail" { limit=5 }
+        sql.push(" , peers AS (SELECT v.id,round(e.weight,3) weight FROM edges e JOIN visible v ON v.id=CASE WHEN e.src_id=(?1->>2) THEN e.dst_id ELSE e.src_id END WHERE e.src_id=(?1->>2) OR e.dst_id=(?1->>2) ORDER BY e.weight DESC LIMIT $limit) ")
+        sql.push("SELECT coalesce((SELECT json_object('view','$view','found',json('true'),'memory',json(v.item),'neighbours',(SELECT json_group_array(json_object('id',id,'weight',weight)) FROM peers),'note','the graph is this list, one memory at a time'")
+        if view=="sheet" {
+            sql.push(",'provenance',json_object('kind',m.kind,'state',m.state,'confidence',round(m.confidence,2),'created_at',substr(m.created_at,1,19),'source_type',m.source_type,'approval_state',m.approval_state,'pinned',json(iif(m.pinned,'true','false')))")
+            if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='citations'")==1 {
+                sql.push(",'cited_by',(SELECT count(*) FROM citations WHERE memory_id=m.id)")
+            } else { sql.push(",'cited_by',NULL") }
+        }
+        sql.push(") FROM visible v JOIN memories m USING(id) WHERE v.id=(?1->>2)),json_object('view','$view','found',json('false'),'id',?1->>2))")
+    } else if view=="watch" {
+        return watch_glance(db,rows)
+    } else {
+        if view!="search" && view!="timeline" && view!="list" && view!="voice" { return bad }
+        let filter=if view=="search" || view=="voice" { "content LIKE '%'||(?1->>4)||'%'" } else { "(?1->>1)='' OR kind=(?1->>1)" }
+        sql.push(", hits AS (SELECT * FROM visible WHERE $filter), page AS (SELECT * FROM hits ORDER BY pos LIMIT $limit) ")
+        if view=="voice" {
+            sql.push("SELECT json_object('text',content,'confidence',item->>'confidence') FROM page ORDER BY pos")
+            return voice_page(select_rows(db,sql,input,true))
+        }
+        sql.push("SELECT json_object('view','$view','total',count(*),'more',max(0,count(*)-$limit)")
+        if view=="timeline" {
+            sql.push(",'days',(SELECT json_group_array(json_object('day',day,'items',json(items))) FROM (SELECT day,json_group_array(json(item) ORDER BY pos) items FROM page GROUP BY day ORDER BY day DESC))")
+        } else {
+            if view=="list" || term.is_empty() { sql.push(",'kind',?1->>1") }
+            if view=="search" { sql.push(",'query',?1->>3") }
+            sql.push(",'items',(SELECT json_group_array(json(item) ORDER BY pos) FROM page)")
+        }
+        sql.push(") FROM hits")
+    }
+    let data=one_row(select_rows(db,sql,input,true))
+    if data.is_empty() { return unavailable }
+    http_reply("200 OK","application/json",data)
+}

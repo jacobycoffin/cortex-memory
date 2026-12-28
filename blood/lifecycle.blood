@@ -34,7 +34,7 @@ fn triage_preview(db:u64,arg:str) -> str needs { SQLite } {
     select_rows(db,sql,"",false)
 }
 
-priv fn life_plan(db: u64) -> bool needs { SQLite } {
+fn ladder_guards(db: u64) -> bool needs { SQLite } {
     if scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='memory_volatility'") != 0 {
         if !exec_sql(db,"INSERT INTO volatility SELECT memory_id,CASE volatility WHEN 'ephemeral' THEN 0.5 WHEN 'seasonal' THEN 0.75 WHEN 'durable' THEN 1.5 ELSE 1 END FROM memory_volatility") { return false }
     }
@@ -46,10 +46,16 @@ priv fn life_plan(db: u64) -> bool needs { SQLite } {
     sql.push(r#"INSERT OR IGNORE INTO guarded SELECT memory_id FROM usage_records WHERE outcome IN ('helpful','validated'); "#)
     sql.push(r#"INSERT OR IGNORE INTO guarded SELECT memory_id FROM access_log WHERE event IN ('used','helpful','confirmed','validated') AND julianday(created_at)>=julianday('now','-90 days'); "#)
     sql.push(r#"INSERT OR IGNORE INTO guarded SELECT src_id FROM edges WHERE evidence_count>=2 UNION SELECT dst_id FROM edges WHERE evidence_count>=2; "#)
+    exec_sql(db,sql)
+}
+
+priv fn life_plan(db:u64) -> bool needs { SQLite } {
+    if !ladder_guards(db) { return false }
+    let sql=""
     sql.push(r#"WITH regrets AS (SELECT kind,min(3.0,1+0.25*count(*)) AS factor FROM lifecycle_events e JOIN memories m ON e.memory_id=m.id "#)
     sql.push(r#"WHERE to_state='active' AND from_state IN ('cold','archived','tombstoned') AND julianday(e.created_at)>=julianday('now','-180 days') GROUP BY kind), "#)
     sql.push(r#"pool AS (SELECT id,state,lower(trim(kind)) k,pinned,protected,retrieved_count+injected_count offers,used_count uses, "#)
-    sql.push(r#"coalesce(last_used_at,last_helpful_at,created_at) last_seen FROM memories WHERE state IN ('active','cold','archived') ORDER BY last_seen LIMIT 2000), "#)
+    sql.push(r#"coalesce(last_used_at,last_helpful_at,created_at) last_seen FROM memories WHERE state IN ('active','cold','archived') AND NOT stranded AND NOT dirty ORDER BY last_seen LIMIT 2000), "#)
     sql.push(r#"policy AS (SELECT pool.*,coalesce(scale,1) multiplier,julianday('now')-julianday(last_seen) quiet, "#)
     sql.push(r#"CASE state WHEN 'active' THEN 'cold' WHEN 'cold' THEN 'archived' ELSE 'tombstoned' END dest, "#)
     sql.push(r#"CASE WHEN k IN ('episode','episodic') THEN CASE state WHEN 'active' THEN 30 WHEN 'cold' THEN 90 ELSE 180 END "#)
@@ -94,7 +100,7 @@ priv fn walk_receipt(db: u64) -> bool needs { SQLite } {
     exec_sql(db,sql) && scalar(db,"SELECT changes()") == 1
 }
 
-priv fn life_one(db: u64, op: str, uid: str) -> bool needs { SQLite } {
+fn life_one(db: u64, op: str, uid: str) -> bool needs { SQLite } {
     if !exec_sql(db,"CREATE TABLE IF NOT EXISTS suppressions(memory_id TEXT PRIMARY KEY,reason TEXT,until TEXT,created_at TEXT NOT NULL)") { return false }
     let sql = "INSERT INTO moves SELECT id,state,'active','restore ladder: restored' FROM memories WHERE id=?1 AND state IN ('active','cold','archived','tombstoned','suppressed')"
     if op == "suppress" {
@@ -119,13 +125,20 @@ fn hold_tx(db: u64, op: str, uid: str) -> str needs { SQLite } {
     select_rows(db,"SELECT json_object('held',released_at IS NULL,'pinned',pinned) FROM legal_holds JOIN memories ON memory_id=id WHERE memory_id=?1",uid,true)
 }
 
-priv fn life_tx(db: u64, op: str, uid: str, threshold:f64) -> str needs { SQLite } {
+priv fn life_tx(db: u64, op: str, uid: str, threshold:f64) -> str needs { SQLite,CueRegex } {
     if !life_setup(db) { return "" }
     if (op == "hold" || op == "release") && !uid.is_empty() { return hold_tx(db,op,uid) }
     if op == "shadow" || op == "consolidate" {
         if !uid.is_empty() { return "" }
         return cluster_at(db,op == "shadow",threshold)
     }
+    if op=="commitment-done" || op=="commitment-abandon" || op=="commitment-reopen" { return commitment_status(db,op,uid) }
+    if op=="expiry-assign" || op=="expiry-review" || op=="expiry-undo" { return expiry_review(db,op,uid) }
+    if op=="forget-period" || op=="forget-entity" || op=="forget-apply" { return forget_review(db,op,uid) }
+    if op=="regenerate" || op=="undo-regenerate" { return regenerate(db,uid,op=="undo-regenerate") }
+    if op=="enqueue" || op=="idle" || op=="sweep" { return idle_queue(db,op,uid) }
+    if op=="replay-schedule" || op=="due" { return night_plan(db,uid,op=="due") }
+    if op=="regret" || op=="regret-restore" { return record_regret(db,uid,op=="regret-restore") }
     if op=="cli-undo" {
         if select_rows(db,"SELECT 1 FROM consolidation_runs WHERE run_id=?1 AND dry_run=0",uid,true)=="[]" {
             return select_rows(db,"SELECT json_object('run_id',?1,'restored',0,'error','applied consolidation run not found')",uid,true)
@@ -146,11 +159,12 @@ fn lifecycle(path: str, op: str, uid: str) -> str needs { SQLite, CueRegex, std.
     lifecycle_cutoff(path,op,uid,0.78)?
 }
 
-fn lifecycle_cutoff(path:str,op:str,uid:str,threshold:f64) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+fn lifecycle_cutoff(input_path:str,op:str,uid:str,threshold:f64) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    let path=sqlite_path(input_path)
     if !threshold.is_finite() || threshold<0.0 { return "" }
     if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() || refused_write("",uid,"") { return "" }
     let handle: Vec<u64> = [0]
-    let buf = terminated(path)
+    let buf = terminated(sqlite_path(path))
     let rc = SQLite.open(buf.view_of(),mut handle.view_of_mut(),DB_WRITE,0)
     let db = handle[0]
     if db == 0 { return "" }

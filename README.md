@@ -93,6 +93,12 @@ Claude Code gets an MCP server (`memory_search`, `context_brief`, `remember`,
 stays off unless you pass `--enable-auto-judge` / `--enable-jev`. Problems:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
+To evaluate the [native Blood engine](blood/README.md) with Hermes, follow the
+[isolated profile guide](blood/docs/parity/HERMES_HOST.md). The opt-in
+`--blood` installer leaves your current provider and configuration unchanged.
+Check the [conversion audit](blood/docs/parity/CONVERSION_AUDIT.md) before
+considering a deployment.
+
 ## Install the agent-neutral core
 
 > Agents: start with [AGENTS.md](AGENTS.md) — install, configure, verify, and

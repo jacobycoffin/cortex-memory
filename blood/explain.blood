@@ -7,6 +7,11 @@ fn explain_record(path: str, key: str) -> str needs { SQLite, std.os.Libc } {
     if db==0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    explain_snapshot(db,key)
+}
+
+fn explain_snapshot(db:u64,key:str) -> str needs { SQLite } {
+    if !safe_field(key) || key.len()>128 { return "null" }
     let raw = select_rows(db,"SELECT json_quote(id) FROM memories WHERE id=?1 OR (instr(lower(id),lower(?1))=1 AND NOT EXISTS(SELECT 1 FROM memories WHERE id=?1)) LIMIT 2",key,true)
     let ids = try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
     if ids.len()!=1 { return "null" }

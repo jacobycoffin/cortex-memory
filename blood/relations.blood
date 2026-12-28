@@ -1,0 +1,91 @@
+namespace cortex
+
+// Keep optional Python tables optional. A reader gets empty temporary tables
+// for absent features. Only create the table(s) needed by the selected write.
+fn relation_tables(db:u64,op:str) -> bool needs { SQLite } {
+    if !relation_table(db,"edge_feedback","( left_id TEXT NOT NULL, right_id TEXT NOT NULL, polarity TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY (left_id, right_id) )",op=="feedback") { return false }
+    if !relation_table(db,"edge_quarantine","( key TEXT PRIMARY KEY, adopted_at TEXT NOT NULL, released_at TEXT, released_by TEXT )",op=="adopt" || op=="release") { return false }
+    if !relation_table(db,"edge_decay","( src_id TEXT NOT NULL, dst_id TEXT NOT NULL, relation TEXT NOT NULL, base_weight REAL NOT NULL, faded_to REAL NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (src_id, dst_id, relation) )",op=="fade") { return false }
+    if !relation_table(db,"entity_nodes","( entity_id TEXT PRIMARY KEY, canonical_name TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL )",op=="node") { return false }
+    if !relation_table(db,"entity_aliases","( entity_id TEXT NOT NULL, alias_key TEXT NOT NULL, alias TEXT NOT NULL, source TEXT, hits INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (entity_id, alias_key) )",op=="alias" || op=="merge") { return false }
+    if !relation_table(db,"entity_merges","( merge_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, target_id TEXT NOT NULL, aliases_moved INTEGER NOT NULL DEFAULT 0, aliases_dropped INTEGER NOT NULL DEFAULT 0, memories_touched INTEGER NOT NULL DEFAULT 0, alias_rows_json TEXT NOT NULL DEFAULT '{}', memory_rows_json TEXT NOT NULL DEFAULT '[]', by TEXT NOT NULL, at TEXT NOT NULL, undone_at TEXT )",op=="merge") { return false }
+    if !relation_table(db,"entity_relations","( relation_id TEXT PRIMARY KEY, source_entity TEXT NOT NULL, target_entity TEXT NOT NULL, relation TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '', weight REAL NOT NULL DEFAULT 1.0, asserted_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, valid_to TEXT, UNIQUE(source_entity, target_entity, relation) )",op=="assert") { return false }
+    if !relation_table(db,"topic_nodes","( topic_id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL )",op=="topic") { return false }
+    if !relation_table(db,"topic_members","( topic_id TEXT NOT NULL, memory_id TEXT NOT NULL, PRIMARY KEY (topic_id, memory_id) )",op=="topic") { return false }
+    if !relation_table(db,"memory_tool_links","( memory_id TEXT NOT NULL, execution_id TEXT NOT NULL, tool_name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY (memory_id, execution_id) )",op=="link") { return false }
+    relation_table(db,"procedure_outcomes","(procedure_id TEXT NOT NULL,outcome TEXT NOT NULL,at TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',PRIMARY KEY(procedure_id,outcome,at))",op=="outcome")
+}
+
+priv fn relation_table(db:u64,name:str,columns:str,persist:bool) -> bool needs { SQLite } {
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='$name'")
+    if exists!=0 { return exists==1 }
+    let prefix=if persist { "CREATE TABLE" } else { "CREATE TEMP TABLE" }
+    exec_sql(db,"$prefix $name $columns")
+}
+
+// One transaction per request. Never interpolate caller values into SQL.
+fn relations_command(args:Vec<str>) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    if args.len()<4 || args.len()>68 { return "" }
+    let op=args[2]
+    let writes:Vec<str>=["adopt","release","feedback","fade","restore","node","alias","assert","retract","attach","merge","undo","topic","link","outcome","unlink","witness","arguments","absorb","unmerge"]
+    let apply=writes.contains(op)
+    if apply && args[args.len()-1]!="--apply" { return "" }
+    let fields:Vec<str>=[]
+    let end=if apply { args.len()-1 } else { args.len() }
+    for i in 3..end {
+        if args[i].len()>512 || !safe_field(args[i]) || credential(args[i]) || args[i].contains("|") { return "" }
+        fields.push(args[i].trim())
+    }
+    if fields.is_empty() { return "" }
+    let db=surface_open(args[1],apply)
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if !exec_sql(db,if apply { "BEGIN IMMEDIATE" } else { "BEGIN" }) ||
+        scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 ||
+        !life_setup(db) || !relation_tables(db,op) { return "" }
+    let setup="CREATE TEMP VIEW visible_rel AS SELECT m.* FROM memories m WHERE ${provider_fence()} AND m.pinned=0 AND m.protected=0 AND m.id NOT IN guarded;"
+    setup.push(r#"CREATE TEMP TABLE rel_input(payload TEXT,k TEXT);
+        CREATE TEMP VIEW rq AS SELECT payload,payload->>0 a,payload->>1 b,payload->>2 c,payload->>3 d,payload->>4 f,k,stamp FROM rel_input,clock;"#)
+    let key=entity_key(if op=="alias" && fields.len()>1 { fields[1] } else { fields[0] })
+    let input:Vec<str>=[std.json.encode(fields),key]
+    if !exec_sql(db,setup) || !write_step(db,"INSERT INTO rel_input VALUES(?1->>0,?1->>1)",std.json.encode(input)) { return "" }
+    if op=="feedback" || op=="witness" || op=="release" || op=="absorb" || op=="diff" {
+        if scalar(db,r#"SELECT EXISTS(SELECT 1 FROM rq JOIN memory_recall_memberships x ON x.memory_id=a
+          JOIN memory_recall_memberships y USING(recall_set_id) JOIN memory_recall_sets s USING(recall_set_id)
+          WHERE y.memory_id=b AND x.revoked_at IS NULL AND y.revoked_at IS NULL
+          AND x.eligibility='primary' AND y.eligibility='primary' AND s.status='active')"#)!=1 { return "" }
+    }
+    let result=relation_request(db,op,fields)
+    if result.is_empty() || credential(result) || !exec_sql(db,"COMMIT") { return "" }
+    result
+}
+
+fn rel_rows(db:u64,sql:str) -> str needs { SQLite } { select_rows(db,sql,"",false) }
+
+fn rel_change(db:u64,sql:str) -> str needs { SQLite } {
+    if !exec_sql(db,sql) || scalar(db,"SELECT changes()")!=1 { return "" }
+    r#"[{"ok":true}]"#
+}
+
+fn relation_request(db:u64,op:str,v:Vec<str>) -> str needs { SQLite,CueRegex } {
+    let n=v.len()
+    if op=="adopt" && n==1 && expiry_instant(db,v[0]) {
+        return rel_change(db,"INSERT INTO edge_quarantine(key,adopted_at) SELECT '__epoch__',a FROM rq WHERE true ON CONFLICT(key) DO UPDATE SET adopted_at=excluded.adopted_at")
+    }
+    if op=="release" && n==4 {
+        return rel_change(db,r#"INSERT INTO edge_quarantine SELECT a||'|'||b||'|'||c,stamp,stamp,d FROM rq
+            JOIN edges ON src_id=a AND dst_id=b AND relation=c WHERE a IN (SELECT id FROM visible_rel) AND b IN (SELECT id FROM visible_rel)
+            ON CONFLICT(key) DO UPDATE SET released_at=excluded.released_at,released_by=excluded.released_by"#)
+    }
+    if op=="neighbors" && n==1 { return relation_neighbors(db,true) }
+    if op=="explain" && n==2 { return relation_neighbors(db,false) }
+    if op=="feedback" && n==3 && (v[2]=="related" || v[2]=="unrelated") { return relation_feedback(db) }
+    if op=="witness" && n==5 { return relation_witness(db) }
+    if (op=="fade" || op=="plan") && n==1 && expiry_instant(db,v[0]) { return relation_fade(db,op=="fade") }
+    if op=="restore" && n==1 && v[0]=="decay" { return relation_restore(db) }
+    if op=="diff" || op=="absorb" || op=="unmerge" { return memory_review(db,op,v) }
+    if op=="preview" || op=="merge" || op=="undo" { return identity_review(db,op,v) }
+    let entity_ops:Vec<str>=["node","alias","resolve","attach","assert","retract","profile","topic","topics"]
+    if entity_ops.contains(op) { return identity_action(db,op,v) }
+    relation_learning(db,op,v)
+}

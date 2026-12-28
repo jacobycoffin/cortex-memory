@@ -122,3 +122,123 @@ jobs:
 
       - name: Check whitespace errors
         run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+
+  rust:
+    name: Rust workspace tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out Cortex
+        uses: actions/checkout@v7
+
+      - name: Select repository-supported Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          # cortex-http pins dependencies below the Rust 1.85 line for the
+          # 1.83 toolchain expected by the repository. Use it when present,
+          # otherwise rely on the hosted runner's installed toolchain.
+          if command -v rustup >/dev/null 2>&1; then
+            pinned=$(rustup toolchain list | awk '/^1\.83([.-]|$)/ {print $1; exit}')
+            if [ -n "$pinned" ]; then
+              echo "RUSTUP_TOOLCHAIN=$pinned" >> "$GITHUB_ENV"
+            fi
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace --all-targets --manifest-path rust/Cargo.toml
+
+  blood-inventory:
+    name: Blood static inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out Cortex
+        uses: actions/checkout@v7
+        with:
+          # The evidence manifest pins blobs at this commit. Full history keeps
+          # the clean checkout self-contained without fetching an outside source.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify static inventory on clean checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="$RUNNER_TEMP/cortex-reference"
+          git worktree add --detach "$ref" d084c8c95cda32f751a461fd72f43150e3ccfbcd
+          export CORTEX_SRC="$ref"
+          python -B blood/docs/parity/verify_coverage.py "$CORTEX_SRC"
+          python -B blood/docs/parity/gates.py --gaps
+          python -B blood/tests/parity/inventory.py
+          python -B blood/tests/parity/request_inventory.py
+
+  blood-native:
+    name: Blood native build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.19"
+      # SHA-256 of the pinned Blood 0.0.19 toolchain archive documented in
+      # blood/docs/parity/HANDOFF.md. A configured source must match it.
+      BLOOD_COMPILER_SHA256: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+      BLOOD_COMPILER_URL: ${{ vars.BLOOD_COMPILER_URL || 'https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz' }}
+    steps:
+      - name: Check out Cortex
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Resolve pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood-compiler.archive"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --retry 3 \
+            "$BLOOD_COMPILER_URL" --output "$archive"
+          printf '%s  %s\n' "$BLOOD_COMPILER_SHA256" "$archive" | sha256sum --check --strict
+          root=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXXXX")
+          tar --no-same-owner -xf "$archive" -C "$root"
+          "$root/blood" --version 2>&1 | grep -F "blood $BLOOD_VERSION"
+          echo "$root" >> "$GITHUB_PATH"
+
+      - name: Download verified tokenizer fixture
+        run: python scripts/download_embedding_model.py --output "$RUNNER_TEMP/cortex-blood-model/bge-small-en-v1.5"
+
+      - name: Build and test Blood natively
+        working-directory: blood
+        env:
+          CORTEX_BLOOD_TOKENIZER: ${{ runner.temp }}/cortex-blood-model/bge-small-en-v1.5/tokenizer.json
+        run: |
+          set -euo pipefail
+          mkdir -p .blood
+          export TMPDIR="$PWD/.blood"
+          sh prepare-linux.sh
+          blood check --all-errors
+          blood build --release -o cortex-bin
+          BLOOD_NO_VERDICT_CACHE=1 blood test --release --engine native
+          python3 -B test_log.py
+          python3 -B test_storage.py
+          python3 -B tests/port/track.py --boundaries
+
+      - name: Compare native behavior with pinned Cortex
+        working-directory: blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CORTEX_SRC="$RUNNER_TEMP/cortex-reference"
+          git worktree add --detach "$CORTEX_SRC" d084c8c95cda32f751a461fd72f43150e3ccfbcd
+          for probe in recall_consistency frozen_replay hermes_host sleep_cycle federation forget_impact chat_recorded; do
+            python3 -B "tests/parity/$probe.py"
+          done

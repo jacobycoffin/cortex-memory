@@ -1,0 +1,27 @@
+namespace cortex
+
+// Preserve the display string separately from the key. Never normalize an
+// audience identifier in place. These keys are for indexing only.
+fn storage_text(text:str, fold:bool) -> str {
+    let out=std.bytes.Bytes.new()
+    let gap=false
+    for ch in text.chars() {
+        if std.text.is_whitespace(ch) || (ch>=28 && ch<=31) { gap=out.len()>0; continue }
+        if gap { out.push_byte(32); gap=false }
+        if !fold { out.push_scalar(ch); continue }
+        // fold_char provides simple folding. Handle common expanding folds.
+        if ch==223 || ch==7838 { out.push_str("ss") }
+        else if ch==304 { out.push_str("i̇") }
+        else if ch>=64256 && ch<=64262 {
+            let ligatures:Vec<str>=["ff","fi","fl","ffi","ffl","st","st"]
+            out.push_str(ligatures[ch.to_u64()-64256])
+        } else { out.push_scalar(std.text.fold_char(ch)) }
+    }
+    out.to_str() ?? ""
+}
+
+fn record_digest(text:str) -> str needs { SQLite } {
+    let key=storage_text(text,true)
+    if key.is_empty() { return "" }
+    hex_digest(std.bytes.of_str(key),64)
+}

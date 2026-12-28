@@ -1,0 +1,130 @@
+namespace cortex
+
+fn brain_js() -> str {
+    r#"'use strict';
+function showBrain(snapshot) {
+  rows.replaceChildren();trail=[];
+  const motion=matchMedia('(prefers-reduced-motion: reduce)');
+  const bar=add('nav',''), tools=add('nav','');
+  const control=(parent,label,run)=>{const b=add('button',label,parent);b.onclick=run;return b;};
+  const find=add('input','',bar);find.type='search';find.placeholder='Search memories or kind';find.id='brainQuery';find.setAttribute('aria-label',find.placeholder);
+  const count=add('small',''), trace=add('p','');
+  const canvas=add('canvas','');canvas.id='brainMap';canvas.width=1440;canvas.height=830;
+  canvas.setAttribute('aria-label','Memory map. Select a memory from the equivalent list below.');
+  const ctx=canvas.getContext('2d');
+  const caption=add('small','');
+  const panel=add('div','');panel.id='brainPanel';
+  const list=add('div','',panel),info=add('section','',panel);list.id='brainHits';info.id='brainInfo';
+  let records,edges,selected,hits,zoom=1,paused=motion.matches,frame=0,phase=0,last=0,redact=true;
+  const playback=control(tools,'',()=>{paused=!paused;paint();});
+  control(tools,'−',()=>scale(.8));control(tools,'+',()=>scale(1.25));
+  control(tools,'Fit',()=>{zoom=1;paint();});
+  const mask=control(bar,'Show text',()=>{redact=!redact;mask.textContent=redact?'Show text':'Hide text';render();});
+  const recent=snapshot.traces?.[0], active=new Set(Array.isArray(recent?.selected)?recent.selected:[]);
+  trace.textContent=!recent?'No recorded recall trace.':!Array.isArray(recent.selected)?'Latest trace has no selection detail.':
+    'Latest trace · '+recent.created_at+' · '+recent.selected.length+' selected · outcome '+recent.outcome+'. Selection alone does not establish use.';
+  caption.textContent='Local store · mint rings mark recorded selections. Amber marks your choice. Lines are stored links. Shape and motion are illustrative.';
+  const hash=s=>{let x=2166136261;for(const c of s)x=Math.imul(x^c.charCodeAt(0),16777619);return x>>>0;};
+  records=snapshot.memories.map((m,i)=>{
+    const seed=hash(m.id),side=seed%2?1:-1;
+    const a=(hash(m.kind+'group')%628)/100,r=(seed%1000)/1000;
+    const x=.48*Math.cos(a)+.49*Math.sqrt(r)*Math.cos(seed);
+    const y=.48*Math.sin(a)+.49*Math.sqrt(r)*Math.sin(seed);
+    return {...m,index:i,x:side*(132+121*x),y:178*y,seed};
+  });
+  const byId=new Map(records.map(n=>[n.id,n]));
+  edges=snapshot.edges.map(e=>({...e,a:byId.get(e.src_id),b:byId.get(e.dst_id)})).filter(e=>e.a&&e.b);
+  function scale(k){zoom=Math.max(1,Math.min(5,zoom*k));paint();}
+  function paint(t=0){
+    cancelAnimationFrame(frame);
+    if(!canvas.isConnected || !ctx)return;
+    playback.textContent=paused?'Resume motion':'Pause motion';
+    if(!paused&&!document.hidden)frame=requestAnimationFrame(paint);
+    if(t&&t-last<45)return;
+    if(t){phase+=Math.min(80,t-last)*.001;last=t;}
+    ctx.setTransform(2,0,0,2,720,415);ctx.clearRect(-360,-208,720,416);
+    ctx.scale(zoom,zoom);ctx.translate(-(selected?.x||0)*(1-1/zoom),-(selected?.y||0)*(1-1/zoom));
+    for(const flip of [-1,1]){
+      ctx.save();ctx.scale(flip,1);
+      ctx.strokeStyle='#32616c';ctx.lineWidth=1;
+      const path=new Path2D('M 10 -132 C 12 -195 108 -213 144 -174 C 195 -176 248 -128 238 -91 C 279 -51 276 22 251 45 C 262 113 194 171 151 162 C 101 218 10 174 10 127 Z');
+      ctx.fillStyle='#153344';ctx.fill(path);ctx.stroke(path);ctx.clip(path);
+      for(let j=0;j<10;j++){
+        ctx.beginPath();ctx.moveTo(8,-170+j*37);
+        ctx.bezierCurveTo(76,-238+j*42,140,-55+j*26,280,-190+j*40);
+        ctx.strokeStyle='#204659';ctx.lineWidth=4;ctx.stroke();
+      }
+      ctx.restore();
+    }
+    for(const n of records){n.px=n.x+Math.sin(n.seed+phase)*2;n.py=n.y+Math.cos(n.seed+phase)*2;}
+    for(const e of edges){
+      const focus=e.a===selected||e.b===selected;
+      ctx.strokeStyle=focus?'#f0b569':'#609eaf55';ctx.lineWidth=(focus?1.5:.7)/zoom;
+      ctx.beginPath();ctx.moveTo(e.a.px,e.a.py);ctx.lineTo(e.b.px,e.b.py);ctx.stroke();
+    }
+    for(const n of records){
+      const focus=n===selected,r=(focus?7:records.length>160?2.7:5)/Math.sqrt(zoom);
+      ctx.fillStyle=focus?'#ffc579':n.match?'#85ebdc':'#456379';
+      ctx.beginPath();ctx.arc(n.px,n.py,r,0,7);ctx.fill();
+      if(active.has(n.id)){ctx.beginPath();ctx.arc(n.px,n.py,r+4/zoom,0,7);ctx.strokeStyle='#85ebdc';ctx.stroke();}
+    }
+  }
+  function label(n){return redact?n.kind+' · '+(n.index+1):n.content;}
+  function render(){
+    list.replaceChildren();info.replaceChildren();
+    count.textContent=hits.length+' matches · '+records.length+' mapped of '+snapshot.stats.memories+' stored · '+edges.length+' links';
+    for(const n of hits){
+      const b=control(list,label(n),()=>select(n));b.setAttribute('aria-pressed',String(n===selected));
+    }
+    if(!selected){add('p','No matching memory.',info);paint();return;}
+    const n=selected;
+    add('article',label(n),info);
+    add('small',[n.kind,n.state,n.source_category,n.observed_at].join(' · '),info);
+    add('p',active.has(n.id)?'Selected in the latest trace.':'No recorded selection in the latest available trace.',info);
+    if(!redact)control(info,'Inspect source and revisions',async()=>{
+      const item=await api('memory?id='+encodeURIComponent(n.id));
+      if(!item||selected!==n||redact||!info.isConnected)return;
+      const evidence=await api('why?id='+encodeURIComponent(n.id));
+      if(selected!==n||redact||!info.isConnected)return;
+      add('p',evidence?'Last 20 traces · '+evidence.sentence:'Trace detail unavailable.',info);
+      if(evidence)for(const [reason,n] of Object.entries(evidence.rejected))add('small',reason+' · '+n,info);
+      const m=item.memory;
+      add('small',m.source_type+' · confidence '+m.confidence+' · scope '+JSON.stringify(m.scope??m.scope_json??'unavailable'),info);
+      for(const v of item.versions)add('article',v.content,info);
+      for(const e of item.edges)add('small',e.relation+' · '+(e.explanation||'No recorded explanation'),info);
+    });
+    for(const e of edges.filter(e=>e.a===n||e.b===n)){
+      const peer=e.a===n?e.b:e.a;
+      control(info,(e.a===n?'→ ':'← ')+e.relation+' · '+label(peer),()=>{find.value='';filter(peer);});
+    }
+    paint();
+  }
+  function select(n){selected=n;render();}
+  function filter(focus){
+    const q=find.value.toLowerCase().trim();
+    hits=records.filter(n=>n.match=[n.content,n.kind,n.id].some(v=>v.toLowerCase().includes(q)));
+    select(focus||hits[0]);
+  }
+  find.oninput=()=>filter();
+  canvas.onclick=e=>{
+    const box=canvas.getBoundingClientRect();
+    const x=((e.clientX-box.left)*720/box.width-360)/zoom+(selected?.x||0)*(1-1/zoom);
+    const y=((e.clientY-box.top)*415/box.height-207.5)/zoom+(selected?.y||0)*(1-1/zoom);
+    let closest,dist=22/zoom;
+    for(const n of records){const d=Math.hypot(n.px-x,n.py-y);if(d<dist){closest=n;dist=d;}}
+    if(closest){find.value='';filter(closest);}
+  };
+  const reduce=()=>{if(motion.matches)paused=true;paint();};
+  document.addEventListener('visibilitychange',paintVisible);function paintVisible(){paint();}
+  motion.addEventListener('change',reduce);
+  const cleanup=new MutationObserver(()=>{
+    if(!canvas.isConnected){
+      cancelAnimationFrame(frame);motion.removeEventListener('change',reduce);
+      document.removeEventListener('visibilitychange',paintVisible);cleanup.disconnect();
+    }
+  });
+  cleanup.observe(rows,{childList:true});
+  filter();
+}
+"#
+}

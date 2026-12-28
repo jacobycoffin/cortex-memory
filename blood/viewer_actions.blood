@@ -1,0 +1,67 @@
+namespace cortex
+
+@derive(std.Json)
+struct ViewerUndo { review_id:str, confirm:bool }
+@derive(std.Json)
+struct ViewerPause { paused:bool, confirm:bool }
+@derive(std.Json)
+struct ViewerCorrection { id:str, previous:str, replacement:str, confirm:bool }
+@derive(std.Json)
+struct ViewerBatch { proposal_ids:Vec<str>, preview:str, confirm:bool }
+
+fn provider_paused(db:u64) -> bool needs { SQLite } {
+    scalar(db,"SELECT count(*) FROM meta WHERE key='provider_recall_paused' AND value<>'0'")!=0
+}
+
+fn proposal_capture_paused(db:u64) -> bool needs { SQLite } {
+    scalar(db,"SELECT count(*) FROM meta WHERE key='proposal_capture_paused' AND value<>'0'")!=0
+}
+
+fn viewer_action(path:str,route:str,body:str) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } {
+    let conflict=http_status("409 Conflict")
+    let invalid=http_status("400 Bad Request")
+    let denied=http_status("403 Forbidden")
+    if route=="POST /api/review/creation/batch HTTP/1.1" {
+        let req=try { std.json.decode<ViewerBatch>(body)? } catch { std.json.Bad { .. } => return invalid }
+        if req.proposal_ids.len()>20 || (req.confirm && req.preview.len()!=64) || (!req.confirm && !req.preview.is_empty()) { return denied }
+        let proof=if req.confirm { req.preview.clone() } else { "preview" }
+        let result=review_decide(path,req.proposal_ids,"remember","","",proof,20)
+        if result.is_empty() { return conflict }
+        return http_reply("200 OK","application/json",result)
+    }
+    let db=surface_open(path,true)
+    if db==0 { return http_status("503 Unavailable") }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return conflict }
+    if route=="POST /api/review/undo HTTP/1.1" {
+        let req=try { std.json.decode<ViewerUndo>(body)? } catch { std.json.Bad { .. } => return invalid }
+        if !req.confirm { return denied }
+        // Bind to the exact live decision, never just the proposal. A stale
+        // undo must not reverse a subsequent review of the same proposal.
+        let rows=select_rows(db,"SELECT json_quote(p.proposal_id) FROM memory_creation_proposals p JOIN operator_review_decisions d USING(review_id,proposal_id) WHERE d.review_id=?1 AND d.item_type='creation' AND d.actor='blood-operator' AND d.action=p.decision_action AND d.reversed_at IS NULL AND d.src_id IS p.result_memory_id",req.review_id,true)
+        let ids=try { std.json.decode<Vec<str>>(rows)? } catch { std.json.Bad { .. } => return conflict }
+        if ids.len()!=1 || !proposal_tx(db,"review",ids[0],"undo") { return conflict }
+    } else if route=="POST /api/provider/pause HTTP/1.1" || route=="POST /api/capture/pause HTTP/1.1" {
+        let req=try { std.json.decode<ViewerPause>(body)? } catch { std.json.Bad { .. } => return invalid }
+        if !req.confirm { return denied }
+        let capture=route=="POST /api/capture/pause HTTP/1.1"
+        let prior=if capture { proposal_capture_paused(db) } else { provider_paused(db) }
+        if prior==req.paused { return conflict }
+        let key=if capture { "proposal_capture_paused" } else { "provider_recall_paused" }
+        let target=if capture { "provider:capture" } else { "provider:recall" }
+        let value=if req.paused { "1" } else { "0" }
+        let action=if req.paused { "pause" } else { "resume" }
+        if !write_step(db,"INSERT INTO meta(key,value) VALUES('$key',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",value) ||
+            !write_step(db,"INSERT INTO operator_review_decisions(review_id,item_type,item_key,action,reason_code,actor,created_at) VALUES(${storage_uuid()},'provider','$target',?1,'operator_request','blood-operator',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))",action) { return conflict }
+    } else if route=="POST /api/memory/correct HTTP/1.1" {
+        let req=try { std.json.decode<ViewerCorrection>(body)? } catch { std.json.Bad { .. } => return invalid }
+        let replacement=compact_query(req.replacement)
+        if !req.confirm || cue(req.id,r#"^[a-z0-9_-]{1,128}$"#)!=1 || !safe_field(replacement) || credential(req.id) || credential(req.replacement) ||
+            protected_class(req.replacement)!="technical" || stage_reason(replacement)!="pending" || replacement==req.previous { return denied }
+        let fields:Vec<str>=[req.id.clone(),req.previous.clone()]
+        if select_rows(db,"SELECT 1 FROM memories WHERE id=(?1->>0) AND content=(?1->>1) AND scope_json='{}' AND context_mode='standalone'",std.json.encode(fields),true)!="[1]" ||
+            !change_tx(db,"correct",req.id,replacement,"technical") { return conflict }
+    } else { return http_status("404 Not Found") }
+    if !exec_sql(db,"COMMIT") { return conflict }
+    http_reply("200 OK","application/json",r#"{"success":true}"#)
+}

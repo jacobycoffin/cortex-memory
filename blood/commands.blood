@@ -4,7 +4,7 @@ fn pending_rows(db: u64, prefix: str, limit: u64) -> str needs { SQLite } {
     select_rows(db,"SELECT json_object('proposal_id',proposal_id,'kind',kind,'source',source_category,'content',content,'seen',recurrence_count,'last_seen_at',last_seen_at) FROM memory_creation_proposals WHERE status='pending' AND instr(proposal_id,?1)=1 ORDER BY last_seen_at,rowid LIMIT $limit",prefix,true)
 }
 
-fn review_one(path: str, prefix: str, action: str, preview: str) -> str needs { SQLite, CueRegex, std.os.Libc } {
+fn review_one(path: str, prefix: str, action: str, preview: str) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } {
     review_decide(path,[prefix.clone()],action,preview,"","",0)
 }
 
@@ -15,7 +15,7 @@ priv fn review_clear(db:u64) -> bool needs { SQLite } {
     exists==0 || (exists==1 && scalar(db,"SELECT count(*) FROM legal_holds WHERE released_at IS NULL")==0)
 }
 
-priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str,confirmation:str,cap:u64) -> str needs { SQLite,CueRegex,std.os.Libc } {
+fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str,confirmation:str,cap:u64,operator_cli:bool=false) -> str needs { SQLite, CueRegex, std.os.Libc, Ort, std.sys.Fs, std.sys.Env } {
     if !note.is_empty() && (!safe_field(note) || note.len()>1000 || credential(note)) { return "" }
     if prefixes.is_empty() || prefixes.len()>1000 || (!preview.is_empty() && prefixes.len()!=1) { return "" }
     if action!="remember" && action!="reject" { return "" }
@@ -28,6 +28,7 @@ priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str
     if db == 0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,if showing { "BEGIN" } else { "BEGIN IMMEDIATE" }) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
     // Resolve all prefixes before changing any status. An ambiguous prefix must
     // never become unique just because an earlier argument consumed its rival.
     let targets:Vec<str>=[]
@@ -67,7 +68,8 @@ priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str
         if digest!=confirmation { return "" }
     }
     for target in targets {
-        if !proposal_tx(db,"review",target,action) { return "" }
+        let explicit=operator_cli && !batch && prefixes.len()==1 && prefixes[0]==target
+        if !proposal_tx(db,if explicit { "operator-review" } else { "review" },target,action) { return "" }
         if !note.is_empty() {
             let fields:Vec<str>=[target.clone(),note.clone()]
             let binding=std.json.encode(fields)
@@ -85,6 +87,7 @@ priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str
     let sql="SELECT json_object('proposal_id',p.proposal_id,'action',p.decision_action,'memory_id',p.result_memory_id) FROM json_each(?1) j JOIN memory_creation_proposals p ON p.proposal_id=j.value JOIN operator_review_decisions d ON d.review_id=p.review_id AND d.proposal_id=p.proposal_id AND d.action=p.decision_action AND d.reversed_at IS NULL AND d.src_id IS p.result_memory_id WHERE p.decision_action='$action' AND ((p.status='remembered' AND p.result_memory_id IS NOT NULL AND d.action='remember') OR (p.status='rejected' AND p.result_memory_id IS NULL AND d.action='reject')) ORDER BY j.key"
     let out=select_rows(db,sql,std.json.encode(targets),true)
     if out.is_empty() || select_rows(db,"SELECT json_array_length(?1)",out,true)!="[${targets.len()}]" || !exec_sql(db,"COMMIT") { return "" }
+    if action=="remember" { let _=approval_vectors(path,targets) }
     out
 }
 
@@ -230,7 +233,7 @@ priv fn ordered_decision(args:Vec<str>) -> str needs { SQLite,CueRegex,std.os.Li
     decision_cli(out)
 }
 
-fn operator_cli(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc, std.sys.Env } fails { std.Malformed, std.os.Errno } {
+fn operator_cli(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc, std.sys.Env, Ort, std.sys.Fs } fails { std.Malformed, std.os.Errno } {
     let path = args[1]
     let op = args[2]
     if op=="weight-proposals" && args.len()==3 { return weight_monitor(path) }
@@ -338,7 +341,7 @@ fn operator_cli(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc, st
         if pos.len()>=2 && (pos[0]=="approve" || pos[0]=="reject") {
             let prefixes:Vec<str>=[]
             for index in 1..pos.len() { prefixes.push(pos[index].clone()) }
-            return review_decide(path,prefixes,if pos[0]=="approve" { "remember" } else { "reject" },"",reason,"",cap)
+            return review_decide(path,prefixes,if pos[0]=="approve" { "remember" } else { "reject" },"",reason,"",cap,true)
         }
         if !pos.is_empty() && (pos.len()!=1 || pos[0]!="list") { return "" }
         let db = surface_open(path,false)

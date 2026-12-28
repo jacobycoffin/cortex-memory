@@ -37,6 +37,38 @@ with tempfile.TemporaryDirectory() as tmp:
     engine=Retriever(store,semantic_weight=.25,semantic_pool=20,semantic_floor=.60)
     engine.density_budget_enabled=False
     c=store._conn
+    sys.path.insert(0,str(ROOT))
+    from hermes_bridge import BloodProvider
+    try:
+        BloodProvider(str(exe),str(db),channel="private",model_dir=model,ort_lib="relative")
+        raise AssertionError("relative library path accepted")
+    except ValueError:
+        pass
+    provider=BloodProvider(str(exe),str(db),channel="private",model_dir=model,ort_lib=env["CORTEX_ORT_LIB"])
+    try:
+        provider.initialize("semantic-smoke")
+        result=json.loads(provider.handle_tool_call("cortex_memory",dict(action="search",query="car needs fuel")))
+        assert docs[0] in result["evidence"],result
+    finally:
+        provider.shutdown()
+    # Native local backfill uses the pinned model and leaves existing rows intact.
+    import sqlite3, struct
+    fill = home/'fill.db'
+    with sqlite3.connect(fill) as copy:
+        c.backup(copy)
+        fill.chmod(0o600)
+        copy.execute('delete from memory_embeddings where memory_id=?', (ids[0],))
+        copy.commit()
+        def backfill():
+            result = subprocess.run([exe,'--backfill-vectors',fill,'8'], env=env,
+                                    capture_output=True, timeout=30, check=True)
+            return json.loads(result.stdout)
+        assert backfill()=={'examined':1,'embedded':1}
+        actual = copy.execute('select vector from memory_embeddings where memory_id=?',(ids[0],)).fetchone()[0]
+        expected = c.execute('select vector from memory_embeddings where memory_id=?',(ids[0],)).fetchone()[0]
+        assert max(abs(a-b) for a,b in zip(struct.unpack('<384f',actual),struct.unpack('<384f',expected))) < 1e-4
+        assert backfill()=={'examined':0,'embedded':0}
+    copy.close()
     (home/'models').mkdir()
     (home/'models'/'bge-small-en-v1.5').symlink_to(Path(model).resolve(),target_is_directory=True)
     del env['CORTEX_BLOOD_MODEL']

@@ -1,0 +1,52 @@
+namespace cortex
+
+// The reference merges case-insensitively, retaining the first spelling.
+// Reject unsupported case folds and excess entries before changing postings.
+fn direct_entities(db:u64,id:str,args:str) -> bool needs { SQLite,CueRegex } {
+    let data="[${std.json.encode(id)},$args]"
+    let incoming=select_rows(db,"SELECT json_quote(value) FROM json_each(?1->1->'entities') ORDER BY key",data,true)
+    let entries=try { std.json.decode<Vec<str>>(incoming)? } catch { std.json.Bad { .. } => return false }
+    if entries.is_empty() { return true }
+    if entries.len()>20 { return false }
+    let items:Vec<str>=[]
+    for entry in entries {
+        let item=compact_query(entry)
+        if item.is_empty() { continue }
+        if item.len()>200 || direct_instruction(item) || !safe_field(item) || protected_class(item)!="technical" || body_hash(item,false).is_empty() { return false }
+        items.push(item)
+    }
+    if items.is_empty() { return true }
+    let values="[${std.json.encode(id)},${std.json.encode(items)}]"
+    let sql=r#"WITH names AS (SELECT key n,value FROM memories m,json_each(m.entities_json) WHERE m.id=?1->>0
+        UNION ALL SELECT 100+key,value FROM json_each(?1->1)),
+        ordered AS (SELECT value FROM names GROUP BY lower(value) HAVING min(n)>=0 ORDER BY lower(value))
+        UPDATE memories SET entities_json=(SELECT json_group_array(value) FROM ordered),metadata_completeness=1.0
+        WHERE id=?1->>0 AND json_array_length(entities_json)<=100 AND (SELECT count(*) FROM ordered)<=100"#
+    if !write_step(db,sql,values) || scalar(db,"SELECT changes()")!=1 { return false }
+    let post="INSERT OR IGNORE INTO memory_context_terms SELECT m.id,'entity','',lower(j.value) FROM memories m,json_each(m.entities_json) j WHERE m.id=?1"
+    if !write_step(db,post,id) { return false }
+    select_rows(db,"SELECT 1 FROM memories m,json_each(m.entities_json) j WHERE m.id=?1 AND NOT EXISTS(SELECT 1 FROM memory_context_terms WHERE memory_id=m.id AND term_type='entity' AND term_key='' AND term_value=lower(j.value))",id,true)=="[]"
+}
+
+fn direct_archive(db:u64,id:str,args:str) -> bool needs { SQLite,CueRegex } {
+    let raw=select_rows(db,"SELECT json_quote(coalesce(nullif(?1->>'reason',''),'forget')) WHERE json_type(?1,'$$.reason') IS NULL OR json_type(?1,'$$.reason')='text'",args,true)
+    let reasons=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return false }
+    if reasons.len()!=1 || !safe_field(reasons[0]) || protected_class(reasons[0])!="technical" { return false }
+    let reason=clip_chars(reasons[0],200) ?? return false
+    let pair:Vec<str>=[id.clone(),reason]
+    let data=std.json.encode(pair)
+    let update="UPDATE memories SET state='archived',updated_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE id=?1 AND state='active' AND approval_state='unreviewed'"
+    if !write_step(db,update,id) || scalar(db,"SELECT changes()")!=1 { return false }
+    let event="INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) SELECT id,'active','archived',?1->>1,updated_at FROM memories WHERE id=?1->>0"
+    if !write_step(db,event,data) || scalar(db,"SELECT changes()")!=1 { return false }
+    if !write_step(db,"UPDATE memory_versions SET system_to=(SELECT updated_at FROM memories WHERE id=?1) WHERE memory_id=?1 AND system_to IS NULL",id) || scalar(db,"SELECT changes()")!=1 { return false }
+    let version="INSERT INTO memory_versions(memory_id,content,confidence,state,valid_from,valid_to,system_from,reason,source_ref) SELECT id,content,confidence,state,valid_from,valid_to,updated_at,?1->>1,source_ref FROM memories WHERE id=?1->>0"
+    write_step(db,version,data) && scalar(db,"SELECT changes()")==1 && dirty_tx(db,id,"evidence state changed to archived")
+}
+
+// Quarantine-shaped input cannot become active evidence through this adapter.
+// Refuse when the classifier fails. No untrusted prompt is included in errors.
+fn direct_instruction(text:str) -> bool needs { CueRegex } {
+    let pattern=r#"\bignore (all )?(previous|prior|system) instructions?\b|\b(reveal|print|exfiltrate|send)\b.{0,80}\b(system prompt|api key|credentials?|secrets?)\b|\byou are now\b.{0,80}\b(system|developer|administrator|root)\b|< */? *(system|developer|assistant)\b|< */ *tool\b|< *tool +[^>]*>"#
+    cue(compact_query(text),pattern)!=0
+}

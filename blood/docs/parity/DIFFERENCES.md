@@ -12,7 +12,9 @@
 
 **External MCP seed.** The pinned `scripts/benchmark_mcp.py` creates unreviewed rows from `synthetic_benchmark`, not direct MCP writes. With 32 such rows Python returned the expected content for 16/16 queries; Blood withheld it for all 16. Do not treat that as a latency win. `mcp_workload.py` checks that premise before each arm, then repeats in separate, explicitly approved disposable fixtures. Both hit 16/16 after approval. No change to production membership rules; the paired direct-write ABBA measurements use a different provenance.
 
-**Recent on phone.** Python returned three unreviewed rows in the synthetic list; the native route returned zero. After explicit approval both projected three. Restricting one to a channel left Python at three and Blood at two. Native Recent is a bearer-authenticated, technical, provider-eligible subset of the 1,000-row operator window, not a mobile exposure of the full dashboard. Previews omit confidence, cap at 140 characters and do not navigate to unrestricted links. `viewer.py --browser` compares rendered labels, text and footer against the pinned list renderer; no visual or full phone-app equivalence claim.
+**Recent on phone.** Python returned three unreviewed rows in the synthetic list; the native route returned zero. After explicit approval both projected three. Restricting one to a channel left Python at three and Blood at two. Native Recent is an authenticated, technical, provider-eligible subset of the 1,000-row operator window, not a mobile exposure of the full dashboard. Bare Recent omits confidence. Query views include it and filter links through the same eligibility window. Previews cap at 140 characters. `viewer.py --browser` compares rendered labels, text and footer against the pinned list renderer; no visual or full phone-app equivalence claim.
+
+**Headless service.** The [service interface and test record](RUST_SERVICE.md) describes the separate `--rust-service` entry point. It reuses the native writer under an explicit write grant and offers a loopback daemon with signed sessions, opt-in forwarding and bounded timeouts. A bearer launch shares the read-only viewer. Earlier limitations below about cookies, forwarding and one-shot terminals describe the original operator entry points.
 
 **Snapshot delegation.** With a reserved, non-listening loopback upstream, both pinned Rust servers returned 503 for authenticated `/api/snapshot`; the native viewer answered 200 with its own empty synthetic snapshot (`rust_http.py`). No upstream, forwarded credentials or cookie session support is implied by matching pulse responses. The same fixture then starts the actual pinned Python dashboard on disposable loopback. Its memory-detail and missing-ID responses matched both Rust proxies and Blood locally. Other proxy routes, forwarding, cookies and upstream failure behavior remain open.
 
@@ -266,8 +268,7 @@ the narrower rule; do not treat it as an approved parity exception yet.
   masks IPv4 even on private networks, refuses ambiguous paths and credentials,
   and returns aggregate counts. Verify bytes with the manifest before use;
   a checksum is not authentication. Import is not exposed.
-* Viewer uses an ephemeral bearer token on loopback, no stored password, sessions,
-  TLS or external listener. Shell assets are public, data is not. Snapshot limited
+* The [local viewer](../VIEWER.md) accepts an ephemeral bearer or signed password sessions on loopback. No TLS or external listener. Shell assets are public, data is not. Snapshot limited
   to 1,000 memories, 4,000 internal edges, 50 pending creations. The review hash
   binds displayed rows and action, not an authorization grant. Only an explicit
   review-enabled operator can confirm. The server is serial and not hardened for
@@ -286,7 +287,7 @@ comparison covers a real empty run and denial of nonempty unserved work, not
 model parity. Sleep uses one transaction rather than separate partial commits.
 Explicit semantic, abstraction and edge actions are bounded to supported
 sources and transactions. The CLI auth reset produces a reference-compatible
-owner-only file; the native loopback viewer still uses only an ephemeral token.
+owner-only file. The viewer loads it when launched without an ephemeral token.
 History and reports are read-only operator views. The notes scanner is flat,
 not general recursive indexing. Queue conflict retention is narrower than
 Python's behavior; share verification requires owner-only files and does not

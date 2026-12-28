@@ -1,0 +1,140 @@
+namespace cortex
+
+// Operator-supplied scope only. Every component must match. Reject unknown,
+// repeated or malformed keys rather than treating them as an empty audience.
+fn tenant_label(s:str) -> bool needs { CueRegex } {
+    safe_field(s) && s.len()<=128 && !credential(s) && cue(s,r#"[^a-z0-9_.-]"#)==0
+}
+
+fn tenant_candidates() -> str {
+    "m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.dirty=0 AND m.quarantine_reason IS NULL AND ${base_fence()}"
+}
+
+@derive(std.Json)
+struct TenantContext { device:str, channel:str, namespaces:Vec<str> }
+
+fn scoped_rows(db:u64,input:str,root:str) -> str needs { SQLite, CueRegex } {
+    if input.len()>2048 || credential(input) || credential(root) { return "" }
+    if select_rows(db,"SELECT count(*)=3 AND count(DISTINCT key)=3 AND min(key IN ('device','channel','namespaces')) FROM json_each(?1)",input,true)!="[1]" { return "" }
+    let ctx=try { std.json.decode<TenantContext>(input)? } catch { std.json.Bad { .. } => return "" }
+    if ctx.namespaces.len()>8 || (!ctx.channel.is_empty() && !tenant_label(ctx.channel)) { return "" }
+    let names:Vec<str>=[]
+    for label in ctx.namespaces {
+        if !tenant_label(label) || names.contains(lower_ascii(label)) { return "" }
+        names.push(lower_ascii(label))
+    }
+    let device=normalize_device(ctx.device)
+    if !ctx.device.is_empty() && (device.is_empty() || ctx.device.len()>32) { return "" }
+    let arg=std.json.encode(TenantContext{device:device,channel:ctx.channel.clone(),namespaces:names})
+    let filter=r#" AND json_type(m.scope_json)='object'
+      AND (SELECT count(*)=count(DISTINCT key) FROM json_each(m.scope_json))
+      AND NOT EXISTS(SELECT 1 FROM json_each(m.scope_json) k WHERE
+          CASE k.key
+          WHEN 'device' THEN k.type!='text' OR length(k.value) NOT BETWEEN 1 AND 32
+          WHEN 'channel' THEN k.type!='text' OR k.value='' OR k.value!=(?1->>'channel')
+          WHEN 'namespace' THEN k.type NOT IN ('text','array')
+          WHEN 'namespaces' THEN k.type NOT IN ('text','array')
+          WHEN 'domain' THEN k.type NOT IN ('text','array')
+          ELSE 1 END)
+      AND (SELECT count(*) FROM json_each(m.scope_json) WHERE key IN ('namespace','namespaces','domain'))<=1
+      AND NOT EXISTS(SELECT 1 FROM json_each(m.scope_json) k WHERE k.key IN ('namespace','namespaces','domain') AND
+        CASE WHEN k.type='text' THEN lower(trim(k.value)) NOT IN (SELECT value FROM json_each(?1,'$.namespaces'))
+        ELSE json_array_length(k.value) NOT BETWEEN 1 AND 8
+          OR EXISTS(SELECT 1 FROM json_each(k.value) WHERE type!='text' OR trim(value)='' OR trim(value) GLOB '*[^a-zA-Z0-9_.-]*')
+          OR NOT EXISTS(SELECT 1 FROM json_each(k.value) WHERE lower(trim(value)) IN (SELECT value FROM json_each(?1,'$.namespaces'))) END)
+      ORDER BY m.created_at DESC,m.id LIMIT 200"#
+    let sql="SELECT json_object('id',m.id,'content',m.content,'device',coalesce(m.scope_json->>'device','')) FROM memories m WHERE ${tenant_candidates()}$filter"
+    let rows=try { std.json.decode<Vec<DeviceItem>>(select_rows(db,sql,arg,true))? } catch { std.json.Bad { .. } => return "" }
+    let kept:Vec<VisibleItem>=[]
+    let ids:Vec<str>=[]
+    for row in rows {
+        if !row.device.is_empty() && (ctx.device.is_empty() || normalize_device(row.device)!=normalize_device(ctx.device)) { continue }
+        if refused_write("",row.id,row.content) || protected_class(row.content)!="technical" { continue }
+        kept.push(VisibleItem{id:row.id.clone(),content:row.content.clone(),scope:"authorized"})
+        ids.push(row.id.clone())
+    }
+    if root.is_empty() { return std.json.encode(kept) }
+    if !ids.contains(root) { return "[]" }
+    let pair="[${std.json.encode(root)},${std.json.encode(ids)}]"
+    select_rows(db,r#"WITH allowed AS (SELECT value FROM json_each(?1,'$[1]')) SELECT json_quote(CASE WHEN src_id=(?1->>0) THEN dst_id ELSE src_id END) FROM edges WHERE (src_id=(?1->>0) OR dst_id=(?1->>0)) AND src_id IN allowed AND dst_id IN allowed ORDER BY weight DESC,evidence_count DESC LIMIT 30"#,pair,true)
+}
+
+fn sessions_report(db:u64) -> str needs { SQLite, CueRegex } {
+    let exists=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='co_retrieval_observations'")
+    if exists==0 { return r#"{"min_sessions":2,"strict_sessions":3,"observations_table":false,"pairs":0,"single_session":0,"multi_session":0,"examples":[]}"# }
+    let sql=r#"WITH pairs AS (SELECT min(left_id,right_id) l,max(left_id,right_id) r,count(distinct nullif(trim(session_id),'')) n,count(*) turns FROM co_retrieval_observations WHERE left_id<>right_id GROUP BY 1,2),
+        examples AS (SELECT * FROM pairs WHERE n<2 ORDER BY n,turns DESC,l,r LIMIT 50)
+        SELECT json_object('min_sessions',2,'strict_sessions',3,'observations_table',json('true'),'pairs',count(*),'single_session',count(*) FILTER(WHERE n<2),'multi_session',count(*) FILTER(WHERE n>=2),'busiest_single',(SELECT json_group_array(json_object('left',substr(l,1,8),'right',substr(r,1,8),'sessions',n,'turns',turns)) FROM examples)) FROM pairs"#
+    let result=one_row(select_rows(db,sql,"",false))
+    if credential(result) { return "" }
+    result
+}
+
+fn bridge_tokens(raw:str) -> Vec<str> needs { CueRegex } {
+    let text=lower_ascii(raw)
+    let stop="a an and are as at be been but by can could did do does for from had has have how i if in into is it its just like may me more most my no not of on or our out over so some than that the their them then there these they this to too up us was we were what when where which who why will with would you your".split(" ")
+    let spans=spans_for(text,r#"()([a-z0-9][a-z0-9_./:-]+)"#)
+    let out:Vec<str>=[]
+    let i:u64=0
+    while i+1<spans.len() {
+        let word=cut_text(text,spans[i],spans[i+1])
+        if !stop.contains(word) && !out.contains(word) { out.push(word) }
+        i+=2
+    }
+    out
+}
+
+fn containment(words:Vec<str>,body:str,minimum:u64) -> f64 needs { CueRegex } {
+    let terms=bridge_tokens(body)
+    let n:u64=0
+    for term in terms { if words.contains(term) { n+=1 } }
+    if n<minimum { return 0.0 }
+    n.to_f64() / (if terms.len()<words.len() { terms.len() } else { words.len() }).to_f64()
+}
+
+@derive(std.Json)
+struct ProjectBridge { memory_id:str, content:str, project:str, score:f64 }
+
+fn bridges(db:u64,request:str,query:str) -> str needs { SQLite, CueRegex } {
+    // Explicit home plus exactly one authorized foreign project per call.
+    let pair=try { std.json.decode<Vec<str>>(request)? } catch { std.json.Bad { .. } => return "" }
+    if pair.len()!=2 || pair[0]==pair[1] || !tenant_label(pair[0]) || !tenant_label(pair[1]) || query.len()>2048 || credential(query) { return "" }
+    let words=bridge_tokens(query)
+    if words.len()<3 { return "[]" }
+    let sql="SELECT json_object('memory_id',m.id,'content',m.content,'project',?1,'score',0.0) FROM memories m WHERE json(m.scope_json) IN (json_object('project',?1),json_object('active_project',?1)) AND ${tenant_candidates()} ORDER BY m.created_at DESC LIMIT 400"
+    let rows=try { std.json.decode<Vec<ProjectBridge>>(select_rows(db,sql,pair[1],true))? } catch { std.json.Bad { .. } => return "" }
+    let hits:Vec<ProjectBridge>=[]
+    for row in rows {
+        if row.content.len()>8192 || refused_write("",row.memory_id,row.content) || protected_class(row.content)!="technical" { continue }
+        let score=containment(words,row.content,3)
+        if score>=0.6 { hits.push(ProjectBridge{memory_id:row.memory_id.clone(),content:row.content.clone(),project:row.project.clone(),score:score}) }
+    }
+    hits.sort_by { x,y => if x.score>y.score { .Less } else if x.score<y.score { .Greater } else { x.memory_id.cmp(y.memory_id) } }
+    one_row(select_rows(db,"SELECT json_group_array(json_set(value,'$$.score',round(value->>'score',3))) FROM json_each(?1) WHERE key<2",std.json.encode(hits),true))
+}
+
+// Inventory only. Never return a device name for an invalid or ambiguous
+// value, and never count such a row as shared.
+fn device_inventory(db:u64) -> str needs { SQLite, CueRegex } {
+    let sql=r#"SELECT json_quote(CASE
+      WHEN NOT json_valid(scope_json) THEN NULL
+      WHEN json_type(scope_json)!='object' OR (SELECT count(*)!=count(DISTINCT key) FROM json_each(scope_json)) THEN NULL
+      WHEN json_type(scope_json,'$.device') IS NULL THEN ''
+      WHEN json_type(scope_json,'$.device')='text' AND length(scope_json->>'device') BETWEEN 1 AND 32 THEN scope_json->>'device'
+      ELSE NULL END) FROM memories WHERE state!='archived' ORDER BY rowid LIMIT 5000"#
+    let rows=try { std.json.decode<Vec<Option<str>>>(select_rows(db,sql,"",false))? } catch { std.json.Bad { .. } => return "" }
+    let labels:Vec<str>=[]
+    let unknown:u64=0
+    let shared:u64=0
+    for row in rows {
+        let .Some(raw)=row else { unknown+=1; continue }
+        if raw.is_empty() { shared+=1; continue }
+        let label=normalize_device(raw)
+        if raw.len()>32 || label.is_empty() || credential(raw) || credential(label) { unknown+=1; continue }
+        labels.push(label)
+    }
+    let note=if labels.is_empty() && unknown==0 { "no memory carries a device scope, so every memory is visible to every device; that is the current behaviour, not a namespace" } else { "" }
+    let counts=one_row(select_rows(db,"SELECT json_group_object(label,n) FROM (SELECT value label,count(*) n FROM json_each(?1) GROUP BY value ORDER BY value)",std.json.encode(labels),true))
+    if counts.is_empty() { return "" }
+    "{\"memories\":${rows.len()},\"by_device\":$counts,\"shared\":$shared,\"unknown_scopes\":$unknown,\"note\":${std.json.encode(note)}}"
+}

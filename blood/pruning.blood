@@ -9,12 +9,15 @@ fn prune_candidates(single:bool) -> str {
 // Both paths use the same arithmetic. Limit the scan before skipping pending
 // versions: the reference never backfills from the 5001st eligible row.
 priv fn prune_select(single:bool) -> str {
-    let sql = "WITH scanned AS (SELECT id,content_hash FROM memories WHERE "
-    if single { sql.push("id=?1 AND ") }
-    sql.push(r#"state IN ('active','cold') AND pinned=0 AND protected=0 AND stranded=0 AND quarantine_reason IS NULL AND kind NOT IN ('identity','preference','prospective') "#)
-    sql.push(r#"AND NOT (kind='schema' AND julianday('now')-julianday(created_at)<7) "#)
-    sql.push(r#"AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE memory_id=memories.id AND eligibility='primary' AND revoked_at IS NULL AND rs.status='active') "#)
-    sql.push("ORDER BY created_at,id LIMIT 5000), pool(uid) AS (SELECT id FROM scanned WHERE NOT EXISTS(SELECT 1 FROM guarded WHERE guarded.id=scanned.id) ")
+    let sql = "WITH scanned AS (SELECT m.id,m.content_hash FROM memories m WHERE "
+    if single { sql.push("m.id=?1 AND ") }
+    // Use the provider's stricter visibility fence before LIMIT so candidates,
+    // proposals and preview share the same non-disclosing eligibility.
+    sql.push("${provider_fence()} ")
+    sql.push(r#"AND m.state IN ('active','cold') AND m.pinned=0 AND m.protected=0 AND m.stranded=0 AND m.quarantine_reason IS NULL AND m.kind NOT IN ('identity','preference','prospective') "#)
+    sql.push(r#"AND NOT (m.kind='schema' AND julianday('now')-julianday(m.created_at)<7) "#)
+    sql.push(r#"AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.eligibility='primary' AND rm.revoked_at IS NULL AND rs.status='active') "#)
+    sql.push("ORDER BY m.created_at,m.id LIMIT 5000), pool(uid) AS (SELECT id FROM scanned WHERE NOT EXISTS(SELECT 1 FROM guarded WHERE guarded.id=scanned.id) ")
     sql.push(r#"AND NOT EXISTS(SELECT 1 FROM adaptive_pruning_decisions WHERE memory_id=scanned.id AND memory_hash=scanned.content_hash AND status IN ('proposed','applied','kept'))), "#)
     sql.push(experience_cte())
     sql.push(retention_inputs())
@@ -49,7 +52,7 @@ fn prune_preview(db:u64,arg:str) -> str needs { SQLite } {
 }
 
 priv fn propose_prune(db: u64, action: str, uid: str) -> str needs { SQLite } {
-    if action != "cool" && action != "archive" && action != "keep" && action != "quarantine" { return "" }
+    if action != "cool" && action != "archive" && action != "keep" && action != "quarantine" && action != "orphan_strand" { return "" }
     let sql = prune_candidates(true)
     if !write_step(db,sql,uid) || scalar(db,"SELECT count(*) FROM candidate WHERE score<=0.25") != 1 { return "" }
     let log = "CREATE TEMP TABLE job AS SELECT ${storage_uuid()} run_id,${storage_uuid()} decision_id; "
@@ -70,6 +73,10 @@ fn pruning_cli_tx(db:u64,uid:str,undo:bool) -> str needs { SQLite } {
     if result.is_empty() { return "" }
     let expected=if undo { "d.status='reversed' AND m.state=r.prior_state" } else { "m.state=CASE WHEN r.stale THEN r.state ELSE r.dest END AND d.status=CASE WHEN r.stale THEN 'skipped' WHEN r.action='keep' THEN 'kept' ELSE 'applied' END" }
     if scalar(db,"SELECT count(*) FROM review r JOIN adaptive_pruning_decisions d ON d.decision_id=r.decision_id AND d.action=r.action AND d.memory_id=r.memory_id AND d.prior_state=r.prior_state JOIN memories m ON m.id=r.memory_id WHERE $expected")!=1 { return "" }
+    if scalar(db,"SELECT count(*) FROM review WHERE action='orphan_strand' AND (NOT stale OR status='applied')")==1 {
+        if undo { return select_rows(db,"SELECT json_object('decision_id',?1,'restored',json('true'),'state',prior_state,'edges_restored',n,'via_regret',json('false')) FROM review,restored",uid,true) }
+        return select_rows(db,"SELECT json_object('decision_id',?1,'status','applied','action',action,'state','cold','edges_removed',(SELECT count(*) FROM incident)) FROM review",uid,true)
+    }
     let sql=r#"SELECT CASE
         WHEN d.status='reversed' AND m.state=d.prior_state AND d.reversed_at IS NOT NULL THEN json_object('decision_id',?1,'restored',json('true'),'state',m.state,'edges_restored',0,'via_regret',json('false'))
         WHEN d.status='applied' AND m.state=d.result_state AND d.applied_at IS NOT NULL THEN json_object('decision_id',?1,'status',d.status,'action',d.action,'state',m.state)
@@ -83,26 +90,29 @@ fn pruning_cli_tx(db:u64,uid:str,undo:bool) -> str needs { SQLite } {
 
 fn pruning_tx(db: u64, op: str, uid: str) -> str needs { SQLite } {
     if op.starts_with("propose-") { return propose_prune(db,segment(op,8,op.len()),uid) }
-    let undo = op == "unprune"
+    let regret=op=="regret-undo"
+    let undo = op == "unprune" || regret
     let sql = ""
-    sql.push(r#"CREATE TEMP TABLE review AS SELECT decision_id,run_id,memory_id,state,prior_state,action,status,result_state, "#)
+    sql.push(r#"CREATE TEMP TABLE review AS SELECT decision_id,run_id,memory_id,state,prior_state,action,status,result_state,d.reason, "#)
     sql.push(r#"content_hash<>memory_hash OR state<>prior_state OR state NOT IN ('active','cold') OR pinned OR protected OR stranded OR kind IN ('identity','preference','prospective') "#)
     sql.push(r#"OR EXISTS(SELECT 1 FROM guarded g WHERE g.id=m.id) OR (action='quarantine' AND harmful_count=0 AND false_positive_count=0) stale, "#)
     sql.push(r#"CASE WHEN action='keep' THEN state WHEN action='quarantine' THEN 'quarantine' WHEN action='archive' AND state='cold' THEN 'archived' ELSE 'cold' END dest "#)
-    sql.push(r#"FROM adaptive_pruning_decisions d JOIN memories m ON m.id=d.memory_id WHERE decision_id=?1 AND action IN ('cool','archive','keep','quarantine') AND edge_snapshot_json='[]' "#)
-    if undo { sql.push(" AND status='applied' AND content_hash=memory_hash AND state=result_state AND prior_state IN ('active','cold') AND stranded=0") }
-    else { sql.push(" AND status='proposed'") }
+    sql.push(r#"FROM adaptive_pruning_decisions d JOIN memories m ON m.id=d.memory_id WHERE decision_id=?1 AND action IN ('cool','archive','keep','quarantine','orphan_strand') "#)
+    if undo { sql.push(" AND status='applied' AND content_hash=memory_hash AND state=result_state AND prior_state IN ('active','cold') AND stranded=(action='orphan_strand') AND (action='orphan_strand' OR edge_snapshot_json='[]') AND NOT pinned AND NOT protected") }
+    else { sql.push(" AND status='proposed' AND edge_snapshot_json='[]'") }
     if !write_step(db,sql,uid) || scalar(db,"SELECT count(*) FROM review") != 1 { return "" }
     let update = ""
     if undo {
-        update.push("INSERT INTO moves SELECT memory_id,state,prior_state,'undo adaptive pruning '||substr(decision_id,1,8) FROM review; UPDATE adaptive_pruning_decisions SET status='reversed',reversed_at=(SELECT stamp FROM clock) WHERE decision_id IN (SELECT decision_id FROM review) AND status='applied'")
+        let reason=if regret { "pruning regret restoration" } else { "undo adaptive pruning" }
+        update.push("INSERT INTO moves SELECT memory_id,state,prior_state,'$reason '||substr(decision_id,1,8) FROM review; UPDATE adaptive_pruning_decisions SET status='reversed',reversed_at=(SELECT stamp FROM clock) WHERE decision_id IN (SELECT decision_id FROM review) AND status='applied'")
     } else {
-    update.push(r#"INSERT INTO moves SELECT memory_id,state,dest,'reversible adaptive pruning '||substr(decision_id,1,8)||': operator review' FROM review WHERE NOT stale AND action<>'keep'; "#)
+    update.push(r#"INSERT INTO moves SELECT memory_id,state,dest,CASE WHEN action='orphan_strand' THEN 'reversible relevance stranding '||substr(decision_id,1,8) ELSE 'reversible adaptive pruning '||substr(decision_id,1,8)||': '||reason END FROM review WHERE NOT stale AND action<>'keep'; "#)
     update.push(r#"UPDATE adaptive_pruning_decisions SET status=CASE WHEN r.stale THEN 'skipped' WHEN r.action='keep' THEN 'kept' ELSE 'applied' END, "#)
     update.push(r#"result_state=CASE WHEN NOT r.stale THEN r.dest END,applied_at=CASE WHEN NOT r.stale THEN stamp END FROM review r,clock "#)
     update.push(r#"WHERE adaptive_pruning_decisions.decision_id=r.decision_id AND adaptive_pruning_decisions.status='proposed' "#)
     }
     if !exec_sql(db,update) || scalar(db,"SELECT changes()") != 1 || !life_apply(db) { return "" }
+    if scalar(db,"SELECT count(*) FROM review WHERE action='orphan_strand' AND (NOT stale OR status='applied')")==1 && !strand_edges(db,undo,regret) { return "" }
     if !exec_sql(db,"UPDATE adaptive_pruning_runs SET judgment_count=(SELECT count(*) FROM adaptive_pruning_decisions WHERE run_id=r.run_id),applied_count=(SELECT count(*) FROM adaptive_pruning_decisions WHERE run_id=r.run_id AND status IN ('applied','kept')) FROM review r WHERE adaptive_pruning_runs.run_id=r.run_id") || scalar(db,"SELECT changes()") != 1 { return "" }
     select_rows(db,"SELECT json_object('decision_id',decision_id,'status',status,'state',CASE WHEN status='reversed' THEN prior_state ELSE result_state END) FROM adaptive_pruning_decisions WHERE decision_id=?1",uid,true)
 }

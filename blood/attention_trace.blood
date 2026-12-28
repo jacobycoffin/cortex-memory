@@ -1,0 +1,27 @@
+namespace cortex
+
+// Never emit IDs, snippets, queries, timestamps from the store, or relation
+// labels. Endpoints are positions within this request's safe candidate array.
+fn attention_trace(s:RankSession,pool:Vec<Scored>,picks:str,seeds:Vec<Pick>,stages:Vec<u64>) needs { SQLite } {
+    if !trace_enabled() { return }
+    let scores=std.json.encode(score_explanations(pool))
+    let arcs="[]"
+    if s.depth>0 && !seeds.is_empty() && scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")==1 {
+        // Replay the same bounded transition CTE with the exact authorized
+        // restart/neighbor set. A transition is eligible only with positive
+        // source mass before the final walk step.
+        let sql=graph_projection(s.depth>1,true,true,active_association_gate(s.db))
+        arcs=select_rows(s.db,sql,std.json.encode(seeds),true)
+        if arcs.is_empty() { return }
+    }
+    let sql=r#"WITH slots AS (SELECT key slot,value->>'id' id,value obj FROM json_each(?1->0)),
+        picked AS (SELECT key rank,value->>'id' id FROM json_each(?1->1)),
+        edges AS (SELECT a.slot src,b.slot dst FROM json_each(?1->2) j JOIN slots a ON a.id=j.value->>0 JOIN slots b ON b.id=j.value->>1)
+        SELECT json_object('surface','attention','trace_id',lower(hex(randomblob(16))),
+          'stage_us',json(?1->3),'edges',(SELECT json_group_array(json_array(src,dst)) FROM edges),
+          'candidates',(SELECT json_group_array(json_object('slot',slot,'rank',rank,'lexical',obj->>'lexical',
+            'graph',obj->>'graph','fusion',obj->>'fusion','lift',obj->>'lift','score',obj->>'score'))
+          FROM slots LEFT JOIN picked USING(id)))"#
+    let line=one_row(select_rows(s.db,sql,"[$scores,$picks,$arcs,${std.json.encode(stages)}]",true))
+    if !line.is_empty() { let _=SQLite.trace_line(std.bytes.of_str(line)) }
+}

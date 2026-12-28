@@ -20,8 +20,12 @@ fn receipt_index(p: Provider, text: str) -> u64 needs { CueRegex } {
     index
 }
 
+fn ambiguous_feedback(text:str) -> bool needs { CueRegex } {
+    cue(text,r#"\?|\b(wish|at first|initially|temporarily|maybe|might|unsure|uncertain)\b|\b(but|however|though|although)\b.{0,80}\b(not|didn('t| not)|doesn('t| not)|fails?|failed|broken|worse|problem|issue)\b"#) != 0
+}
+
 fn receipt_outcome(text: str) -> str needs { CueRegex } {
-    if cue(text,r#"\?|\b(wish|at first|initially|temporarily|maybe|might|unsure|uncertain)\b|\b(but|however|though|although)\b.{0,80}\b(not|didn('t| not)|doesn('t| not)|fails?|failed|broken|worse|problem|issue)\b"#) != 0 { return "" }
+    if ambiguous_feedback(text) { return "" }
     if cue(text,r#"\b(not relevant|irrelevant|wrong context|didn('t| not) apply|doesn('t| not) apply)\b"#) > 0 { return "irrelevant" }
     if cue(text,r#"\b(wrong|outdated|incorrect|not right|false)\b"#) > 0 { return "wrong" }
     ""
@@ -33,6 +37,9 @@ fn access_tx(db: u64, uid: str, body: str, event: str, ctx: str) -> bool needs {
     if event == "wrong" { changes = "harmful_count=harmful_count+1,false_positive_count=false_positive_count+1,last_retrieved_at=$now" }
     else if event == "irrelevant" { changes = "false_positive_count=false_positive_count+1,last_retrieved_at=$now" }
     else if event == "used" { changes = "used_count=used_count+1,last_used_at=$now" }
+    else if event == "successful" { changes = "success_count=success_count+1,last_used_at=$now,helpful_count=helpful_count+1,last_helpful_at=$now" }
+    else if event == "confirmed" { changes = "confirmed_count=confirmed_count+1,last_used_at=$now,validated_count=validated_count+1,last_helpful_at=$now" }
+    else if event == "validated" { changes = "validated_count=validated_count+1,last_helpful_at=$now" }
     else if event == "helpful" { changes = "helpful_count=helpful_count+1,last_helpful_at=$now" }
     else if event == "retrieved" { changes = "retrieved_count=retrieved_count+1,last_retrieved_at=$now" }
     else if event == "ignored" { changes = "updated_at=updated_at" }
@@ -40,6 +47,12 @@ fn access_tx(db: u64, uid: str, body: str, event: str, ctx: str) -> bool needs {
     let pair: Vec<str> = [uid.clone(),body.clone()]
     let sql = "UPDATE memories AS m SET $changes WHERE id=(?1->>0) AND content=(?1->>1) AND ${provider_fence()}"
     if !write_step(db,sql,std.json.encode(pair)) || scalar(db,"SELECT changes()") != 1 { return false }
+    if event=="used" || event=="successful" || event=="confirmed" || event=="validated" || event=="helpful" {
+        // Reuse the counter timestamp, within the same receipt transaction.
+        let field=if event=="used" || event=="successful" || event=="confirmed" { "last_used_at" } else { "last_helpful_at" }
+        let stamp="(SELECT $field FROM memories WHERE id=?1)"
+        if !write_step(db,"UPDATE reconsolidation_events SET first_reused_at=coalesce(first_reused_at,$stamp),status='reexposed' WHERE memory_id=?1 AND corrected_at<=$stamp AND status IN ('pending','reexposed')",uid) { return false }
+    }
     if !ctx.is_empty() {
         return access_schema(db) && write_step(db,"INSERT INTO access_log(memory_id,event,created_at,blood_channel,session_id) VALUES(?1->>1,'$event',$now,?1->0->>0,?1->0->>1)","[$ctx,${std.json.encode(uid)}]")
     }

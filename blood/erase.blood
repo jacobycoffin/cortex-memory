@@ -3,55 +3,93 @@ namespace cortex
 // Private operator path. No caller-supplied SQL identifiers. Never follow an
 // inbound supersedes_id as a deletion edge: the successor is a separate fact.
 fn erase_request(path: str, subject: str, confirm: str, token: str, salt: str) -> str needs { SQLite, CueRegex, std.os.Libc } {
+    erase_plan(path,subject,confirm,token,salt,false)
+}
+
+fn erase_plan(path:str,subject:str,confirm:str,token:str,salt:str,exact:bool) -> str needs { SQLite,CueRegex,std.os.Libc } {
     if subject.len()<2 || subject.len()>128 || subject.trim()!=subject || salt.trim().is_empty() || credential(subject) { return "" }
     if !confirm.is_empty() && (confirm!=subject || token.len()!=64) { return "" }
     let db = surface_open(path,true)
     if db==0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,"PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || !life_setup(db) { return "" }
-    if select_rows(db,"SELECT 1 WHERE ?1 NOT GLOB '*[^a-zA-Z0-9 _-]*' AND ?1 GLOB '*[a-zA-Z0-9]*'",subject,true)!="[1]" { return "" }
+    if !exact && select_rows(db,"SELECT 1 WHERE ?1 NOT GLOB '*[^a-zA-Z0-9 _-]*' AND ?1 GLOB '*[a-zA-Z0-9]*'",subject,true)!="[1]" { return "" }
     if !exec_sql(db,"CREATE TEMP TABLE targets(id TEXT PRIMARY KEY); CREATE TEMP TABLE totals(t TEXT PRIMARY KEY,n INTEGER)") { return "" }
     // Refuse uncertain Unicode boundaries rather than deleting a substring.
-    if select_rows(db,"SELECT 1 FROM memories WHERE state IN ('active','cold') AND instr(lower(content),lower(?1)) AND length(CAST(content AS BLOB))!=length(content) LIMIT 1",subject,true)!="[]" { return "" }
+    if !exact && select_rows(db,"SELECT 1 FROM memories WHERE state IN ('active','cold') AND instr(lower(content),lower(?1)) AND length(CAST(content AS BLOB))!=length(content) LIMIT 1",subject,true)!="[]" { return "" }
     let match_sql = r#"INSERT INTO targets SELECT id FROM memories m WHERE state IN ('active','cold') AND (EXISTS(SELECT 1 FROM json_each(m.entities_json) WHERE value=?1) OR (' '||lower(content)||' ') GLOB ('*[^a-z0-9_-]'||lower(?1)||'[^a-z0-9_-]*'))"#
+    if exact {
+        if !safe_field(subject) || !life_plan(db) { return "" }
+        match_sql="INSERT INTO targets SELECT id FROM memories WHERE id=?1 AND pinned=0 AND protected=0 AND ${privacy_local()}"
+    }
     if !write_step(db,match_sql,subject) { return "" }
+    if scalar(db,"SELECT count(*) FROM memories WHERE id IN targets AND (${privacy_local()}) IS NOT TRUE")!=0 { return "" }
     let n = scalar(db,"SELECT count(*) FROM targets")
     if n<1 || n>500 { return "" }
-    let blocked = scalar(db,"SELECT EXISTS(SELECT 1 FROM guarded JOIN targets USING(id)) OR EXISTS(SELECT 1 FROM memories WHERE supersedes_id IN targets AND id NOT IN targets)")
+    let blocked = scalar(db,"SELECT EXISTS(SELECT 1 FROM guarded JOIN targets USING(id)) OR EXISTS(SELECT 1 FROM memory_dependencies WHERE evidence_id IN targets AND memory_id NOT IN targets) OR EXISTS(SELECT 1 FROM memories WHERE supersedes_id IN targets AND id NOT IN targets)")
     if blocked<0 { return "" }
-    let refs = r#"WITH refs(t,c) AS (SELECT s.name,f.'from' FROM sqlite_master s,pragma_foreign_key_list(s.name) f WHERE s.type='table' AND s.name NOT IN ('memories','legal_holds','rtbf_certificates') AND f.'table'='memories' UNION SELECT 'memory_fts','memory_id' UNION SELECT 'memory_embeddings','memory_id' UNION SELECT 'edges','src_id' UNION SELECT 'edges','dst_id' UNION SELECT 'memories','id') SELECT json_array(t,group_concat('"'||c||'" IN targets',' OR ')) FROM refs GROUP BY t HAVING min(t NOT GLOB '*[^a-zA-Z0-9_]*' AND c NOT GLOB '*[^a-zA-Z0-9_]*') ORDER BY t='memories',t"#
+    let refs = r#"WITH refs(t,c) AS (SELECT s.name,f.'from' FROM sqlite_master s,pragma_foreign_key_list(s.name) f WHERE s.type='table' AND s.name NOT IN ('memories','legal_holds','rtbf_certificates') AND f.'table'='memories' UNION SELECT name,'memory_id' FROM sqlite_master WHERE type='table' AND name IN ('suppressions','consent_decisions','sensitive_policy_decisions','core_members','memory_volatility','triage_kept','memory_outcomes') UNION SELECT name,'subject_id' FROM sqlite_master WHERE type='table' AND name='redaction_receipts' UNION SELECT name,'mid' FROM sqlite_master WHERE type='table' AND name='blood_direct_origin' UNION SELECT 'memory_fts','memory_id' UNION SELECT 'memory_embeddings','memory_id' UNION SELECT 'edges','src_id' UNION SELECT 'edges','dst_id' UNION SELECT 'memories','id') SELECT json_array(t,group_concat('"'||c||'" IN targets',' OR ')) FROM refs GROUP BY t HAVING min(t NOT GLOB '*[^a-zA-Z0-9_]*' AND c NOT GLOB '*[^a-zA-Z0-9_]*') ORDER BY t='memories',t"#
     let data = select_rows(db,refs,"",false)
     let tables = try { std.json.decode<Vec<Vec<str>>>(data)? } catch { std.json.Bad { .. } => return "" }
     if tables.len()<4 { return "" }
     for pair in tables {
         let table = pair[0]
-        let condition = pair[1]
+        let condition = erase_condition(pair)
         if !exec_sql(db,"INSERT INTO totals SELECT '$table',count(*) FROM main.\"$table\" WHERE $condition") { return "" }
     }
+    // Include private replay copies in the preview, confirmation and rollback.
+    let replay=scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='recall_replay'")==1
+    if replay && !exec_sql(db,r#"CREATE TEMP TABLE replay_targets AS SELECT task_id FROM recall_replay
+        WHERE EXISTS(SELECT 1 FROM json_each(memory_ids_json) WHERE value IN targets);
+        INSERT INTO totals SELECT 'recall_replay',count(*) FROM replay_targets"#) { return "" }
     let counts = one_row(select_rows(db,"SELECT json_group_object(t,n) FROM totals WHERE n>0","",false))
     let records = select_rows(db,"SELECT json_array(id,content,updated_at,entities_json,state) FROM memories JOIN targets USING(id) ORDER BY id","",false)
     if counts.is_empty() || records.is_empty() { return "" }
     let key = hex_digest(std.bytes.of_str("${salt.trim()}:${lower_ascii(subject)}"),32)
-    let pin = hex_digest(std.bytes.of_str("$key:$records:$counts:$blocked"),64)
+    let pin = hex_digest(std.bytes.of_str("$path:$exact:$key:$records:$counts:$blocked"),64)
     if key.len()!=32 || pin.len()!=64 { return "" }
     if confirm.is_empty() {
         return "{\"preview\":\"$pin\",\"matched\":$n,\"blocked\":$blocked,\"counts\":$counts}"
     }
     if blocked!=0 || token!=pin { return "" }
     // A delete trigger can mutate unrelated or held records outside the plan.
-    if scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND NOT (name='cortex_recall_membership_on_memory_insert' AND tbl_name='memories' AND upper(sql) LIKE '%AFTER INSERT ON MEMORIES%')")!=0 { return "" }
-    if !exec_sql(db,"PRAGMA defer_foreign_keys=ON; CREATE TABLE IF NOT EXISTS rtbf_certificates(certificate_id TEXT PRIMARY KEY,subject_hash TEXT NOT NULL,matched INTEGER NOT NULL,purged_json TEXT NOT NULL,note TEXT,created_at TEXT NOT NULL)") { return "" }
+    if scalar(db,r#"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND NOT
+        (name='cortex_recall_membership_on_memory_insert' AND tbl_name='memories' AND upper(sql) LIKE '%AFTER INSERT ON MEMORIES%')
+        AND NOT (tbl_name='recall_events' AND sql IN (
+          'CREATE TRIGGER recall_events_no_update BEFORE UPDATE ON recall_events BEGIN SELECT RAISE(ABORT,''recall events are immutable''); END',
+          'CREATE TRIGGER recall_events_no_delete BEFORE DELETE ON recall_events BEGIN SELECT RAISE(ABORT,''recall events are immutable''); END'))"#)!=0 { return "" }
+    if replay && !exec_sql(db,"DELETE FROM recall_replay WHERE task_id IN replay_targets") { return "" }
+    if !exec_sql(db,"PRAGMA defer_foreign_keys=ON") { return "" }
+    if !exact && !exec_sql(db,"CREATE TABLE IF NOT EXISTS rtbf_certificates(certificate_id TEXT PRIMARY KEY,subject_hash TEXT NOT NULL,matched INTEGER NOT NULL,purged_json TEXT NOT NULL,note TEXT,created_at TEXT NOT NULL)") { return "" }
+    if exact {
+        let raw=select_rows(db,"SELECT json_quote(content) FROM memories WHERE id IN targets","",false)
+        let bodies=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+        if bodies.len()!=1 { return "" }
+        let digest=hex_digest(std.bytes.of_str(bodies[0]),64)
+        if digest.len()!=64 || !exec_sql(db,"CREATE TABLE IF NOT EXISTS deletions(deleted_id TEXT PRIMARY KEY,kind TEXT,content_hash TEXT NOT NULL,preview TEXT,reason TEXT,edges_removed INTEGER NOT NULL DEFAULT 0,deleted_at TEXT NOT NULL); INSERT INTO deletions SELECT id,kind,'$digest',NULL,'user request',coalesce((SELECT n FROM totals WHERE t='edges'),0),stamp FROM memories,clock WHERE id IN targets") || scalar(db,"SELECT changes()")!=1 { return "" }
+    }
+    if !exec_sql(db,"UPDATE feature_stats SET document_frequency=document_frequency-(SELECT count(*) FROM memory_features f WHERE f.feature=feature_stats.feature AND f.memory_id IN targets) WHERE feature IN (SELECT feature FROM memory_features WHERE memory_id IN targets); DELETE FROM feature_stats WHERE document_frequency<=0 AND feature IN (SELECT feature FROM memory_features WHERE memory_id IN targets)") { return "" }
     for pair in tables {
         let table = pair[0]
-        let condition = pair[1]
+        let condition = erase_condition(pair)
         if !exec_sql(db,"DELETE FROM main.\"$table\" WHERE $condition") { return "" }
     }
     for pair in tables {
-        if scalar(db,"SELECT count(*) FROM main.\"${pair[0]}\" WHERE ${pair[1]}")!=0 { return "" }
+        let condition = erase_condition(pair)
+        if scalar(db,"SELECT count(*) FROM main.\"${pair[0]}\" WHERE $condition")!=0 { return "" }
     }
     if scalar(db,"SELECT count(*) FROM pragma_foreign_key_check")!=0 { return "" }
+    if exact {
+        if !exec_sql(db,"COMMIT") { return "" }
+        return "{\"deleted\":1,\"purged\":$counts}"
+    }
     if !write_step(db,"INSERT INTO rtbf_certificates SELECT lower(hex(randomblob(8))),'$key',$n,?1,'',stamp FROM clock",counts) || scalar(db,"SELECT changes()")!=1 { return "" }
     let receipt = one_row(select_rows(db,"SELECT json_object('certificate',certificate_id,'subject_hash',subject_hash,'matched',matched,'purged',json(purged_json),'rows',(SELECT sum(n) FROM totals)) FROM rtbf_certificates WHERE rowid=last_insert_rowid()","",false))
     if receipt.is_empty() || !exec_sql(db,"COMMIT") { return "" }
     receipt
+}
+
+
+priv fn erase_condition(pair:Vec<str>) -> str {
+    if pair[0]=="redaction_receipts" { "(${pair[1]}) AND subject_kind='memory'" } else { pair[1].clone() }
 }

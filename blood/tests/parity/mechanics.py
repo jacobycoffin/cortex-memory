@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pair('brain-mechanics',CORTEX_AUTO_JUDGE_PRUNE='1')
     local=stores[1]
     uid=add(local,'The windmill uses a steel crank.')
-    local._conn.execute("update memories set importance=.01,confidence=.01,created_at='2001-01-01',updated_at='2001-01-01' where id=?",(uid,))
+    local._conn.execute("update memories set approval_state='operator_approved',importance=.01,confidence=.01,created_at='2001-01-01',updated_at='2001-01-01' where id=?",(uid,))
     local._conn.execute("update meta set value='2000-01-01' where key='brain_mechanics:pruning:completed_at'")
     local._conn.commit()
     negative=subprocess.run([ROOT/'cortex-bin','--db',bl,'brain-mechanics'],capture_output=True,

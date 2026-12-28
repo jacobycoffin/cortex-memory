@@ -1,0 +1,38 @@
+namespace cortex
+
+// The Python stdio adapter emits one line per response even for array input.
+// Validate the complete frame before dispatching any member. Stream replies
+// individually so a request array cannot accumulate an unbounded response.
+fn mcp_frame(mut p:Provider,line:str,writes:bool) needs { SQLite,CueRegex,Ort,std.sys.Fs,std.os.Libc,std.sys.Stdio,std.sys.Env } fails { std.sys.IoError } {
+    if p.name=="direct" {
+        if line.trim().is_empty() { return }
+        let doc=std.json.Doc.parse(line) catch { std.json.Bad { .. } => {
+            let error=rpc_error("null",-32700,"parse error",.None)
+            std.sys.Stdio.write_out("$error\n")?
+            return
+        } }
+        let root=doc.root()
+        if root.is_array() {
+            let it=root.elems()
+            while it.next(root) is .Some(item) {
+                if !item.is_object() { continue }
+                let answer=rpc_request(mut p,item,writes,.None)
+                if !answer.is_empty() { std.sys.Stdio.write_out("$answer\n")? }
+            }
+            return
+        }
+        if !root.is_object() { return }
+        let answer=rpc_request(mut p,root,writes,.None)
+        if !answer.is_empty() { std.sys.Stdio.write_out("$answer\n")? }
+        return
+    }
+    let answer=rpc_session(mut p,line,writes,.None)
+    if !answer.is_empty() { std.sys.Stdio.write_out("$answer\n")? }
+}
+
+fn direct_unknown(id:str,tool:bool,name:str) -> str needs { CueRegex } {
+    let code:i64=if tool { -32602 } else { -32601 }
+    let message=if tool { "unknown tool" } else { "method not found" }
+    if credential(name) || cue(name,r#"^[a-zA-Z0-9_.-]{0,80}$"#)!=1 { return rpc_error(id,code,message,.None) }
+    rpc_error(id,code,"$message: $name",.None)
+}

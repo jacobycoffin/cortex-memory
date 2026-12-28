@@ -11,6 +11,8 @@ with tempfile.TemporaryDirectory() as home:
     s=Store(db)
     db.chmod(0o600)
     uid=add(s,'The brass telescope uses a blue lens.')
+    with s._conn:
+        s._conn.execute("UPDATE memories SET approval_state='operator_approved' WHERE id=?", (uid,))
     expected=s.explain(uid)
     s.close()
     auth=DashboardAuth(folder/'dashboard-auth.json')

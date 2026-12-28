@@ -1,0 +1,66 @@
+namespace cortex
+
+// One classified style dimension per complete, authorized replay. No text,
+// retrieval, model output or self-generated events can supply a positive vote.
+// Header [person,project,task,day,one_turn]. Body rows are
+// [person,project,task,episode,revision,day,source,value,outcome].
+// Source 1 explicit, 2 user choice, 3 assistant, 4 retrieval.
+// Value 0 withdraw, 1 short, 2 detailed. Outcome 0 unknown, 1 confirmed,
+// 2 harmful. A revised grade replaces the episode, never adds a vote.
+fn person_shadow(arg:str) -> str {
+    let rows=try { std.json.decode<Vec<Vec<u64>>>(arg)? } catch { std.json.Bad { .. } => return "" }
+    if rows.is_empty() || rows.len()>129 || rows[0].len()!=5 { return "" }
+    let h=rows[0]
+    if h[0]==0 || h[1]==0 || h[2]==0 || h[3]==0 || h[4]>2 { return "" }
+    let revisions:Vec<u64>=[0,0]
+    let choices:Vec<u64>=[0,0]
+    let votes:Vec<u64>=[0,0,0]
+    let mass:Vec<u64>=[0,0,0]
+    let blocked:Vec<bool>=[false,false,false]
+    for i in 1..rows.len() {
+        let r=rows[i]
+        if r.len()!=9 || r[0]!=h[0] || r[3]==0 || r[4]==0 || r[5]==0 || r[5]>h[3] || r[6]<1 || r[6]>4 || r[7]>2 || r[8]>2 { return "" }
+        if (r[1]==0)!=(r[2]==0) || (r[1]==0 && r[6]!=1) { return "" }
+        let active=true
+        for j in 1..rows.len() {
+            let q=rows[j]
+            if q.len()!=9 { return "" }
+            if q[1]==r[1] && q[2]==r[2] && q[6]==1 && r[6]==1 && q[4]==r[4] && q[7]!=r[7] { return "" }
+            if q[3]==r[3] {
+                if q[1]!=r[1] || q[2]!=r[2] || q[6]!=r[6] { return "" }
+                if q[4]==r[4] && (q[5]!=r[5] || q[7]!=r[7] || q[8]!=r[8]) { return "" }
+                if q[4]>r[4] || (q[4]==r[4] && j<i) { active=false }
+            }
+        }
+        if !active || (r[1]!=0 && (r[1]!=h[1] || r[2]!=h[2])) { continue }
+        if r[6]==1 {
+            let k:u64=if r[1]==0 { 0 } else { 1 }
+            if revisions[k]<r[4] { revisions[k]=r[4]; choices[k]=r[7] }
+        } else if r[6]==2 && r[7]!=0 {
+            let age=h[3]-r[5]
+            if age<180 && r[8]==2 { blocked[r[7]]=true }
+            if age<180 && r[8]==1 {
+                votes[r[7]]+=1
+                mass[r[7]]+=64 >> (age/30)
+            }
+        }
+    }
+    let value=h[4]
+    let basis="one_turn"
+    let support:u64=0
+    if value==0 {
+        if revisions[1]>0 { value=choices[1]; basis="context" }
+        else if revisions[0]>0 { value=choices[0]; basis="global" }
+        else {
+            basis="abstain"
+            let winner:u64=if mass[1]>mass[2] { 1 } else { 2 }
+            support=mass[winner]
+            if !blocked[winner] && votes[winner]>=6 && support>=320 && support>=6*mass[3-winner] {
+                value=winner
+                basis="tentative"
+            }
+        }
+        if value==0 && basis!="abstain" { basis="withdrawn" }
+    }
+    "[{\"shadow\":true,\"basis\":\"$basis\",\"value\":$value,\"support_units\":$support}]"
+}

@@ -1,0 +1,45 @@
+namespace cortex
+
+// Read-only native data routes for the cookie daemon. Host, authentication and
+// password-change checks happen before this dispatch. The viewer's own
+// visibility gates and projections remain the single source of truth; every
+// connection here is read-only and never commits.
+priv fn native_memory_id(target:str) -> str needs { CueRegex } {
+    if !target.starts_with("/api/memory?") { return "" }
+    let query=cut_text(target,12,target.len())
+    let id=""
+    let seen=false
+    for pair in query.split("&") {
+        if pair.is_empty() { return "" }
+        let parts=pair.split("=")
+        if parts.len()!=2 || seen { return "" }
+        if pulse_decode(parts[0],true)!="id" { return "" }
+        seen=true
+        id=pulse_decode(parts[1],true)
+    }
+    if !seen || id.len()<1 || id.len()>128 || cue(id,r#"^[a-z0-9_-]+$"#)!=1 { return "" }
+    id
+}
+
+// Return (status, body). Status 0 means the private store is unavailable;
+// callers keep the daemon's existing unavailable response. Memory detail is
+// withheld unless the entire store passes the same completeness gate as the
+// native viewer, because explain includes history and non-recallable peers.
+fn service_native(path:str,target:str) -> (u64,str) needs { SQLite,CueRegex,std.os.Libc } {
+    if target.split("?")[0]=="/api/snapshot" {
+        let body=dashboard(path,false)
+        if body.is_empty() { return (0,"") }
+        return (200,body)
+    }
+    let id=native_memory_id(target)
+    if id.is_empty() { return (404,"{\"error\":\"memory not found\"}") }
+    let gate=surface_open(path,false)
+    if gate==0 { return (0,"") }
+    let allowed=exec_sql(gate,"BEGIN") && scalar(gate,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")==1 && scalar(gate,"SELECT ${privacy_open()}")==1 && viewer_complete(gate,viewer_ids(gate,false),false)
+    defer SQLite.close(gate)
+    if !allowed { return (403,"{\"error\":\"forbidden\"}") }
+    let result=explain_snapshot(gate,id)
+    if result.is_empty() { return (0,"") }
+    if result=="null" { return (404,"{\"error\":\"memory not found\"}") }
+    (200,result)
+}

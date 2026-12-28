@@ -1,6 +1,26 @@
-# Cortex Blood · offline graph prototype
+# Cortex Blood
 
-Standalone, synthetic use only. No live Cortex database or service. Blood owns lexical indexing, one-hop graph expansion, hybrid scoring, explicit feedback and revision lifecycle. The native binary handles file locking, append-only plaintext event persistence, optional BGE vectors via the ONNX Runtime C API and stdio MCP. Not a replacement for the full Cortex provider. No permission system, background learning, weight training, encryption, sync or migration. Blood 0.0.19 is pre-alpha.
+The native executable runs memory retrieval, review and feedback on private
+SQLite copies. It also provides a loopback dashboard and stdio MCP. Hermes
+loads a small Python adapter and passes requests to the Blood process. Local
+semantic retrieval uses the pinned BGE model and the ONNX Runtime C API.
+
+Blood 0.0.19 is pre-alpha. Use a dedicated profile and disposable database
+for evaluation. See the [conversion audit](docs/parity/CONVERSION_AUDIT.md)
+for coverage and open questions, and the [Hermes guide](docs/parity/HERMES_HOST.md)
+for installation, backup, rollback, search and capture. The examples using
+a plaintext log below exercise the original standalone graph prototype.
+
+### Evaluate personal ranking
+
+See [how to investigate a missed memory](docs/parity/MEMORY_FAILURES.md) for
+retrieval diagnostics and proposed experiments.
+
+For a private evaluation copy with recorded uses, try the reversible
+[personal retrieval profile](docs/parity/EVALUATION_PORT.md#personal-retrieval-profile).
+The profile applies to native search and Hermes on the same store.
+It leaves memory admission and scope checks in place. Existing databases
+continue to use standard ranking until you opt in.
 
 ## Build on macOS arm64
 
@@ -17,7 +37,7 @@ For the native tests set `CORTEX_BLOOD_TOKENIZER` to the local BGE tokenizer fil
 For the supporting suite, install `requirements.txt`, PyYAML and websockets in a disposable environment. Set `CORTEX_SRC` to the pinned checkout, `CORTEX_BLOOD_MODEL` to the model directory and `CORTEX_ORT_LIB` to the ONNX runtime library. Use a private `TMPDIR` and put a compatible `google-chrome` executable on PATH for the viewer test. Run `bash tests/parity/run-local.sh` from this directory. The Rust tools are built offline from the pinned source and cached crates.
 
 ## Try it (Linux x86-64)
-With Blood 0.0.19, Clang 18 and SQLite with FTS5, run `sh prepare-linux.sh && blood build --release -o cortex-bin`. `./cortex` execs the adjacent binary. Python is only for tests and historical comparisons.
+With Blood 0.0.19, Clang 18 and SQLite with FTS5, run `sh prepare-linux.sh && blood build --release -o cortex-bin`. `./cortex` execs the adjacent binary. The command-line executable runs without Python.
 
 ```sh
 log=$(mktemp -d)/demo.log

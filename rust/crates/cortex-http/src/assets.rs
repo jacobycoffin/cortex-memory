@@ -188,13 +188,20 @@ mod tests {
     use super::*;
 
     fn scratch() -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Concurrent tests can observe the same clock tick on macOS.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("cortex-http-assets-{nanos}-{}", std::process::id()));
-        std::fs::create_dir_all(path.join("vendor")).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cortex-http-assets-{nanos}-{}-{serial}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(path.join("vendor")).unwrap();
         path
     }
 

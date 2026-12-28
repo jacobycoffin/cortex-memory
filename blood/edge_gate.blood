@@ -11,7 +11,7 @@ fn edge_gate(db:u64,raw:str) -> str needs { SQLite,CueRegex } {
     let adoption=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='edge_quarantine'")
     if adoption<0 { return "" }
     let sql="WITH pool AS (SELECT value->>'id' id FROM json_each(?1)), eligible AS NOT MATERIALIZED (SELECT m.id,m.content FROM memories m WHERE ${provider_fence()}) "
-    sql.push("SELECT json_array(e.src_id,e.dst_id,a.content,b.content) FROM edges e JOIN eligible a ON e.src_id=a.id JOIN eligible b ON e.dst_id=b.id WHERE e.relation='contradicts' AND (e.src_id IN pool OR e.dst_id IN pool)")
+    sql.push("SELECT json_array(e.src_id,e.dst_id,a.content,b.content) FROM edges e CROSS JOIN eligible a ON e.src_id=a.id CROSS JOIN eligible b ON e.dst_id=b.id WHERE e.relation='contradicts' AND (e.src_id IN pool OR e.dst_id IN pool)")
     if adoption==1 {
         sql.push(r#" AND (NOT EXISTS(SELECT 1 FROM edge_quarantine WHERE key='__epoch__') OR
             julianday(e.created_at)<(SELECT julianday(adopted_at) FROM edge_quarantine WHERE key='__epoch__') OR

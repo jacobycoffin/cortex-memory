@@ -20,7 +20,7 @@ fn access_schema(db: u64) -> bool needs { SQLite } {
 
 fn resume_access(db: u64, ctx: str) -> str needs { SQLite, CueRegex } fails { std.Malformed } {
     let fence = std.text.replace(scoped_visibility(false,true),"?1","(?1->>0)")
-    let sql = "WITH visible AS (SELECT a.id,a.session_id,a.event,a.query,m.content,julianday(a.created_at) AS stamp FROM access_log a JOIN memories m ON m.id=a.memory_id WHERE a.blood_channel=(?1->>0) AND a.session_id<>(?1->>1) AND a.session_id<>'' AND julianday(a.created_at) BETWEEN julianday('now','-72 hours') AND julianday('now') AND $fence), "
+    let sql = "WITH visible AS MATERIALIZED (SELECT a.id,a.session_id,a.event,a.query,m.content,julianday(a.created_at) AS stamp FROM access_log a CROSS JOIN memories m ON m.id=a.memory_id WHERE a.blood_channel=(?1->>0) AND a.session_id<>(?1->>1) AND a.session_id<>'' AND julianday(a.created_at) BETWEEN julianday('now','-72 hours') AND julianday('now') AND $fence), "
     sql.push("prev AS (SELECT session_id FROM visible ORDER BY stamp DESC,id DESC LIMIT 1), recent AS (SELECT * FROM visible JOIN prev USING(session_id)) ")
     sql.push("SELECT json_object('first_turn',NOT EXISTS(SELECT 1 FROM access_log WHERE blood_channel=(?1->>0) AND session_id=(?1->>1)), 'topics',(SELECT json_group_array(query) FROM (SELECT query FROM recent WHERE query IS NOT NULL AND query<>'' ORDER BY stamp DESC,id DESC LIMIT 6)), 'used',(SELECT json_group_array(content) FROM (SELECT content FROM recent WHERE event='used' ORDER BY stamp DESC,id DESC LIMIT 3)), 'commitments',0)")
     let raw = select_rows(db,sql,ctx,true)

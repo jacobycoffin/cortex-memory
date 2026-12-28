@@ -1,0 +1,23 @@
+namespace prefprobe
+
+// Compiled only with the offline preference contract and policy.
+test "two clients rebuild the same preference after override, conflict and withdrawal" {
+    let rows:Vec<Event> = []
+    rows.push(Event { scope:1, task:2, episode:1, rev:1, value:1, explicit:true })
+    rows.push(Event { scope:2, task:2, episode:1, rev:1, value:2, explicit:true })
+    let mac = prepare(rows,1,2,1)
+    assert resolve(mac,1,2,1,true,2)==2
+    assert resolve(mac,1,2,1,true,0)==1
+    let headless = prepare(rows,1,2,1)
+    assert resolve(headless,1,2,1,true,0)==1
+    assert resolve(headless,2,2,1,true,2)==0
+    assert resolve(headless,1,3,1,true,2)==0
+    rows.push(Event { scope:1, task:2, episode:2, rev:2, value:2, explicit:true })
+    assert resolve(mac,1,2,2,true,0)==0
+    assert resolve(prepare(rows,1,2,2),1,2,2,true,0)==2
+    rows.push(Event { scope:1, task:2, episode:2, rev:3, value:0, explicit:true })
+    assert resolve(prepare(rows,1,2,3),1,2,3,true,0)==0
+    assert resolve(prepare(rows,2,2,3),2,2,3,true,0)==2
+    rows.push(Event { scope:1, task:2, episode:3, rev:3, value:1, explicit:true })
+    assert resolve(prepare(rows,1,2,4),1,2,4,true,2)==0
+}

@@ -1,0 +1,212 @@
+namespace cortex
+
+// Explicit boundary between the Rust-compatible commands and operator syntax.
+extern service ServiceIO {
+    fn listen(port:u64,mut actual:[u64]) -> i32 = "cortex_service_listen";
+    fn exchange(port:u64,data:[u8],mut out:[u8]) -> i32 = "cortex_service_exchange";
+    fn asset(root:[u8],name:[u8],mut out:[u8]) -> i64 = "cortex_service_asset";
+    fn mac(key:[u8],message:[u8],mut out:[u8]) -> i32 = "cortex_service_mac";
+    fn equal(a:[u8],b:[u8]) -> i32 = "cortex_service_equal";
+    fn start() -> i32 = "cortex_service_start";
+    fn pause(ms:u64) -> i32 = "cortex_service_pause";
+    fn now() -> i64 = "cortex_service_now";
+}
+
+priv fn usage_error(message:str,combined:bool) -> u8 needs { std.sys.Stdio } {
+    if combined { std.sys.Stdio.eprintln("cortex-rs: $message\n${service_usage()}") }
+    else { std.sys.Stdio.eprintln("$message\n\n${usage_text()}") }
+    2
+}
+
+fn service_problem(db:u64,path:str) -> str needs { SQLite,std.sys.Fs } {
+    if db==0 {
+        if !path_exists(path) { return "unreadable: database file does not exist: $path" }
+        return "unreadable: unavailable private store"
+    }
+    let missing=""
+    for table in ["meta","memories","usage_records","access_log","sleep_runs"] {
+        let n=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='$table'")
+        if n<0 { return NOTE_CORRUPT }
+        if n==0 {
+            if !missing.is_empty() { missing.push(", ") }
+            missing.push(table)
+        }
+    }
+    if missing.is_empty() { return "" }
+    "not a cortex database: missing $missing"
+}
+
+priv fn service_status(path:str,sleep:bool) -> (u8,str) needs { SQLite,std.os.Libc,std.sys.Fs } {
+    let db=surface_open(path,false)
+    defer { if db!=0 { let _=SQLite.close(db) } }
+    if db!=0 && !exec_sql(db,"PRAGMA query_only=ON; BEGIN") { return (3,unreadable_status(sleep)) }
+    let problem=service_problem(db,path)
+    if !problem.is_empty() {
+        return (3,std.text.replace(unreadable_status(sleep),std.json.encode("unreadable: unavailable private v34 store"),std.json.encode(problem)))
+    }
+    let present=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='procedure_outcomes'")
+    let body=one_row(select_rows(db,headless_query(sleep,present==1),"",false))
+    if body.is_empty() || present<0 { return (3,unreadable_status(sleep)) }
+    (0,body)
+}
+
+priv fn service_write(path:str,text:str,kind:str) -> (u8,str) needs { SQLite,CueRegex,std.os.Libc,std.sys.Env } {
+    let id="null"
+    let note="cortex-memory cannot be run"
+    if std.sys.Env.var("CORTEX_BLOOD_WRITES")==.Some("yes") && !std.sys.Env.var_bytes("CORTEX_BLOOD_CHANNEL").is_some() {
+        let payload="{\"content\":${std.json.encode(text)},\"kind\":${std.json.encode(kind)}}"
+        let result=direct_write(path,"remember",payload,true)
+        note="native write refused"
+        if !result.is_empty() {
+            let doc=std.json.Doc.parse(result) catch { std.json.Bad { .. } => return (3,"{}") }
+            if json_str_field(doc.root(),"memory_id") is .Some(key) {
+                id=std.json.encode(key)
+                note="written by cortex-memory"
+            }
+        }
+    }
+    let code:u8=if id=="null" { 3 } else { 0 }
+    (code,"{\"schema_version\":1,\"memory_id\":$id,\"kind\":${std.json.encode(kind)},\"proposal\":false,\"note\":\"$note\"}")
+}
+
+priv fn service_view(args:Vec<str>,start:u64,path:str,pulse:bool) -> u8 needs { std.sys.Env,ServiceIO,SQLite,CueRegex,std.sys.Fs,std.os.Libc,std.sys.Stdio } fails { std.sys.IoError } {
+    if args.contains("--help") || args.contains("-h") { std.sys.Stdio.write_out("${service_usage()}\n")?; return 0 }
+    let once=false
+    let watch=pulse
+    let ms=1000u64
+    let frame_args:Vec<str>=["--db",path.clone(),args[start-1].clone(),"--once"]
+    let i=start
+    while i<args.len() {
+        let flag=args[i].clone()
+        i+=1
+        if flag=="--once" { once=true; continue }
+        if flag=="--ascii" { frame_args.push(flag.clone()); continue }
+        if !pulse && (flag=="--watch" || flag=="--follow") { watch=true; continue }
+        let parts=flag.split("=")
+        let key=parts[0].clone()
+        if !(pulse && (key=="--cols" || key=="--rows" || key=="--interval")) && !(!pulse && key=="--run-id") {
+            if flag.starts_with("-") { return usage_error("unknown flag $flag",true) }
+            return usage_error("unexpected argument $flag",true)
+        }
+        let value=""
+        if parts.len()>1 { value=cut_text(flag,key.len()+1,flag.len()) }
+        else if i<args.len() { value=args[i].clone(); i+=1 }
+        if value.is_empty() { return usage_error("missing value for $key",true) }
+        if key=="--interval" {
+            let seconds=std.num.parse_f64(value) ?? 0.0
+            if !std.f64.is_finite(seconds) || seconds<=0.0 || seconds>86400.0 { return usage_error("--interval must be a positive number of seconds",true) }
+            ms=std.num.max(1u64,(seconds*1000.0).to_u64())
+            continue
+        }
+        if pulse {
+            let n=std.num.parse_u64(value) ?? 0
+            if n<1 || n>400 { return usage_error("$key must be an integer from 1 to 400",true) }
+        }
+        frame_args.push(key.clone()); frame_args.push(value.clone())
+    }
+    let tty=ServiceIO.start()==1
+    let color=tty && env_non_empty("NO_COLOR").is_none()
+    let live=tty && !once
+    let painted=false
+    let esc="\u{1b}"
+    while true {
+        let frame=styled_terminal_frame(frame_args,color)
+        if frame.is_empty() {
+            let (_,body)=service_status(path,false)
+            let problem="unreadable: unavailable private v34 store"
+            let doc=std.json.Doc.parse(body) catch { std.json.Bad { .. } => return 3 }
+            problem=json_str_field(doc.root(),"note") ?? problem
+            if live && painted { std.sys.Stdio.write_out("${esc}[H${esc}[2K")? }
+            std.sys.Stdio.write_out("store unavailable: $problem\n")?
+            if !live { return 3 }
+        } else {
+            if live {
+                if painted { std.sys.Stdio.write_out("${esc}[H")? }
+                else { std.sys.Stdio.write_out("${esc}[?25l")? }
+            }
+            std.sys.Stdio.write_out(frame)?
+            painted=true
+            if once || !watch || (!pulse && !frame.contains("\nrunning ")) { break }
+        }
+        if ServiceIO.pause(ms)!=0 { break }
+    }
+    if live && painted { std.sys.Stdio.write_out("${esc}[?25h")? }
+    0
+}
+
+fn service_main(args:Vec<str>,mut launch:Vec<str>) -> u8 needs { ServiceIO,Loopback,SQLite,CueRegex,std.sys.Env,std.os.Libc,std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let i=1u64
+    let path=""
+    let explicit=false
+    while i<args.len() && (args[i]=="--db" || args[i].starts_with("--db=")) {
+        if args[i]=="--db" {
+            i+=1
+            if i>=args.len() { return usage_error("--db needs a value",true) }
+            path=args[i].clone()
+        } else { path=cut_text(args[i],5,args[i].len()) }
+        explicit=true
+        i+=1
+    }
+    if i>=args.len() { return usage_error("missing command",true) }
+    let name=args[i].clone()
+    i+=1
+    if name=="--help" || name=="-h" { std.sys.Stdio.write_out("${service_usage()}\n")?; return 0 }
+    if name=="serve" || name.starts_with("--bind") || name.starts_with("--assets") { return service_serve(args,mut launch) }
+    if !explicit { path=default_db() }
+    if name=="dream" || name=="pulse" { return service_view(args,i,path,name=="pulse")? }
+    let code=0u8
+    let body=""
+    if name=="recall" {
+        let parsed=parse_recall(args,i)
+        if !parsed.ok { return usage_error(parsed.message,false) }
+        let result=recall_db(path,parsed.query,parsed.limit)
+        code=result.0; body=result.1
+    } else {
+        let write=name=="remember"
+        if !write && name!="status" && name!="sleep-status" { return usage_error("unknown command $name",true) }
+        let json=false
+        let literal=false
+        let words:Vec<str>=[]
+        let kind="semantic"
+        while i<args.len() {
+            let word=args[i].clone()
+            i+=1
+            if !literal {
+                if word=="--" { literal=true; continue }
+                if word=="--json" { json=true; continue }
+                if write && word=="--kind" {
+                    if i>=args.len() || args[i].is_empty() { return usage_error("--kind needs a value",false) }
+                    kind=args[i].clone(); i+=1; continue
+                }
+                if word.starts_with("-") { return usage_error("unknown flag $word",false) }
+            }
+            words.push(word.clone())
+        }
+        if !json { return usage_error("--json is required",false) }
+        if write && words.is_empty() { return usage_error("remember needs text",false) }
+        if write && words.len()!=1 { return usage_error("remember takes one text",false) }
+        if !write && !words.is_empty() { return usage_error("$name takes no arguments",false) }
+        let result=if write { service_write(path,words[0],kind) } else { service_status(path,name=="sleep-status") }
+        code=result.0; body=result.1
+    }
+    std.sys.Stdio.write_out("$body\n")?
+    code
+}
+
+fn service_usage() -> str { r#"usage:
+  cortex-rs [--db PATH] recall QUERY --json [--limit N]
+  cortex-rs [--db PATH] status --json
+  cortex-rs [--db PATH] remember TEXT --json [--kind KIND]
+  cortex-rs [--db PATH] sleep-status --json
+  cortex-rs [--db PATH] pulse [--cols N] [--rows N] [--interval SECS] [--ascii] [--once]
+  cortex-rs [--db PATH] dream [--watch] [--follow] [--ascii] [--run-id ID] [--once]
+  cortex-rs serve [--bind 127.0.0.1:8090] [--db PATH] [--assets DIR]
+
+--db defaults to $CORTEX_DB, else $HERMES_HOME/cortex/cortex.db,
+else ~/.hermes/cortex/cortex.db.
+--json is required for recall, status, remember, and sleep-status.
+
+exit 0  the command finished
+exit 1  recall found nothing
+exit 2  bad usage
+exit 3  the store is unreadable, or cortex-memory could not be run"# }

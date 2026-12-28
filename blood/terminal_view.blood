@@ -1,12 +1,18 @@
 namespace cortex
 
-// Noninteractive one-shot terminal views. No profile or path discovery.
-priv fn grid_dot(level:u64,ascii:bool) -> str {
-    let glyphs:Vec<str>=if ascii { [".",":","+","*","#"] } else { ["·","░","▒","▓","█"] }
-    glyphs[level].clone()
+// Render a single frame. The service loop owns terminal state and the clock.
+priv fn cell_color(glyph:str,level:u64,spark:bool,color:bool) -> str {
+    if !color { return glyph.clone() }
+    let codes:Vec<str>=if spark { ["2","34","34","36","36","32","32","1;97"] } else { ["2","34","36","33","1;97"] }
+    "\u{1b}[${codes[level]}m$glyph\u{1b}[0m"
 }
 
-priv fn dream_bar(count:i64,denom:i64,ascii:bool) -> str {
+priv fn grid_dot(level:u64,ascii:bool,color:bool) -> str {
+    let glyphs:Vec<str>=if ascii { [".",":","+","*","#"] } else { ["·","░","▒","▓","█"] }
+    cell_color(glyphs[level],level,false,color)
+}
+
+priv fn dream_bar(count:i64,denom:i64,ascii:bool,color:bool) -> str {
     let width:u64=0
     let level:u64=0
     if count>0 && denom>=0 {
@@ -15,15 +21,16 @@ priv fn dream_bar(count:i64,denom:i64,ascii:bool) -> str {
         level=pulse_level(count,scale).to_u64()
     }
     let out=""
-    for i in 0..20 { out.push(grid_dot(if i<width { level } else { 0 },ascii)) }
+    for i in 0..20 { out.push(grid_dot(if i<width { level } else { 0 },ascii,color)) }
     out
 }
 
 @derive(std.Json)
 struct DreamRow { id:str,mode:str,status:str,hms:str,scanned:i64,changes:i64,links:i64,edges:i64,episodes:i64,demoted:i64,added:i64,reinforced:i64,faded:i64 }
 
-priv fn dream_frame(db:u64,id:str,ascii:bool) -> str needs { SQLite,CueRegex } {
-    let sql=r#"SELECT json_object('id',run_id,'mode',mode,'status',status,'hms',coalesce(substr(started_at,12,8),''),
+priv fn dream_frame(db:u64,id:str,ascii:bool,color:bool) -> str needs { SQLite,CueRegex } {
+    // A missing optional instrument has no measurement, even on a finished run.
+    let sql=r#"SELECT json_object('id',run_id,'mode',mode,'status',status,'hms',CASE WHEN instr(started_at,'T')>0 THEN substr(started_at,instr(started_at,'T')+1,8) ELSE '' END,
         'scanned',episodes_scanned,'changes',applied_changes,'links',association_proposals,'edges',edge_decay_proposals,
         'episodes',(SELECT count(*) FROM sleep_episode_state WHERE last_run_id=r.run_id),
         'demoted',(SELECT count(*) FROM sleep_state_changes c WHERE c.run_id=r.run_id AND prior_state='active' AND next_state='cold' AND reversed_at IS NULL),
@@ -31,6 +38,16 @@ priv fn dream_frame(db:u64,id:str,ascii:bool) -> str needs { SQLite,CueRegex } {
         'reinforced',(SELECT count(*) FROM sleep_proposals p WHERE p.run_id=r.run_id AND kind='association_reinforcement'),
         'faded',(SELECT count(*) FROM sleep_proposals p WHERE p.run_id=r.run_id AND kind='edge_downscale'))
         FROM sleep_runs r WHERE ?1='' OR r.run_id=?1 ORDER BY started_at DESC LIMIT 1"#
+    for table in ["sleep_episode_state","sleep_state_changes","sleep_proposals"] {
+        let present=scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='$table'")
+        if present<0 { return "" }
+        if present==0 {
+            let empty=if table=="sleep_episode_state" { "SELECT NULL last_run_id WHERE 0" }
+                else if table=="sleep_state_changes" { "SELECT NULL run_id,NULL prior_state,NULL next_state,NULL reversed_at WHERE 0" }
+                else { "SELECT NULL run_id,NULL kind WHERE 0" }
+            sql=std.text.replace(sql,"count(*) FROM $table","count(*)-1 FROM ($empty)")
+        }
+    }
     let rows=try { std.json.decode<Vec<DreamRow>>(select_rows(db,sql,id,true))? } catch { std.json.Bad { .. } => return "" }
     if rows.is_empty() { return "no dream has run yet\n" }
     let d=rows[0]
@@ -44,12 +61,15 @@ priv fn dream_frame(db:u64,id:str,ascii:bool) -> str needs { SQLite,CueRegex } {
     let arrow=if ascii { "->" } else { "→" }
     let sep=if ascii { " - " } else { " · " }
     let links=d.added+d.reinforced
-    let a=dream_bar(d.episodes,if running { -1 } else { d.scanned },ascii)
-    let b=dream_bar(d.demoted,d.demoted,ascii)
-    let c=dream_bar(links,if running { links } else { d.links },ascii)
-    let e=dream_bar(d.faded,if running { d.faded } else { d.edges },ascii)
-    out.push("\nepisodes  $a ${d.episodes}/$total\ndemoted   $b ${d.demoted}  active $arrow cold\n")
-    out.push("linked    $c ${d.added} new associations, ${d.reinforced} reinforced\nedges     $e ${d.faded} decay proposals\n")
+    let a=dream_bar(d.episodes,if running { -1 } else { d.scanned },ascii,color)
+    let b=dream_bar(d.demoted,d.demoted,ascii,color)
+    let c=dream_bar(links,if running { links } else { d.links },ascii,color)
+    let e=dream_bar(d.faded,if running { d.faded } else { d.edges },ascii,color)
+    let episodes=if d.episodes<0 { if running { "n/a" } else { "n/a/$total" } } else { "${d.episodes}/$total" }
+    let demoted=if d.demoted<0 { "n/a" } else { "${d.demoted}  active $arrow cold" }
+    let linked=if d.added<0 { "n/a" } else { "${d.added} new associations, ${d.reinforced} reinforced" }
+    let edges=if d.faded<0 { "n/a" } else { "${d.faded} decay proposals" }
+    out.push("\nepisodes  $a $episodes\ndemoted   $b $demoted\nlinked    $c $linked\nedges     $e $edges\n")
     let suffix="${sep}run ${d.id}"
     if running { out.push("running ${d.id}") }
     else if d.mode=="shadow" { out.push("shadow only${sep}no changes applied$suffix") }
@@ -63,13 +83,13 @@ priv fn dream_frame(db:u64,id:str,ascii:bool) -> str needs { SQLite,CueRegex } {
     out
 }
 
-priv fn terminal_pulse(db:u64,cols:u64,rows:u64,ascii:bool) -> str needs { SQLite,CueRegex } {
+priv fn terminal_pulse(db:u64,cols:u64,rows:u64,ascii:bool,color:bool) -> str needs { SQLite,CueRegex } {
     let levels=try { std.json.decode<Vec<u64>>(pulse_buckets(db,cols*rows))? } catch { std.json.Bad { .. } => return "" }
     if levels.len()!=cols*rows { return "" }
     let now=scalar(db,"SELECT unixepoch('now')")
     if now<0 { return "" }
     let status=pulse_body_sql(now.to_i64(),"[]")
-    let details=select_rows(db,"SELECT json_array(last->>'state',coalesce(substr(last->>'at',12,5),'')) FROM (SELECT value->'status'->'last_dream' last FROM json_each(?1))",select_rows(db,status,"",false),true)
+    let details=select_rows(db,"SELECT json_array(last->>'state',CASE WHEN instr(last->>'at','T')>0 THEN substr(last->>'at',instr(last->>'at','T')+1,5) ELSE '' END) FROM (SELECT value->'status'->'last_dream' last FROM json_each(?1))",select_rows(db,status,"",false),true)
     let data=try { std.json.decode<Vec<Vec<str>>>(details)? } catch { std.json.Bad { .. } => return "" }
     if data.len()!=1 || data[0].len()!=2 { return "" }
     let word=data[0][0].clone()
@@ -86,7 +106,10 @@ priv fn terminal_pulse(db:u64,cols:u64,rows:u64,ascii:bool) -> str needs { SQLit
     for v in counts.view_of() { if v>peak { peak=v } }
     let dots:Vec<str>=if ascii { [".",":","-","~","=","+","*","#"] } else { ["▁","▂","▃","▄","▅","▆","▇","█"] }
     let out="cortex  $memories mem  "
-    for n in counts.view_of() { out.push(dots[std.num.min(7u64,8u64*n/std.num.max(1u64,peak))]) }
+    for n in counts.view_of() {
+        let level=std.num.min(7u64,8u64*n/std.num.max(1u64,peak))
+        out.push(cell_color(dots[level],level,true,color))
+    }
     let rate="n/a"
     if peak>0 {
         // Format the binary rate at one decimal, including midpoint ties.
@@ -96,13 +119,17 @@ priv fn terminal_pulse(db:u64,cols:u64,rows:u64,ascii:bool) -> str needs { SQLit
     }
     out.push(" $rate  last dream $word  ok\n")
     for i in 0..levels.len() {
-        out.push(grid_dot(levels[i],ascii))
+        out.push(grid_dot(levels[i],ascii,color))
         if (i+1)%cols==0 { out.push("\n") }
     }
     out
 }
 
 fn terminal_frame(args:Vec<str>) -> str needs { SQLite,CueRegex,std.os.Libc } {
+    styled_terminal_frame(args,false)
+}
+
+fn styled_terminal_frame(args:Vec<str>,color:bool) -> str needs { SQLite,CueRegex,std.os.Libc } {
     if args.len()<4 || (args[2]!="pulse" && args[2]!="dream") { return "" }
     let pulse=args[2]=="pulse"
     let once=false
@@ -134,7 +161,8 @@ fn terminal_frame(args:Vec<str>) -> str needs { SQLite,CueRegex,std.os.Libc } {
     let db=surface_open(args[1],false)
     if db==0 { return "" }
     defer SQLite.close(db)
-    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
-    if pulse { return terminal_pulse(db,cols,rows,ascii) }
-    dream_frame(db,id,ascii)
+    if !exec_sql(db,"PRAGMA query_only=ON; BEGIN") || scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('meta','access_log','usage_records','memories','sleep_runs')")!=5 { return "" }
+    if args[0]=="--terminal" && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if pulse { return terminal_pulse(db,cols,rows,ascii,color) }
+    dream_frame(db,id,ascii,color)
 }

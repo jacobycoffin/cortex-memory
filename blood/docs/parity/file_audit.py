@@ -111,6 +111,7 @@ TEST_NATIVE = {
     "tests/parity/password_reset.py": ("password.blood", "auth_io.c"),
     "tests/parity/planner.py": ("planner.blood", "cognition.blood"),
     "tests/parity/policy.py": ("policy.blood", "policy_data.blood"),
+    "tests/parity/privacy.py": ("privacy.blood", "lifecycle.blood", "erase.blood", "policy.blood", "warm.blood", "writer.blood"),
     "tests/parity/preamble.py": ("preamble.blood",),
     "tests/parity/preflight.py": ("preflight.blood", "refinery.blood"),
     "tests/parity/prompt.py": ("prompt.blood",),
@@ -144,6 +145,9 @@ TEST_NATIVE = {
 # Explicit reviewed mapping for the 18 native evidence files named in
 # tests/parity/REQUESTS.md cells -> differential scripts that exercise them.
 NATIVE_TESTS = {
+    "hermes_profile.blood": ("tests/parity/hermes_host.py",),
+    "hermes_host.blood": ("tests/parity/hermes_host.py",),
+    "hermes_receipts.blood": ("tests/parity/hermes_host.py",),
     "anchoring.blood": ("tests/parity/anchoring_cli.py", "tests/parity/admission.py"),
     "admission.blood": ("tests/parity/admission.py",),
     "admission_limits.blood": ("tests/parity/limits.py",),
@@ -270,52 +274,49 @@ SURFACE_ROWS = {
         "harness contract.",
     ),
     "offline_queue.py": (
-        ("sync.blood",),
-        ("tests/parity/offline.py",),
-        "SQLite queue local/stage replay and destination binding only; no JSONL "
-        "interchange, multi-node consistency or background worker.",
+        ("sync.blood", "offline_changes.blood"),
+        ("tests/parity/offline.py", "tests/parity/tenant_sync.py"),
+        "SQLite ordered replay, versioned local changes, parked conflicts and stage-only default JSONL import. No background worker, distributed consensus or arbitrary kinds.",
     ),
     "cross_project.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Aggregate project counts only; cross-project recall remains disabled.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator-authorized project pair and bounded token overlap only. No implicit bridging, FTS pool parity or script flag compatibility.",
     ),
     "scripts/cross_project.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Aggregate project counts only; cross-project recall remains disabled.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator-authorized project pair and bounded token overlap only. No implicit bridging, FTS pool parity or script flag compatibility.",
     ),
     "device_namespaces.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Explicit device narrowing only; no authentication or fleet tenancy.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Composite device, namespace and channel checks. No device authentication, implicit sync or scope removal.",
     ),
     "namespace.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Explicit namespace narrowing only; no authentication or scope widening.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Explicit operator namespace sets only. No derived metadata, harness context discovery or permissive empty audience.",
     ),
     "session_dedupe.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Distinct-session admission count only; one session cannot qualify a link.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator admission and unordered pair audit. No script flags or mutation of graph weights.",
     ),
     "scripts/session_dedupe.py": (
-        ("federation.blood",),
-        ("tests/parity/federation.py",),
-        "Distinct-session admission count only; one session cannot qualify a link.",
+        ("federation.blood", "tenancy.blood"),
+        ("tests/parity/federation.py", "tests/parity/tenant_sync.py"),
+        "Operator admission and unordered pair audit. No script flags or mutation of graph weights.",
     ),
     "share_export.py": (
         ("federation.blood",),
         ("tests/parity/federation.py", "tests/parity/review_share.py"),
-        "Salted v1 verify and reviewed v2 narrowing import only; no transport, "
-        "sender authentication or v1 admission.",
+        "Redacted v1 export and verify, reviewed channel v2 import and reversible receiver revocation. No sender authentication, remote recall or v1 admission.",
     ),
     "dashboard.py": (
-        ("viewer.blood", "viewer_assets.blood"),
-        ("tests/parity/viewer.py",),
-        "Loopback ephemeral-bearer diagnostic snapshot at tested sizes; no stored "
-        "auth file, credential flow, TLS, remote service or full visual parity.",
+        ("viewer.blood","viewer_assets.blood","viewer_actions.blood","viewer_auth.blood","viewer_brain.blood"),
+        ("tests/parity/viewer.py","tests/parity/viewer_sessions.py","tests/parity/viewer_native.py"),
+        "Loopback operator snapshot, signed sessions and guarded creation reviews. No TLS, proxy, full control suite or visual parity.",
     ),
     "dashboard.css": (
         ("viewer.blood", "viewer_assets.blood"),
@@ -336,13 +337,12 @@ SURFACE_ROWS = {
         "are partial, not the complete dashboard.",
     ),
     "dashboard_auth.py": (
-        ("password.blood", "auth_io.c"),
-        ("tests/parity/password_reset.py",),
-        "Auth-file reset interoperates with the pinned verifier; the Blood viewer "
-        "uses its environment bearer and does not consume that file.",
+        ("password.blood", "auth_io.c", "viewer_auth.blood"),
+        ("tests/parity/password_reset.py","tests/parity/viewer_sessions.py"),
+        "Owner-only v1 auth file, signed 12-hour sessions and password rotation. ASCII account names, no Basic auth or forwarded proxy trust.",
     ),
     "pulse.html": (
-        ("viewer_assets.blood", "pulse.blood"),
+        ("viewer_pulse_assets.blood", "pulse.blood"),
         ("tests/parity/pulse.py",),
         "Authenticated loopback pulse and health revision only; no durable "
         "generation, remote service or installed worker.",
@@ -718,8 +718,8 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(native + ('mechanics.blood','shadow_prune.blood','shadow_record.blood'), diff + ('tests/parity/jev_recorded.py','tests/parity/pruning_transport.py'),
                 'Candidate metadata and operator decisions, enabled empty CLI and one test-injected shadow decision. No default nonempty chat, application by model, or strand snapshots.')
         if path == 'fleet.py':
-            native, diff, remaining = done_row(('layer_merge.blood','main.blood','surface.blood'), ('tests/parity/layer_merge.py',),
-                'Two independent real synthetic searches and explicit post-authorization slot merge. No cross-store reads, discovery, policy enforcement, promotion, auditing or replication.')
+            native, diff, remaining = done_row(('fleet_grants.blood','tenancy.blood','federation.blood','layer_merge.blood','main.blood','surface.blood'), ('tests/parity/layer_merge.py','tests/parity/tenant_sync.py'),
+                'Explicit local grants with source revalidation, audit and bounded two-store reads. No daemon, authenticated principals, copied fleet DB, full retrieval scoring or provider wiring.')
         if path == 'latency_budget.py':
             native, diff, remaining = done_row(('reader.blood',), ('tests/parity/hybrid.py',),
                 'Explicit disabled, generous and expired hybrid deadlines versus budget_from, best lexical result retained. Not environment resolution or all search paths.')
@@ -736,8 +736,8 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(('reader.blood','ranking.blood'), ('tests/parity/entity_rank.py',),
                 'Default ASCII whole-name anchors, expansion and scoring for global current primary records. Not Unicode casefolding, historical, large pool limits or all context terms.')
         if path == 'hermes_config.py':
-            native, diff, remaining = done_row(('adapter_config.blood','main.blood'), ('tests/parity/adapter_config.py',),
-                'Explicit stdin preview of known flat scalar defaults and fallback. No general YAML, unknown settings, live discovery, writes or activation.')
+            native, diff, remaining = done_row(('adapter_config.blood','main.blood','hermes_host.blood'), ('tests/parity/adapter_config.py','tests/parity/hermes_host.py'),
+                'Explicit flat scalar preview plus typed synthetic host options. No general YAML, unknown settings, live discovery, writes or activation.')
         if path in ('scripts/check_live_drift.py',):
             native, diff, remaining = done_row(('symbol_drift.blood', 'notes_io.c', 'main.blood'), ('tests/parity/symbol_drift.py',),
                 'Explicit recursive non-Git snapshots, simple ASCII defs, async defs, classes and methods. Lexical subset only; no general Python AST, Git tracking or deployment.')
@@ -810,15 +810,28 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path in ('summary_regen.py',):
             native, diff, remaining = done_row(('derivations.blood', 'reader.blood'), ('tests/parity/derivations.py',),
                 'Aggregate excerpt drift for proposed candidates; ASCII whitespace, intact schema, no proposal mutation.')
-        if path in ('rust/crates/cortex-view/src/main.rs', 'rust/crates/cortex-view/src/cli.rs', 'rust/crates/cortex-view/src/pulse.rs', 'rust/crates/cortex-view/src/dream.rs', 'rust/crates/cortex-view/src/run.rs', 'rust/crates/cortex-view/src/lib.rs', 'rust/crates/cortex-view/src/glyphs.rs', 'rust/crates/cortex/src/view.rs'):
-            native, diff, remaining = done_row(('terminal_view.blood', 'pulse.blood', 'main.blood'), ('tests/parity/terminal_view.py',),
-                'Standalone and combined Rust --once pulse/dream on private v34 stores. Pipe output, no ANSI redraw, watch loop, discovery, unavailable-store diagnostics or interval flags.')
-        if path in ('rust/crates/cortex-http/src/config.rs', 'rust/crates/cortex-http/src/lib.rs', 'rust/crates/cortex-http/src/main.rs', 'rust/crates/cortex-http/src/pulse.rs', 'rust/crates/cortex-http/src/reply.rs', 'rust/crates/cortex-http/src/serve.rs', 'rust/crates/cortex-http/src/state.rs', 'rust/crates/cortex-http/src/util.rs'):
-            native, diff, remaining = done_row(('pulse.blood', 'viewer.blood', 'loopback.c'), ('tests/parity/rust_http.py',),
-                'Standalone and combined loopback pulse response/status, query dimensions and freshness. No generic HTTP equivalence, external binding or signal reload.')
-        if path in ('rust/crates/cortex-http/src/assets.rs', 'rust/crates/cortex-http/src/auth.rs'):
-            native, diff, remaining = done_row(('viewer.blood', 'loopback.c'), ('tests/parity/rust_http.py',),
-                'Root HTML status, type, no-store and anonymous refusal on pulse. Rust uses synthetic session cookies; native uses bearer. No matching file cache, sessions, throttling or login routes.')
+        if path_subsystem[path] == 'rust-service' and path.endswith('.rs'):
+            service = ('service.blood', 'main.blood', 'package.blood')
+            paired = ('tests/parity/service.py',)
+            if '/cortex-http/' in path:
+                native, diff, remaining = done_row(
+                    service + ('service_http.blood', 'service_auth.blood', 'service_io.c', 'auth_io.c',
+                               'loopback.c', 'pulse.blood', 'viewer.blood'),
+                    paired + ('tests/parity/rust_http.py',),
+                    'Loopback only, serial connections, explicit upstream, private standard auth files, '
+                    'fresh asset/auth reads instead of caching. No remote deployment or concurrency parity.')
+            elif '/cortex-view/' in path or path.endswith('/view.rs'):
+                native, diff, remaining = done_row(
+                    service + ('terminal_view.blood', 'pulse.blood', 'loopback.c'),
+                    paired + ('tests/parity/terminal_view.py',),
+                    'Pipe polling, one-shot TTY color and interrupt checks. No continuous TTY stress, '
+                    'full timestamp grammar or arbitrary stored labels.')
+            else:
+                native, diff, remaining = done_row(
+                    service + ('headless.blood', 'lexical.blood', 'surface.blood', 'pulse.blood'),
+                    paired + ('tests/parity/headless.py', 'tests/parity/lexical.py'),
+                    'Explicit service dispatch with private local files. Native gated writes replace writer '
+                    'subprocesses. No Rust library ABI, all malformed input diagnostics or writer failure parity.')
         if path.startswith('rust/') and path.endswith('/Cargo.toml'):
             native, diff, remaining = done_row(('package.blood','main.blood','terminal_view.blood','viewer.blood','headless.blood'),
                 ('tests/parity/rust_package.py','tests/parity/rust_http.py','tests/parity/terminal_view.py'),
@@ -884,8 +897,14 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(('evaluation_counts.blood', 'cognition.blood', 'reader.blood'), ('tests/parity/evaluation_counts.py',),
                 'Synthetic task-label set, signed CPU arithmetic, counter separation and all-time cost only. Not legacy classifier, private probes, time windows, vault or full validity reports.')
         if path in ('phone.html', 'phone_surface.py'):
-            native, diff, remaining = done_row(('viewer.blood', 'viewer_assets.blood'), ('tests/parity/viewer.py',),
-                'Authenticated Recent within 1000-row snapshot, 30 previews, paired DOM labels and totals. No confidence field, query tabs, full sheets or cookie auth. Filters scope and approval.')
+            native, diff, remaining = done_row(('viewer.blood','viewer_mobile.blood','viewer_phone_assets.blood'), ('tests/parity/viewer.py',),
+                'Authenticated list, search, timeline, detail and sheet. Only eligible technical rows in latest 1000, bare Recent omits confidence. No device testing.')
+        if path in ('voice_summary.py','watch_surface.py'):
+            native, diff, remaining = done_row(('viewer_glance.blood','viewer_mobile.blood','confidence_summary.blood'), ('tests/parity/viewer.py','tests/parity/confidence_summary.py'),
+                'Filtered glance, bounded spoken text, confidence and age. No prompt recording, synthesized audio, hardware or delivery. Token cleanup and prompt wording differ.')
+        if path == 'audit_view.py':
+            native, diff, remaining = done_row(native+('viewer_evidence.blood',),diff+('tests/parity/viewer_sessions.py',),
+                'Operator reports and 20-turn why-memory counts. No complete turn replay or scoring narrative.')
         if path in ('accessibility.py', 'scripts/explain_recall.py', 'telegram_controls.py'):
             native, diff, remaining = done_row(('viewer_metric.blood', 'reader.blood'), ('tests/parity/viewer_metric.py',),
                 'Hex WCAG threshold and numeric factors, aggregate prefix collision audit only. No full accessibility audit, keyed explanations, Telegram callbacks or action dispatch.')
@@ -907,9 +926,6 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path in ('scripts/install.sh', 'scripts/install_local.sh', 'scripts/smoke_install_upgrade.sh', 'scripts/uninstall_local.sh'):
             native, diff, remaining = done_row(('packaging/offline_lifecycle.sh', 'packaging/install_local.sh', 'packaging/deploy_check.sh'), ('tests/parity/isolated_package.py',),
                 'Explicit detection signals and synthetic install/reinstall/removal data invariants only. Native retains code by reversible detach; Python smoke includes migration. No plugin installation on a real host, loader, timers or updates.')
-        if path in ('rust/crates/cortex-http/src/proxy.rs',):
-            native, diff, remaining = done_row(('viewer.blood',), ('tests/parity/rust_http.py',),
-                'Actual pinned Python handler direct and via both proxies vs native local memory 200/404. No forwarding or cookie sessions in Blood; snapshot 503 vs 200 when upstream is down.')
         if path in ('scripts/deploy_plugin.py', 'scripts/install_git_hooks.sh'):
             native, diff, remaining = done_row(('packaging/source_audit.sh',), ('tests/parity/source_audit.py',),
                 'Trusted disposable repo only. HEAD top-level module inventory counts and configured local pre-push marker; no staging, backup, live deployment, hook execution or native hook installation.')
@@ -934,6 +950,9 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path in ('hermes_provider.py','plugin.yaml'):
             native, diff, remaining = done_row(native + ('provider.blood','builtin_event.blood','main.blood'), diff + ('tests/parity/builtin_event.py',),
                 'Matched declared name, provider registration and standalone builtin add/replace on pending technical records. No hosted hooks, full API or automatic metadata handling.')
+        if path == 'hermes_provider.py':
+            native, diff, remaining = done_row(native + ('hermes_host.blood','hermes_receipts.blood','batch.blood'), diff + ('tests/parity/hermes_host.py',),
+                'Synthetic host callbacks, one outstanding turn, strict current evidence, staged semantic capture and technical episodes. No live Hermes, fleet, full tool API or embedding fusion.')
         if path == 'serializers.py':
             native, diff, remaining = done_row(native + ('reports.blood',), diff + ('tests/parity/console.py',),
                 'Trace and decision list/object fallback for invalid or wrong-shaped JSON. Not all nested values, score rounding or other serializers.')
@@ -966,6 +985,24 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path == 'negative_cues.py':
             native, diff, remaining = done_row(('negative_cues.blood','ranking.blood'),('tests/parity/negative_cues.py',),
                 'ASCII phrase and term exclusions; Unicode boundaries and nested punctuation unverified.')
+        if path == 'scripts/build_frozen_evalset.py':
+            native, diff, remaining = done_row(('used_cohort.blood','frozen_replay.blood','main.blood'), ('tests/parity/frozen_replay.py',),
+                'Native used-event selection and digest replay, checked against synthetic builder output. ASCII normalization and ordinal keys only, no private file persistence.')
+        if path in ('scripts/evaluate_real_history.py', 'scripts/frozen_evalset.py'):
+            native, diff, remaining = done_row(native + ('frozen_replay.blood','main.blood','surface.blood','attention.blood','attention_diversity.blood'),
+                diff + ('tests/parity/frozen_replay.py',),
+                'Multi-label JSONL, retirement, context and fixed aggregate comparisons with and without edges and recorded uses. Restricted adaptive plans, no group outputs or persistent baseline writes.')
+        if path in ('label_independence.py', 'scripts/label_independence.py'):
+            native, diff, remaining = done_row(('label_agreement.blood','usefulness.blood','main.blood'),
+                ('tests/parity/label_agreement.py',),
+                'Aggregate independent coverage and Jaccard for one or two named sets. No blind order, adversarial slice, filesystem discovery or per-case exports.')
+        if path == 'scripts/ablate_adaptive.py':
+            native, diff, remaining = done_row(native + ('frozen_replay.blood','usefulness.blood'),
+                diff + ('tests/parity/frozen_replay.py','tests/parity/usefulness.py'),
+                'Fixed, adaptive and two lexical ablations on a synthetic subset, plus repeated CLI and MCP sessions. No retraining, live outcome evidence or Sleep apply.')
+        if path in ('scripts/benchmark.py','scripts/benchmark_compare.py'):
+            native, diff, remaining = done_row(native, diff + ('tests/parity/evaluation_evidence.py','tests/parity/rank_bench.py'),
+                remaining + ' Separate matched 48-document rank diagnostic measures process peak RSS, first response and warm tails, not full dashboard scales.')
         for evidence in (*native, *diff):
             if not (ROOT / evidence).is_file():
                 fail(f"{path}: evidence path missing: {evidence}")

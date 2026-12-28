@@ -66,7 +66,10 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         assert 'error' in rpc('tools/call',name='memory_search',arguments={'query':'hello'})
         assert 'result' in rpc('initialize')
-        assert {t['name'] for t in rpc('tools/list')['result']['tools']}=={'memory_search','memory_preview','memory_feedback','memory_prefetch','memory_stage'}
+        tools = rpc('tools/list')['result']['tools']
+        assert {t['name'] for t in tools}=={'memory_search','memory_preview','memory_feedback','memory_prefetch','memory_stage'}
+        feedback_tool = next(t for t in tools if t['name']=='memory_feedback')
+        assert {'successful','confirmed','validated'} <= set(feedback_tool['inputSchema']['properties']['outcome']['enum'])
         assert not tool('memory_preview','I want to run this today')['structuredContent']['preview']
         for query in ('hello','cedar workshop','my lantern','what is the lantern?','absentquartz'):
             provider.queue_prefetch(query,session_id='fixture')
@@ -107,15 +110,18 @@ with tempfile.TemporaryDirectory() as tmp:
         assert response['receipt'].count('M:') == 3
         assert not any(x in json.dumps(response) for x in hidden)
         def stats():
-            return dict((row[0],tuple(row[1:])) for row in c.execute('select id,used_count,helpful_count,harmful_count,false_positive_count,retrieved_count,confidence from memories'))
+            return dict((row[0],tuple(row[1:])) for row in c.execute('select id,used_count,success_count,confirmed_count,validated_count,helpful_count,harmful_count,false_positive_count,retrieved_count,confidence from memories'))
         oracle=Store(Path(tmp)/'feedback.db')
         target=oracle.add_memory('The cedar workshop uses a violet lantern.',storage_policy='explicit')[0]
         def grade(text,outcome=''):
             return not tool('memory_feedback',text,outcome=outcome)['isError']
         assert not grade('M:'+order[-1][:8]+' wrong')
         assert not grade('M:'+order[0][:8]+' maybe wrong?')
-        for event in ('used','ignored','helpful','wrong','irrelevant','retrieved'):
+        for event in ('used','successful','confirmed','validated','ignored','helpful','wrong','irrelevant','retrieved'):
             first=search(query)['rows'][0]['id']
+            for conn, mid in ((c, first), (oracle._conn, target)):
+                with conn:
+                    conn.execute("INSERT INTO reconsolidation_events(event_id,memory_id,corrected_at) VALUES(?,?,'2001-01-01')", (event,mid))
             text='M:'+first[:8]+' '+event
             before=stats()
             natural=event in ('wrong','irrelevant')
@@ -124,9 +130,11 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not grade(text,event)
             after=stats()
             assert all(after[k]==before[k] for k in before if k!=first)
-            sql='select used_count,helpful_count,harmful_count,false_positive_count,retrieved_count,confidence from memories'
+            sql='select used_count,success_count,confirmed_count,validated_count,helpful_count,harmful_count,false_positive_count,retrieved_count,confidence from memories'
             prev=oracle._conn.execute(sql).fetchone()
             oracle.log_access(target,event)
+            reuse = "SELECT status,first_reused_at IS NOT NULL FROM reconsolidation_events WHERE event_id=?"
+            assert tuple(c.execute(reuse,(event,)).fetchone()) == tuple(oracle._conn.execute(reuse,(event,)).fetchone())
             new=oracle._conn.execute(sql).fetchone()
             assert [a-b for a,b in zip(after[first],before[first])]==[a-b for a,b in zip(new,prev)],event
         oracle.close()
@@ -142,4 +150,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert p.wait(timeout=10)==0
         provider.shutdown()
     if sys.platform!='darwin': assert not log.read_text().strip(),log.read_text()
-    print('registry, lifecycle, CLI/MCP vs core plan, ordered IDs, assessments, isolation, receipts, six access deltas, revocation and network isolation passed')
+    print('registry, lifecycle, CLI/MCP vs core plan, ordered IDs, assessments, isolation, receipts, nine access deltas, reuse, revocation and network isolation passed')

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from reader import ROOT, add, isolate, _cortex_modules
-from paired import max_peak, peak, docs, queries, cases, fixture
+from paired import max_peak, docs, queries, cases, fixture
 
 
 def oracle(path):
@@ -29,7 +29,7 @@ def oracle(path):
 
 
 def trial(name, folder, ids, source, workload=queries):
-    path = folder/'worker.db'
+    path = folder.resolve()/'worker.db'
     with sqlite3.connect(path) as dest:
         source.backup(dest)
     dest.close()
@@ -59,9 +59,19 @@ def trial(name, folder, ids, source, workload=queries):
                     costs.append([h['cost'] for h in hits])
                     scores.append([h['score'] for h in hits])
                 start = time.perf_counter()
-            rss = peak(p.pid)
             p.stdin.close()
-            assert p.wait(timeout=10)==0
+            # Reap this worker only. RUSAGE_CHILDREN could include earlier arms.
+            deadline = time.monotonic()+10
+            while True:
+                pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+                if pid:
+                    p.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(name)
+                time.sleep(0.005)
+            assert p.returncode == 0
+            rss = usage.ru_maxrss / (1024 if sys.platform=='darwin' else 1) or None
         finally:
             if p.poll() is None:
                 p.kill()

@@ -1,0 +1,37 @@
+namespace cortex
+
+// Group only path-like sources. A common non-path source must never merge
+// unrelated memories. Source references remain inside this read transaction.
+fn attention_groups(db:u64,mut pool:Vec<Scored>,safe:Vec<Candidate>) -> bool needs { SQLite } {
+    if pool.len()<2 { return true }
+    let ids:Vec<str>=[]
+    for row in pool { ids.push(row.hit.id.clone()) }
+    let sql=r#"WITH docs AS (SELECT j.key slot,
+        lower(trim(substr(coalesce(m.source_ref,''),1,instr(coalesce(m.source_ref,'')||'#','#')-1))) src,
+        lower(trim(substr(coalesce(m.subject,''),1,instr(coalesce(m.subject,'')||'#','#')-1))) subj
+        FROM json_each(?1) j JOIN memories m ON m.id=j.value)
+        SELECT json_quote(CASE WHEN instr(src,'/') OR src LIKE 'vault:%' THEN src
+            WHEN instr(subj,'/') OR subj LIKE 'vault:%' THEN subj ELSE '' END) FROM docs ORDER BY slot"#
+    let raw=select_rows(db,sql,std.json.encode(ids),true)
+    let groups=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return false }
+    if groups.len()!=pool.len() { return false }
+    for i in 0..pool.len() {
+        pool[i].note=groups[i].clone()
+        for c in safe {
+            if c.id!=pool[i].hit.id { continue }
+            let words:Vec<str>=[]
+            for token in lower_ascii(compact_query(c.body)).split(" ") {
+                if token.len()>2 && !words.contains(token) { words.push(token.clone()) }
+            }
+            pool[i].literal=words
+            break
+        }
+    }
+    true
+}
+
+fn same_passage(x:Vec<str>,y:Vec<str>) -> bool {
+    if x.is_empty() || y.is_empty() { return false }
+    let n=common(x,y)
+    n*100>=85*(x.len()+y.len()-n)
+}

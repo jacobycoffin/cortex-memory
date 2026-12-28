@@ -38,7 +38,7 @@ priv fn match_expression(query: str) -> str fails { std.Malformed } {
     result
 }
 
-priv fn fts_statement(empty_query: bool, cap: u64) -> str {
+fn fts_statement(empty_query: bool, cap: u64) -> str {
     let eligibility = " JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' WHERE m.state IN ('active','cold') AND rm.eligibility='primary' "
     if empty_query {
         return "SELECT json_object('id',m.id,'fts_rank',8.0) FROM memories m $eligibility ORDER BY m.pinned DESC,m.updated_at DESC LIMIT $cap"
@@ -158,6 +158,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     let path=sqlite_path(input_path)
     if !path.starts_with("/") || !safe_field(path) || arg.len() > 8192 { return "" }
     let .Some(size) = private_size(path)? else { return "" }
+    if op=="attention-path" { return attention_path(path,arg) }
     if op == "rank-context" { return contextual_rank(path,arg)? }
     if op=="lesson-drift" && arg.is_empty() { return lesson_drift(path)? }
     if op=="rank-seeds" {
@@ -171,6 +172,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     let bind_value = true
     let report = op == "core-members" || op == "vault-headers" || op == "backfill-plan"
     if op == "replay" && !arg.is_empty() { bind_value = true }
+    else if op.starts_with("observe-") { bind_value=false }
     else if op == "timings" && arg.is_empty() {
         sql = timings_sql()
         bind_value = false
@@ -182,10 +184,11 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         if ids.len() != 2 && ids.len() != 3 { return "" }
         sql = provenance_sql()
     } else if op == "preamble" { bind_value = false }
-    else if op == "belief" || op == "outcomes" {
+    else if op == "belief" || op == "belief-stale" || op == "outcomes" {
         if !safe_field(arg) || credential(arg) { return "" }
-        if op == "belief" { sql = belief_query() }
+        if op != "outcomes" { sql = belief_query(op=="belief-stale") }
     } else if (op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts") && arg.is_empty() { bind_value=false }
+    else if learning_shadow_op(op) { bind_value=false }
     else if learning_report(op) && arg.is_empty() { bind_value=false }
     else if op=="association-polarity" || op=="relation-proposals" || ((op=="relations-report" || op=="association-report" || op=="episode-support") && arg.is_empty()) { bind_value=false }
     else if op=="tool-choice" || op=="command-evidence" || op=="tool-outcome" || ((op=="tool-links" || op=="tool-call-summary") && arg.is_empty()) { bind_value=false }
@@ -233,9 +236,12 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     else if (op=="context-tags" || op=="scope-coverage") && arg.is_empty() {
         sql=scope_report(op=="context-tags"); bind_value=false
     }
-    else if op=="fact-answer" || op=="constraint-check" || op=="context-fit" || op=="fact-chain" || op=="provenance-report" || op=="abstention-summary" || op=="abstention-check" || op=="latency-profile" || op=="project-plan" || op=="project-preview" || op=="pruning-preview" || op=="triage" || op=="procedure-report" { bind_value=false }
+    else if op=="fact-answer" || op=="constraint-check" || op=="context-fit" || op=="fact-chain" || op=="provenance-report" || op=="abstention-summary" || op=="abstention-check" || op=="latency-profile" || op=="project-plan" || op=="project-preview" || op=="pruning-preview" || op=="triage" || op=="procedure-report" || op=="procedure-gate" || (op=="capture-queue" && arg.is_empty()) { bind_value=false }
     else if report && arg.is_empty() {
         bind_value = false
+    } else if (op=="missing-embedding-count" || op=="missing-short-embedding-count") && !arg.is_empty() {
+        if op=="missing-short-embedding-count" && !arg.ends_with("#short") { value.push("#short") }
+        sql="SELECT count(*) FROM memories m WHERE m.state IN ('active','cold') AND NOT EXISTS(SELECT 1 FROM memory_embeddings e WHERE e.memory_id=m.id AND e.model_id=?1)"
     } else if (op == "missing-embeddings" || op == "missing-short-embeddings") && !arg.is_empty() {
         if op == "missing-short-embeddings" && !arg.ends_with("#short") { value.push("#short") }
         sql = "SELECT json_quote(m.id) FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id=m.id AND e.model_id=?1 WHERE m.state IN ('active','cold') AND e.memory_id IS NULL ORDER BY m.updated_at DESC,m.id LIMIT 500"
@@ -243,6 +249,9 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         let ids = try { std.json.decode<Vec<str>>(arg)? } catch { std.json.Bad { .. } => return "" }
         value = std.json.encode(ids)
         sql = storage_texts(op == "short-texts")
+    } else if op=="profile" && arg.is_empty() {
+        sql="SELECT json_object('owner',value->>0,'profile',value->>1) FROM meta WHERE key='blood.profile.v1'"
+        bind_value=false
     } else if op == "get" && !arg.is_empty() {
         // Resolve the optional registry column under the same read snapshot.
         bind_value = true
@@ -284,7 +293,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         sql = calibration_query()
     } else if op == "stats" && arg.is_empty() {
         sql = stats_query()
-        value = "[${std.json.encode(path)},${size}]"
+        value = "[${std.json.encode(input_path)},${size}]"
     } else {
         sql = operator_query(op)
         if sql.is_empty() || arg.is_empty() { return "" }
@@ -305,6 +314,7 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     let result = ""
     let setup = terminated("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN")
     if rc == 0 && SQLite.exec(db,setup.view_of(),0,0,0) == 0 && scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") == 1 {
+        if op=="association" || op=="association2" { sql=graph_sql(op=="association2",false,active_association_gate(db)) }
         if report { sql = storage_report(db,op) }
         if op == "preamble" { sql = preamble_query(scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='constraints'") == 1) }
         if op == "outcomes" { sql = outcome_query(scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='memory_outcomes'") == 1) }
@@ -338,12 +348,16 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
         else if op=="latency-profile" { result=latency_profile(db,arg) }
         else if op=="project-plan" { result=project_plan(db,arg) ?? "" }
         else if op=="project-preview" { result=project_preview(db,arg) ?? "" }
+        else if op=="capture-queue" { result=capture_queue(db) }
+        else if op=="procedure-gate" { result=procedure_gate(db,arg) }
         else if op=="procedure-report" { result=procedure_report(db,arg) }
         else if op=="write-rubric" { result=write_rubric(db,arg) }
         else if op=="pruning-preview" { result=prune_preview(db,arg) }
         else if op=="triage" { result=triage_preview(db,arg) }
+        else if op.starts_with("observe-") { result=observation_report(db,op,arg,size) }
         else if op == "replay" { result = verified_replay(db,arg) }
         else if op=="shadow-counts" || op=="counterfactual-preview" || op=="counterfactual-counts" { result=replay_counts(db,op) }
+        else if learning_shadow_op(op) { result=learning_shadow(db,op,arg)? }
         else if learning_report(op) { result=learning_counts(db,op) }
         else if op=="association-polarity" { result=association_polarity(arg) }
         else if op=="relation-proposals" { result=relation_proposals(db,arg) }
@@ -420,9 +434,9 @@ fn read_db(input_path: str, op: str, arg: str, limit: u64, budget: u64) -> str n
     result
 }
 
-struct RankSession { db: u64, cap:u64, lex: u64, features: u64, prior: u64 }
+struct RankSession { db: u64, cap:u64, lex: u64, features: u64, prior: u64, fence:str="", depth:u64=1, threshold:f64=0.16, query_vector:Vec<f32>=[] }
 
-priv fn prepare_read(db: u64, sql: str) -> u64 needs { SQLite } {
+fn prepare_read(db: u64, sql: str) -> u64 needs { SQLite } {
     let out: Vec<u64> = [0]
     let buf = terminated(sql)
     if SQLite.prepare(db,buf.view_of(),-1,mut out.view_of_mut(),0) != 0 { return 0 }
@@ -449,7 +463,8 @@ fn open_rank(path: str, limit: u64, trial: bool) -> Option<RankSession> needs { 
     open_lookup(path,limit,trial,false,false)
 }
 
-fn open_lookup(path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Option<RankSession> needs { SQLite } {
+fn open_lookup(input_path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Option<RankSession> needs { SQLite } {
+    let path=sqlite_path(input_path)
     if trial && (archive || evidence) { return .None }
     let name = terminated(path)
     let handle: Vec<u64> = [0]
@@ -461,9 +476,14 @@ fn open_lookup(path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -> Opti
         return .None
     }
     let cap = if limit > 5 { limit*8 } else { 40 }
-    let lex=lookup_filter(fts_statement(false,cap),archive,evidence)
+    // Broaden candidate generation independently of the user's selection
+    // limit and token budget. Prepared statements live for the rank session.
+    if !archive && !evidence && cap<96 && scalar(db,"SELECT count(*) FROM meta WHERE key='blood_recall_profile' AND value='personal-wide-v1'")==1 {
+        cap=96
+    }
+    let lex=lookup_filter(privacy_candidates(fts_statement(false,cap)),archive,evidence)
     // Python feature_search does not receive evidence_lookup.
-    let features=lookup_filter(feature_statement(cap),archive,false)
+    let features=lookup_filter(privacy_candidates(feature_statement(cap)),archive,false)
     let s = RankSession {db,cap,lex:prepare_read(db,lex),features:prepare_read(db,features),prior:prepare_read(db,rank_statement())}
     if s.lex == 0 || s.features == 0 || s.prior == 0 { release_rank(s); return .None }
     .Some(s)
@@ -494,7 +514,11 @@ priv fn contextual_rank(path: str, arg: str) -> str needs { SQLite, CueRegex } f
     let items = try { std.json.decode<Vec<Candidate>>(rows)? } catch { std.json.Bad { .. } => return "" }
     let pool = score_candidates(items,expanded,0.16,false)?
     apply_exclusions(mut pool,items,ctx.query,0.16)
-    let hits = select_hits(mut pool,10,1000000,false)
+    if !attention_usage(s.db,mut pool,0.16) || !attention_groups(s.db,mut pool,items) { return "" }
+    let selected = select_hits(mut pool,10,1000000,false)
+    if selected.is_empty() { return "" }
+    let hits = attention_pairs(s.db,selected)
+    if hits.is_empty() { return "" }
     trace_rank(s.db,"context",rows,hits,pool)
     hits
 }
@@ -523,7 +547,10 @@ fn planned_rows(path: str, query: str, plan: RecallPlan) -> str needs { SQLite,C
         }
     }
     apply_exclusions(mut scores,candidates,query,plan.threshold)
-    let hits = select_hits(mut scores,plan.limit,plan.token_budget,false)
+    if !attention_usage(s.db,mut scores,plan.threshold) || !attention_groups(s.db,mut scores,candidates) { return "" }
+    let selected = select_hits(mut scores,plan.limit,plan.token_budget,false)
+    if selected.is_empty() { return "" }
+    let hits = attention_pairs(s.db,selected)
     if hits.is_empty() { return "" }
     if SQLite.tracing()!=0 { trace_rank(s.db,"planned",raw,hits,scores) }
     let status = "CASE "
@@ -547,45 +574,29 @@ fn model_rank(path:str, folder:str, query:str, mcp:bool, brief:bool, limit:u64, 
     let n:u64=if brief { 6 } else { limit }
     let .Some(s)=prepare_rank(path,n) else { return "" }
     defer release_rank(s)
+    let a=Attention {query:query.clone(),as_of:"",task:"",selection:"diverse",limit:n,budget:900,weight:0.25,floor:0.60,neighbors:20,depth:1,threshold:0.16,skip:false,suppress_preferences:false}
+    fused_snapshot(s,q,a,mcp,brief,limit,audience)?
+}
+
+fn fused_snapshot(s:RankSession,q:Vec<f32>,a:Attention,mcp:bool,brief:bool,limit:u64,audience:str) -> str needs { SQLite,CueRegex } fails { std.Malformed } {
+    let t0=SQLite.micros()
+    let query=a.query
+    let fence=if s.fence.is_empty() { provider_fence() } else { s.fence.clone() }
     if !command(s.db,"BEGIN") { return "" }
     let expanded=expand_terms(query)?
     let raw=rank_pool(s,expanded)?
     if raw.is_empty() { return "" }
-    let sql="SELECT m.id,e.vector FROM memory_embeddings e JOIN memories m ON m.id=e.memory_id WHERE e.model_id='BAAI/bge-small-en-v1.5' AND e.dim=384 AND ${provider_fence()} ORDER BY m.id"
-    let stmt=prepare_read(s.db,sql)
-    if stmt==0 { return "" }
-    defer SQLite.finalize(stmt)
-    let v:Vec<f32>=Vec.filled(384,0.0)
-    let neighbors:Vec<SemanticHit> = []
-    let scanned:u64=0
-    while true {
-        let rc=SQLite.step(stmt)
-        if rc==101 { break }
-        if rc!=100 { return "" }
-        let .Some(id)=row_text(stmt) else { return "" }
-        if SQLite.vector(stmt,mut v.view_of_mut())!=1 { continue }
-        let norm:f32=0.0
-        let dot:f32=0.0
-        for i in 0..384 { norm+=v[i]*v[i]; dot+=v[i]*q[i] }
-        if !norm.is_finite() || norm<=0.0 || !dot.is_finite() { continue }
-        scanned+=1
-        let sim=dot/norm.sqrt()
-        if sim>0.60 { neighbors.push(SemanticHit {idx:0,id,sim}) }
-    }
-    neighbors.sort_by { a,b => if a.sim==b.sim { a.id.cmp(b.id) } else if a.sim>b.sim { .Less } else { .Greater } }
-    let signals:Vec<Pick> = []
-    for i in 0..std.num.min(neighbors.len(),20) {
-        let x=(neighbors[i].sim.to_f64()-0.60)/0.20
-        let score=if x>=1.0 { 1.0 } else { x*x }
-        signals.push(Pick {id:neighbors[i].id.clone(),score,cost:i})
-    }
+    let t1=SQLite.micros()
+    let scanned=0u64
+    let .Some(signals)=vector_signals(s,q,fence,a.floor,std.num.max(a.neighbors,a.limit),mut scanned) else { return "" }
+    let t2=SQLite.micros()
     let vector=std.json.encode(signals)
     let extra=edge_gate(s.db,bound_rows(s.prior,"[$vector,[]]"))
     if extra.is_empty() { return "" }
     let merge=r#"WITH basic AS (SELECT value obj,value->>'id' mid FROM json_each(?1->0)),
         all_rows AS (SELECT obj,mid FROM basic UNION ALL SELECT value,value->>'id' FROM json_each(?1->1) WHERE value->>'id' NOT IN (SELECT mid FROM basic))
         SELECT obj FROM all_rows JOIN memories m ON m.id=mid WHERE "#
-    merge.push(if mcp { direct_fence(s.db,false) } else { provider_fence() })
+    merge.push(if mcp { direct_fence(s.db,false) } else { fence.clone() })
     let merged=select_rows(s.db,merge,"[$raw,$extra]",true)
     let ids=select_rows(s.db,"SELECT json_quote(value->>'id') FROM json_each(?1)",raw,true)
     let base_ids=try { std.json.decode<Vec<str>>(ids)? } catch { std.json.Bad { .. } => return "" }
@@ -598,14 +609,17 @@ fn model_rank(path:str, folder:str, query:str, mcp:bool, brief:bool, limit:u64, 
         if base_ids.contains(item.id) { safe.push(item.clone()) }
         let semantic=false
         for h in signals { if h.id==item.id { semantic=true; break } }
-        let scored=score_candidates([item.clone()],expanded,0.16,semantic)?
+        let scored=score_candidates([item.clone()],expanded,a.threshold,semantic || a.depth>1)?
         if scored.is_empty() { continue }
         if base_ids.contains(item.id) { pool.push(scored[0].clone()) }
         else { added.push(scored[0].clone()) }
     }
     // Only original lexical/feature candidates vote. A vector-only hit must
     // not create its own graph bonus or double-count a lexical contribution.
-    if !expand_graph(s,mut pool,mut safe,expanded)? { return "" }
+    let t3=SQLite.micros()
+    let seeds:Vec<Pick>=[]
+    if a.depth>0 && !expand_observed(s,mut pool,mut safe,expanded,mut seeds)? { return "" }
+    let t4=SQLite.micros()
     let original=pool.len()
     for row in added {
         let exists=false
@@ -618,21 +632,32 @@ fn model_rank(path:str, folder:str, query:str, mcp:bool, brief:bool, limit:u64, 
         for h in signals {
             if h.id!=pool[i].hit.id { continue }
             let lift:f64=if i>=original { 0.20 } else { 0.0 }
-            if pool[i].rejection==5 { pool[i].rejection=if pool[i].hit.score<0.16 { 4 } else { 0 } }
-            pool[i].fusion=h.score*0.25/(61.0+h.cost.to_f64())
+            if pool[i].rejection==5 { pool[i].rejection=if pool[i].hit.score<a.threshold { 4 } else { 0 } }
+            pool[i].fusion=h.score*a.weight/(61.0+h.cost.to_f64())
             pool[i].lift=h.score*lift
-            pool[i].hit.score+=h.score*(0.25/(61.0+h.cost.to_f64())+lift)
+            pool[i].hit.score+=h.score*(a.weight/(61.0+h.cost.to_f64())+lift)
             if pool[i].hit.score>1.0 { pool[i].hit.score=1.0 }
         }
     }
-    apply_exclusions(mut pool,safe,query,0.16)
-    let picks=select_hits(mut pool,n,900,false)
+    if a.rerank && !attention_rerank(s.db,query,safe,mut pool,a.threshold) { return "" }
+    apply_exclusions(mut pool,safe,query,a.threshold)
+    if !attention_usage(s.db,mut pool,a.threshold) { return "" }
+    if a.selection=="diverse" && !attention_groups(s.db,mut pool,safe) { return "" }
+    let picks=attention_hits(mut pool,a)
+    let filtered=attention_pairs(s.db,picks)
+    if filtered.is_empty() { return "" }
+    if !s.fence.is_empty() {
+        if trace_enabled() && !filtered.is_empty() {
+            attention_trace(s,pool,filtered,seeds,[t1-t0,t2-t1,t3-t2,t4-t3,SQLite.micros()-t4])
+        }
+        return filtered
+    }
     if mcp {
         let audit=if SQLite.tracing()!=0 { std.json.encode(safe) } else { "" }
-        return direct_render(s,picks,pool,audit,brief,limit,audience)
+        return direct_render(s,filtered,pool,audit,brief,limit,audience)
     }
-    if SQLite.tracing()!=0 { trace_rank(s.db,"model",std.json.encode(safe),picks,pool) }
-    let result=select_rows(s.db,r#"SELECT json_object('id',?1->0->0->>'id','score',?1->0->0->>'score','vectors',?1->>2,'semantic',json(CASE WHEN EXISTS(SELECT 1 FROM json_each(?1->1) WHERE value->>'id'=?1->0->0->>'id') THEN 'true' ELSE 'false' END))"#,"[$picks,$vector,$scanned]",true)
+    if SQLite.tracing()!=0 { trace_rank(s.db,"model",std.json.encode(safe),filtered,pool) }
+    let result=select_rows(s.db,r#"SELECT json_object('id',?1->0->0->>'id','score',?1->0->0->>'score','vectors',?1->>2,'semantic',json(CASE WHEN EXISTS(SELECT 1 FROM json_each(?1->1) WHERE value->>'id'=?1->0->0->>'id') THEN 'true' ELSE 'false' END))"#,"[$filtered,$vector,$scanned]",true)
     one_row(result)
 }
 
@@ -656,9 +681,12 @@ priv fn entity_phrase(text:str) -> str fails { std.Malformed } {
     folded.trim()
 }
 
-priv fn entity_pool(db:u64,query:str,cap:u64) -> str needs { SQLite } fails { std.Malformed } {
+priv fn entity_pool(db:u64,query:str,cap:u64,fence:str) -> str needs { SQLite } fails { std.Malformed } {
     if scalar(db,"SELECT EXISTS(SELECT 1 FROM memories WHERE entities_json!='[]')")==0 { return "[]" }
-    let source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.context_mode='standalone' AND m.scope_json='{}' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes') AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') "
+    let source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND ${privacy_source()} AND m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.context_mode='standalone' AND m.scope_json='{}' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes') AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') "
+    if !fence.is_empty() {
+        source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND $fence "
+    }
     let raw=select_rows(db,"SELECT json_quote(name) FROM (SELECT e.value name $source GROUP BY e.value ORDER BY count(*) DESC LIMIT 2000) WHERE length(trim(name))>=3 AND name GLOB '*[a-zA-Z]*' AND instr(name,'›')=0 ORDER BY length(name) DESC,lower(name),name","",false)
     let names=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "[]" }
     let padded=" ${entity_phrase(query)?} "
@@ -685,7 +713,7 @@ priv fn query_pool(s: RankSession, expanded: str, context: str) -> str needs { C
             let lex = bound_rows(s.lex,fts)
             let features = bound_rows(s.features,keys)
             if !lex.is_empty() && !features.is_empty() {
-                let anchored=entity_pool(s.db,expanded,s.cap)?
+                let anchored=entity_pool(s.db,expanded,s.cap,s.fence)?
                 if anchored.is_empty() { return "" }
                 if context.is_empty() { rows = bound_rows(s.prior,"[$lex,$features,{},$anchored]") }
                 else { rows = select_rows(s.db,prior_statement(true),"[$lex,$features,$context,$anchored]",true) }
@@ -709,8 +737,13 @@ priv fn score_query(s: RankSession, arg: str, limit: u64, budget: u64, threshold
             if scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")!=0 || !graph_boost(s,mut pool) { return "" }
         }
         apply_exclusions(mut pool,items,arg,threshold)
+        if !attention_usage(s.db,mut pool,threshold) || !attention_groups(s.db,mut pool,items) { return "" }
         if seeds { output=preload_hits(mut pool,limit,budget) }
         if output.is_empty() { output=select_hits(mut pool,limit,budget,monitor) }
+        if !output.is_empty() && !monitor {
+            output=attention_pairs(s.db,output)
+            if output.is_empty() { return "" }
+        }
         if SQLite.tracing()!=0 && !output.is_empty() {
             let hits=if monitor { select_rows(s.db,"SELECT json_object('id',value->>'id') FROM json_each(?1)",output,true) } else { output.clone() }
             trace_rank(s.db,"rank",rows,hits,pool)
@@ -829,4 +862,39 @@ fn rank_lines(path: str, hybrid: bool) needs { CueRegex, SQLite, std.os.Libc, st
         chunk.clear()
     }
     if frame.len() > 0 { std.os.exit(1) }
+}
+
+
+fn vector_signals(s:RankSession,q:Vec<f32>,fence:str,floor:f64,k:u64,mut scanned:u64) -> Option<Vec<Pick>> needs { SQLite } {
+    let sql="SELECT m.id,e.vector FROM memory_embeddings e JOIN memories m ON m.id=e.memory_id WHERE e.model_id='BAAI/bge-small-en-v1.5' AND e.dim=384 AND $fence ORDER BY m.id"
+    let stmt=prepare_read(s.db,sql)
+    if stmt==0 { return .None }
+    defer SQLite.finalize(stmt)
+    let v:Vec<f32>=Vec.filled(384,0.0)
+    let neighbors:Vec<SemanticHit> = []
+    while !q.is_empty() {
+        let rc=SQLite.step(stmt)
+        if rc==101 { break }
+        if rc!=100 { return .None }
+        let .Some(id)=row_text(stmt) else { return .None }
+        if SQLite.vector(stmt,mut v.view_of_mut())!=1 { continue }
+        let norm:f32=0.0
+        let dot:f32=0.0
+        for i in 0..384 { norm+=v[i]*v[i]; dot+=v[i]*q[i] }
+        if !norm.is_finite() || norm<=0.0 || !dot.is_finite() { continue }
+        scanned+=1
+        let sim=dot/norm.sqrt()
+        if sim.to_f64()>floor {
+            neighbors.push(SemanticHit {idx:0,id,sim})
+            if neighbors.len()>=2*k { trim_semantic(mut neighbors,k) }
+        }
+    }
+    trim_semantic(mut neighbors,k)
+    let signals:Vec<Pick> = []
+    for i in 0..neighbors.len() {
+        let score=semantic_evidence(neighbors[i].sim.to_f64(),floor)
+        if score<=0.0 { continue }
+        signals.push(Pick {id:neighbors[i].id.clone(),score,cost:i})
+    }
+    .Some(signals)
 }

@@ -2,7 +2,7 @@ namespace cortex
 
 // Distinct from FTS: keep duplicates for adjacent pairs, and path punctuation.
 priv fn alpha_word(t: str) -> bool {
-    for i in 0..t.len() { if t.byte(i) < 97 || t.byte(i) > 122 { return false } }
+    for ch in t.chars() { if !std.text.is_alphabetic(ch) { return false } }
     true
 }
 
@@ -13,10 +13,10 @@ priv fn segment(t: str, start: u64, end: u64) -> str {
 }
 
 priv fn light_stem(t: str) -> str {
-    if t.len() >= 5 && alpha_word(t) {
+    if scalar_count(t) >= 5 && alpha_word(t) {
         let endings: Vec<str> = ["ingly","edly","ation","ments","ment","ness","ing","ers","ies","ed","es","s"]
         for suffix in endings {
-            if t.len() >= suffix.len()+3 && t.ends_with(suffix) {
+            if scalar_count(t) >= suffix.len()+3 && t.ends_with(suffix) {
                 let base = segment(t,0,t.len()-suffix.len())
                 if suffix == "ies" { return "${base}y" }
                 return base
@@ -29,10 +29,8 @@ priv fn light_stem(t: str) -> str {
 fn feature_keys(query: str) -> str fails { std.Malformed } {
     let stop: Vec<str> = ["a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "did", "do", "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "is", "it", "me", "my", "of", "on", "or", "our", "so", "that", "the", "their", "them", "there", "they", "this", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your"]
     let buf = std.bytes.Bytes.new()
-    for i in 0..query.len() {
-        let c = query.byte(i)
-        if c >= 65 && c <= 90 { buf.push_byte(c+32) }
-        else if c >= 128 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 126 || c == 46 || c == 47 || c == 58 || c == 64 || c == 43 || c == 45 { buf.push_byte(c) }
+    for c in query.chars() {
+        if std.text.is_alphanumeric(c) || c == 95 || c == 126 || c == 46 || c == 47 || c == 58 || c == 64 || c == 43 || c == 45 { buf.push_scalar(c) }
         else { buf.push_byte(32) }
     }
     let folded = buf.to_str()?
@@ -40,22 +38,27 @@ fn feature_keys(query: str) -> str fails { std.Malformed } {
     let last = ""
     let count: u64 = 0
     for word in move folded.split(" ") {
-        if word.len() < 2 { continue }
+        if scalar_count(word) < 2 { continue }
         let a: u64 = 0
         let b = word.len()
         while a < b && word.byte(a) == 46 { a += 1 }
         while b > a && word.byte(b-1) == 46 { b -= 1 }
-        let t = segment(word,a,b)
+        let t = storage_text(segment(word,a,b),true)
         if t.is_empty() || stop.contains(t) { continue }
         let stem = light_stem(t)
         keys.push("tok:$t")
         if stem != t { keys.push("stem:$stem") }
         if !last.is_empty() { keys.push("pair:${last}:$stem") }
-        if t.len() >= 6 && alpha_word(t) {
+        if scalar_count(t) >= 6 && alpha_word(t) {
             let padded = "^${t}\x24"
             let tris: Vec<str> = []
-            for i in 0..t.len() {
-                let tri = segment(padded,i,i+3)
+            let offsets:Vec<u64>=[0]
+            let pos:u64=0
+            while pos<padded.len() && tris.len()<10 {
+                pos+=std.text.decode_char(padded,pos).len
+                offsets.push(pos)
+                if offsets.len()<4 { continue }
+                let tri = segment(padded,offsets[offsets.len()-4],pos)
                 if !tris.contains(tri) {
                     keys.push("tri:$tri")
                     tris.push(tri)
@@ -186,7 +189,8 @@ fn feature_statement(cap: u64) -> str {
     sql.push(r#"JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL "#)
     sql.push(r#"JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' "#)
     sql.push(r#"WHERE m.state IN ('active','cold') AND rm.eligibility='primary' "#)
-    sql.push(r#"ORDER BY s.score DESC,s.hits DESC,m.pinned DESC LIMIT "#)
+    // Keep the reference GROUP BY order for ties regardless of the visibility query plan.
+    sql.push(r#"ORDER BY s.score DESC,s.hits DESC,m.pinned DESC,s.memory_id LIMIT "#)
     sql.push("$cap")
     sql
 }

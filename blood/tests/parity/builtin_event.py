@@ -60,6 +60,36 @@ with tempfile.TemporaryDirectory() as tmp:
     secret='sk-'+'x'*32
     assert event('replace','user',text+' '+secret).stdout=='REFUSED\n'
     assert db.execute('select count from secret_refusals').fetchone()[0]==1
+    # Review a disposable copy. The operator can decide a native built-in
+    # proposal, but edited provenance or scope must never gain admission.
+    review_db = Path(tmp)/'review.db'
+    review = Store(review_db)
+    review_db.chmod(0o600)
+    db.backup(review._conn)
+    conn = review._conn
+    pid, original = conn.execute(
+        "SELECT proposal_id,candidate_json FROM memory_creation_proposals WHERE kind='preference'"
+    ).fetchone()
+    def decide(action, ok, proposal=pid):
+        args = (['--db',review_db,'review','approve',proposal] if action=='remember'
+                else ['--write-db',review_db,'review',proposal,action])
+        result = subprocess.run([ROOT/'cortex-bin',*args],
+                                env=env, capture_output=True, timeout=8)
+        assert result.returncode == (0 if ok else 2 if action=="remember" else 1), result.returncode
+    with conn:
+        conn.execute("UPDATE memory_creation_proposals SET candidate_json=json_set(candidate_json,'$.scope.channel','other') WHERE proposal_id=?", (pid,))
+    decide('remember', False)
+    assert conn.execute('SELECT count(*) FROM memories').fetchone()[0] == 0
+    with conn:
+        conn.execute("UPDATE memory_creation_proposals SET candidate_json=? WHERE proposal_id=?", (original,pid))
+    decide('remember', False, pid[:12])
+    decide('promote', False)
+    decide('remember', True)
+    assert tuple(conn.execute('SELECT kind,source_type,approval_state FROM memories').fetchone()) == (
+        'preference','builtin_memory','operator_approved')
+    decide('undo', True)
+    assert conn.execute('SELECT state FROM memories').fetchone()[0] == 'archived'
+    review.close()
     with db: db.execute("create trigger stop before update on memory_creation_proposals begin select raise(abort,'stop'); end")
     assert event('replace','user',text).returncode==1
     assert snapshot(db)==before and not any(secret.encode() in path.read_bytes() for path in Path(tmp).glob('native.db*'))

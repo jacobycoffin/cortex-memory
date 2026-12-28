@@ -88,17 +88,17 @@ No script entry implies a Python runtime bridge or identical command syntax.
 
 | Pinned file | Native coverage or gap |
 |---|---|
-| `bootstrap_block.py` | preamble.blood: global operator pins, project counts and existing constraints; not injected |
-| `bootstrap_gate.py` | bootstrap.blood: --paired-hits binary vectors up to 4096; no arbitrary float metrics, policy aggregation or activation |
-| `continuity.py` | continuity.blood: diagnostic only; no live audience attribution or injection (P-PROV-03) |
+| `bootstrap_block.py` | preamble.blood + hermes_profile.blood: opt-in approved pins and constraints. No project counts in host context |
+| `bootstrap_gate.py` | bootstrap.blood: --paired-hits and --paired-values bounded decimal vectors up to 4096. No policy replay, custom resampling or activation |
+| `continuity.py` | continuity.blood + hermes_host.blood: first-turn synthetic injection from audience-labeled access only. No legacy attribution or open commitment count |
 | `floor_context.py` | floor.blood: explicit channel floor projection only, not a permission check |
 | `hermes_config.py` | `adapter_config.py`: stdin-only `--adapter-preview [--fallback]` compares 25 known defaults and flat overrides; no general YAML, profile discovery, write or application |
-| `hermes_hooks.py` | provider.blood + mcp.blood: request/session lifecycle; no Python plugin API, live output hook, background worker, fleet or conversation mirroring |
-| `hermes_provider.py` | provider.blood + mcp.blood: request/session lifecycle; no Python plugin API, live output hook, background worker, fleet or conversation mirroring |
-| `hermes_receipts.py` | feedback.blood: bounded plain receipt feedback; no linked dashboard, grade hints or free-form positive grading |
+| `hermes_hooks.py` | provider.blood + mcp.blood + hermes_host.blood: synthetic session routing and separate warm worker. No live hook registration, fleet or full plugin API |
+| `hermes_provider.py` | provider.blood + mcp.blood + hermes_host.blood: synthetic session routing and separate warm worker. No live hook registration, fleet or full plugin API |
+| `hermes_receipts.py` | feedback.blood + hermes_receipts.blood: plain or simple HTTPS trace receipt, grade hint and next-turn feedback. No arbitrary URL query merging or dashboard verification |
 | `plugin_drift.py` | Gap: install/drift tooling; no live profile or installed plugin inspection |
-| `prompt_compiler.py` | prompt.blood: operator compile only |
-| `scripts/bootstrap_gate.py` | bootstrap.blood: --paired-hits binary vectors up to 4096; no arbitrary float metrics, policy aggregation or activation |
+| `prompt_compiler.py` | prompt.blood + hermes_profile.blood: bounded host profile and operator compile. No unrestricted working or commitment sections in the host |
+| `scripts/bootstrap_gate.py` | bootstrap.blood: --paired-hits and --paired-values bounded decimal vectors up to 4096. No policy replay, custom resampling or activation |
 | `scripts/check_live_drift.py` | Gap: install/drift tooling; no live profile or installed plugin inspection |
 | `scripts/plugin_drift.py` | Gap: install/drift tooling; no live profile or installed plugin inspection |
 | `scripts/verify_hermes_install.py` | Gap: install/drift tooling; no live profile or installed plugin inspection |

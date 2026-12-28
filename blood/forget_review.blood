@@ -1,0 +1,45 @@
+namespace cortex
+
+// Separate explicit operator commands from read-only impact diagnostics.
+// Bind every reviewed ID to its content hash and state, in addition to the
+// Python envelope. Never reinterpret a search as permission to tombstone.
+fn forget_review(db:u64,op:str,arg:str) -> str needs { SQLite,CueRegex } {
+    if arg.is_empty() || !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS forget_previews(
+        envelope TEXT PRIMARY KEY,query TEXT NOT NULL,ids_json TEXT NOT NULL,created_at TEXT NOT NULL,
+        applied_at TEXT,applied_ids_json TEXT);
+        CREATE TABLE IF NOT EXISTS blood_forget_targets(
+        envelope TEXT NOT NULL REFERENCES forget_previews(envelope) ON DELETE CASCADE,
+        memory_id TEXT NOT NULL,hash TEXT NOT NULL,prior TEXT NOT NULL,PRIMARY KEY(envelope,memory_id))"#) { return "" }
+    if op=="forget-apply" { return forget_apply(db,arg) }
+    let query="entity:$arg"
+    let ids=""
+    if op=="forget-period" {
+        query="range:$arg"
+        let bounds=one_row(period_impact(db,arg))
+        if bounds.is_empty() { return "" }
+        ids=select_rows(db,"SELECT json_quote(id) FROM memories m WHERE ${provider_fence()} AND coalesce(observed_at,created_at)>=(?1->>'start') AND coalesce(observed_at,created_at)<(?1->>'end') ORDER BY coalesce(observed_at,created_at),id LIMIT 500",bounds,true)
+    } else { ids=entity_matches(db,arg,true) }
+    if ids.is_empty() || !write_step(db,"CREATE TEMP TABLE preview AS SELECT ?1->0 ids,?1->>1 label,stamp FROM clock","[$ids,${std.json.encode(query)}]") { return "" }
+    let body=one_row(select_rows(db,r#"SELECT json_object('at',stamp,'ids',(SELECT json_group_array(value) FROM (SELECT value FROM json_each(ids) ORDER BY value)),'query',label) FROM preview"#,"",false))
+    if body.is_empty() || cue(body,r#"[^ -~]"#)!=0 { return "" }
+    let token=hex_digest(std.bytes.of_str(body),64)
+    if token.len()!=64 || !write_step(db,"INSERT INTO forget_previews(envelope,query,ids_json,created_at) SELECT ?1,label,ids,stamp FROM preview",token) ||
+        !write_step(db,"INSERT INTO blood_forget_targets SELECT ?1,m.id,m.content_hash,m.state FROM memories m,preview,json_each(ids) j WHERE m.id=j.value AND j.key<500",token) { return "" }
+    select_rows(db,"SELECT json_object('envelope',?1,'ids',json(ids),'created_at',stamp) FROM preview",token,true)
+}
+
+priv fn forget_apply(db:u64,arg:str) -> str needs { SQLite } {
+    if !ladder_guards(db) || !write_step(db,r#"CREATE TEMP TABLE request AS SELECT p.envelope,query,j.value uid,j.key pos FROM forget_previews p,clock,json_each(?1,'$.ids') j
+        WHERE p.envelope=(?1->>'envelope') AND applied_at IS NULL AND json_type(?1,'$.ids')='array'
+        AND julianday(stamp)-julianday(created_at) BETWEEN 0 AND 30.0/1440"#,arg) { return "" }
+    let count=scalar(db,"SELECT count(*) FROM request")
+    if count<=0 || count>500 { return "" }
+    let pick="INSERT INTO moves SELECT m.id,prior,'tombstoned','semantic forget (envelope '||substr(envelope,1,12)||')' FROM request JOIN blood_forget_targets t USING(envelope) JOIN memories m ON t.memory_id=m.id AND uid=m.id WHERE prior=m.state AND hash=m.content_hash AND NOT pinned AND NOT protected AND NOT stranded AND NOT dirty AND ${provider_fence()} ORDER BY pos"
+    if !exec_sql(db,pick) || scalar(db,"SELECT changes()")!=count || !life_apply(db) { return "" }
+    if !exec_sql(db,r#"UPDATE forget_previews SET applied_at=(SELECT stamp FROM clock),
+        applied_ids_json=(SELECT json_group_array(id) FROM moves ORDER BY rowid) WHERE envelope=(SELECT envelope FROM request LIMIT 1) AND applied_at IS NULL"#) || scalar(db,"SELECT changes()")!=1 { return "" }
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS prune_receipts(receipt_id TEXT PRIMARY KEY,kind TEXT NOT NULL,action TEXT NOT NULL,item_count INTEGER NOT NULL,ids_json TEXT NOT NULL,summary TEXT,created_at TEXT NOT NULL);
+        INSERT INTO prune_receipts SELECT lower(hex(randomblob(16))),'semantic_forget','tombstone',json_array_length(applied_ids_json),applied_ids_json,
+        'envelope '||substr(envelope,1,12)||' for '||substr(query,1,60),applied_at FROM forget_previews WHERE envelope=(SELECT envelope FROM request LIMIT 1)"#) { return "" }
+    select_rows(db,"SELECT json_object('forgotten',json_group_array(id)) FROM (SELECT id FROM moves ORDER BY rowid)","",false)
+}

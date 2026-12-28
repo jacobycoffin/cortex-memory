@@ -77,7 +77,7 @@ fn provenance_sql() -> str {
 fn timings_sql() -> str {
     let sql = ""
     sql.push(r#"WITH sample AS (SELECT prepare_ms,CASE WHEN json_valid(stage_ms_json) THEN stage_ms_json ELSE '{}' END j FROM recall_runs WHERE prepare_ms IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 512), "#)
-    sql.push(r#"real_runs AS (SELECT * FROM sample WHERE json_type(j,'$.cache_lookup') IS NULL AND prepare_ms>=0), "#)
+    sql.push(r#"real_runs AS (SELECT * FROM sample WHERE json_type(j,'$.cache_lookup') IS NULL AND prepare_ms BETWEEN 0 AND 1e300), "#)
     sql.push(r#"stages AS (SELECT value name,key pos FROM json_each('["fts","feature","context","neighborhood","scoring","graph","prospective_merge","embed_load","embed","semantic","entity","rerank","validity","stability","negative_cues","select","render"]')), "#)
     sql.push(r#"samples AS (SELECT 'prepare_ms' name,-1 pos,prepare_ms v FROM real_runs UNION ALL SELECT name,pos,e.value FROM real_runs,json_each(j) e JOIN stages ON e.key=stages.name WHERE e.type IN ('real','integer') AND e.value>=0 AND e.value<1e300), "#)
     sql.push(r#"ranks AS (SELECT *,row_number() OVER(PARTITION BY name ORDER BY v)-1 i,count(*) OVER(PARTITION BY name)-1 n FROM samples), "#)

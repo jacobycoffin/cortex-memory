@@ -48,11 +48,11 @@ fn base_fence() -> str { applicability(false) }
 // Dated callers must supply records already filtered by prior_statement(true).
 // Never relax current membership, record role or context requirements.
 fn applicability(dated:bool) -> str {
-    let sql = "m.record_role IN ('canonical','claim') AND m.context_mode='standalone' AND json(m.preconditions_json)='{}' AND json(m.applicable_systems_json)='[]' AND json(m.applicable_versions_json)='[]' "
+    let sql = "${privacy_source()} AND m.record_role IN ('canonical','claim') AND m.context_mode='standalone' AND json(m.preconditions_json)='{}' AND json(m.applicable_systems_json)='[]' AND json(m.applicable_versions_json)='[]' "
     if dated {
-        sql.push("AND ((m.valid_from IS NOT NULL AND m.valid_to IS NOT NULL) OR NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id)) ")
+        sql.push("AND ((m.valid_from IS NOT NULL AND m.valid_to IS NOT NULL) OR m.id NOT IN (SELECT supersedes_id FROM memories WHERE supersedes_id IS NOT NULL)) ")
     } else {
-        sql.push("AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now')) AND (m.valid_to IS NULL OR julianday(m.valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id) AND NOT EXISTS(SELECT 1 FROM memories newer WHERE newer.supersedes_id=m.id) ")
+        sql.push("AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now')) AND (m.valid_to IS NULL OR julianday(m.valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE relation='supersedes' AND dst_id=m.id) AND m.id NOT IN (SELECT supersedes_id FROM memories WHERE supersedes_id IS NOT NULL) ")
     }
     sql.push("AND EXISTS(SELECT 1 FROM memory_recall_memberships r JOIN memory_recall_sets s USING(recall_set_id) WHERE r.memory_id=m.id AND r.eligibility='primary' AND r.revoked_at IS NULL AND s.status='active')")
     sql
@@ -111,6 +111,11 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
     defer release_rank(s)
     let expanded = expand_terms(query)?
     if !exec_sql(s.db,if trial || logging { "BEGIN IMMEDIATE" } else { "BEGIN" }) { return "" }
+    if scalar(s.db,"SELECT ${privacy_open()}")!=1 { return "" }
+    if provider_paused(s.db) {
+        result.push(r#"[],"evidence":[],"shadow":[],"receipt":"","paused":true}"#)
+        return result
+    }
     if logging {
         if !access_schema(s.db) { return "" }
         if !p.resumed {
@@ -125,6 +130,7 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
             return result
         }
     }
+    let searching=SQLite.micros()
     let raw = rank_pool(s,expanded)?
     if raw.is_empty() { return "" }
     let eligible = select_rows(s.db,"SELECT j.value FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') WHERE ${provider_fence()} ORDER BY j.key",raw,true)
@@ -135,9 +141,12 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
         pool.push(c.clone())
     }
     let clean = std.json.encode(pool)
+    let scoring=SQLite.micros()
     let scored=score_candidates(pool,expanded,plan.threshold,plan.graph_depth>1)?
     apply_exclusions(mut scored,pool,query,plan.threshold)
+    let selecting=SQLite.micros()
     let rows=select_hits(mut scored,plan.limit,plan.token_budget,false)
+    let selected=SQLite.micros()
     let inputs=select_rows(s.db,"SELECT json_object('id',j.value->>'id','direct',s.value->>'direct') FROM json_each(?1->0) j JOIN json_each(?1->1) s ON j.value->>'id'=s.value->>'id' ORDER BY j.key","[$rows,${std.json.encode(score_explanations(scored))}]",true)
     if rows.is_empty() || inputs.is_empty() { return "" }
     let task = task_class(s.db,query)
@@ -154,8 +163,14 @@ fn provider_recall(mut p: Provider, query: str, receipts: bool, trial: bool) -> 
             if rows.is_empty() { return "" }
         }
     }
+    let rendering=SQLite.micros()
     let evidence = select_rows(s.db,"SELECT json_object('id',m.id,'content',m.content,'kind',m.kind) FROM json_each(?1) j JOIN memories m ON m.id=(j.value->>'id') ORDER BY j.key",rows,true)
     if logging && protected_class(query) == "technical" {
+        let now=SQLite.micros()
+        let stages=observed_stages(scoring-searching,selecting-scoring,selected-selecting,now-rendering)
+        let trace=observed_candidates(s.db,clean,scored,rows)
+        let packet="[$ctx,$rows,$trace,${plan.limit},${plan.token_budget},${now-searching},$stages,${std.json.encode(task)}]"
+        if trace.is_empty() || !provider_observation(s.db,packet) { return "" }
         let input = "[$ctx,${std.json.encode(query)},$rows]"
         let sql = "INSERT INTO access_log(memory_id,event,query,created_at,blood_channel,session_id) SELECT value->>'id','retrieved',?1->>1,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'),?1->0->>0,?1->0->>1 FROM json_each(?1->2)"
         if !write_step(s.db,sql,input) { return "" }
@@ -182,7 +197,8 @@ fn queue_prefetch(p: Provider, query: str) -> bool needs { SQLite, CueRegex, std
     if !valid || plan.temporal_mode != "current" { return false }
     let .Some(s) = prepare_rank(p.path,plan.limit) else { return false }
     defer release_rank(s)
-    if !exec_sql(s.db,"BEGIN") { return false }
+    if !exec_sql(s.db,"BEGIN") || scalar(s.db,"SELECT ${privacy_open()}")!=1 { return false }
+    if provider_paused(s.db) { return false }
     let rows = rank_pool(s,expand_terms(query)?)?
     exec_sql(s.db,"ROLLBACK") && !rows.is_empty()
 }

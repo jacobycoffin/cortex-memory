@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repository root with the pinned compiler, Python and Rust oracles.
+# Run from blood/ with the pinned compiler, Python and Rust oracles.
 set -eu
 : "${CORTEX_SRC:?pinned reference checkout}" "${TMPDIR:?private scratch}"
 model=${CORTEX_BLOOD_MODEL:?local BGE model}
@@ -29,10 +29,10 @@ python3 -B docs/parity/verify_coverage.py "$CORTEX_SRC"
 passed=0
 failed=0
 for t in test_*.py verify.py tokenizer_diff.py integration.py tests/parity/*.py; do
-    opts=()
+    opts=("$t")
     case "$t" in
         tests/parity/viewer.py) opts+=(--browser) ;;
-        tests/parity/bge.py|tests/parity/lab.py|tests/parity/model_rank.py|integration.py) export CORTEX_BLOOD_MODEL="$model" CORTEX_ORT_LIB="$ort" ;;
+        tests/parity/approval_embedding.py|tests/parity/attention.py|tests/parity/bge.py|tests/parity/lab.py|tests/parity/model_rank.py|integration.py) export CORTEX_BLOOD_MODEL="$model" CORTEX_ORT_LIB="$ort" ;;
         tokenizer_diff.py) export CORTEX_BLOOD_TOKENIZER="$model/tokenizer.json" ;;
     esac
     runner=(python3 -B)
@@ -40,7 +40,7 @@ for t in test_*.py verify.py tokenizer_diff.py integration.py tests/parity/*.py;
         console.py|dashboard_cli.py|decisions.py|cli_remember.py|lifecycle.py|lookup_cli.py|review_cli.py|proposal_cli.py|pruning_cli.py|mechanics.py|vault_flags.py|history_rank.py|password_reset.py|sleep_cycle.py)
             runner+=(docs/parity/cli_evidence.py "$logs") ;;
     esac
-    if "${runner[@]}" "$t" "${opts[@]}" >"$logs/${t##*/}.log" 2>&1; then
+    if "${runner[@]}" "${opts[@]}" >"$logs/${t##*/}.log" 2>&1; then
         passed=$((passed+1))
         printf 'pass %s\n' "$t"
     else

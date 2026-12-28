@@ -23,6 +23,15 @@ def _installer_copy_list() -> set[str]:
 
 
 class InstallManifestTests(unittest.TestCase):
+    def test_dashboard_pages_ship_in_both_installers(self) -> None:
+        pages = {"dashboard.html", "phone.html", "pulse.html"}
+        self.assertFalse(pages - _installer_copy_list())
+        manifest = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        package_data = manifest.split("[tool.setuptools.package-data]", 1)[1].split("\n[", 1)[0]
+        for page in pages:
+            self.assertIn(f'"{page}"', package_data)
+            self.assertTrue((ROOT / page).is_file())
+
     def test_installer_ships_every_top_level_module(self) -> None:
         shipped = _installer_copy_list()
         modules = {path.name for path in ROOT.glob("*.py")}

@@ -125,8 +125,7 @@ fn serve_mcp(mut p: Provider) needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.
         for i in 0..chunk.len() {
             let c = chunk.byte(i)
             if c == 10 {
-                let result = rpc_session(mut p,frame.to_str()?,writes,.None)
-                if !result.is_empty() { std.sys.Stdio.write_out("$result\n")? }
+                mcp_frame(mut p,frame.to_str()?,writes)?
                 frame.clear()
             } else {
                 if frame.len() >= 1048576 { return }
@@ -135,6 +134,7 @@ fn serve_mcp(mut p: Provider) needs { SQLite, CueRegex, Ort, std.sys.Fs, std.os.
         }
         chunk.clear()
     }
+    if p.name=="direct" && frame.len()>0 { mcp_frame(mut p,frame.to_str()?,writes)? }
 }
 
 // Direct operator projection. Split JSON constructors below SQLite's 127-argument

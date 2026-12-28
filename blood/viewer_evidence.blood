@@ -1,0 +1,24 @@
+namespace cortex
+
+// Trace inspection never invokes retrieval or counts an access. Keep task
+// prompts, rejected peer IDs and raw scoring context out of the response.
+fn viewer_why(path:str,id:str) -> str needs { SQLite,std.os.Libc } {
+    let db=surface_open(path,false)
+    if db==0 { return http_status("503 Unavailable") }
+    defer SQLite.close(db)
+    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return http_status("503 Unavailable") }
+    if select_rows(db,"SELECT 1 FROM memories WHERE id=?1",id,true)!="[1]" { return http_status("404 Not Found") }
+    let sql=r#"WITH recent AS MATERIALIZED (SELECT task_id,candidate_memories_json pool,selected_memory_ids_json selected
+        FROM memory_traces ORDER BY created_at DESC,rowid DESC LIMIT 20),
+        considered AS (SELECT task_id,(coalesce(j.value->>'selected',0) OR EXISTS(SELECT 1 FROM json_each(selected) WHERE value=?1)) chosen,
+        coalesce(nullif(j.value->>'reason',''),'reason not recorded') reason
+        FROM recent JOIN json_each(pool) j WHERE j.value->>'memory_id'=?1),
+        totals AS (SELECT count(DISTINCT task_id) turns,count(*) FILTER(WHERE chosen) n,count(*) FILTER(WHERE NOT chosen) dropped FROM considered)
+        SELECT json_object('memory_id',?1,'turns',turns,'selected',n,'rejected',
+        (SELECT json_group_object(reason,num) FROM (SELECT reason,count(*) num FROM considered WHERE NOT chosen GROUP BY reason)),
+        'sentence',iif(turns=0,'this memory does not appear in any recorded trace',
+        printf('considered in %d recorded turn(s): selected %d, rejected %d',turns,n,dropped))) FROM totals"#
+    let result=one_row(select_rows(db,sql,id,true))
+    if result.is_empty() { return http_status("503 Unavailable") }
+    http_reply("200 OK","application/json",result)
+}

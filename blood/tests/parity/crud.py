@@ -2,6 +2,7 @@
 from reader import isolate, read, Path, tempfile
 from refusal import invoke
 import sqlite3
+import os
 
 
 def compare(c, n, ids):
@@ -63,6 +64,11 @@ def exercise(tmp):
         event('remember-project',a,'The orchid station uses a copper umbrella.')
         event('remember-project',b,'The violet greenhouse uses a silver lantern.')
         event('remember-project',project+':copy','The ORCHID station uses a copper umbrella.')
+        os.environ.pop("CORTEX_BLOOD_PROJECT",None)
+        assert invoke('--write-db',db,'link',a,b,code=1)==''
+        os.environ["CORTEX_BLOOD_PROJECT"]="unrelated"
+        assert invoke('--write-db',db,'archive',a,'manual',code=1)==''
+        os.environ["CORTEX_BLOOD_PROJECT"]=project
         event('link',a,b)
         event('link',b,a)
         event('correct',a,'The orchid station now uses a blue umbrella.')
@@ -70,6 +76,7 @@ def exercise(tmp):
         event('archive',a,'manual')
         event('restore',a,'manual')
         event('correct',a,'The orchid station now uses a gold umbrella.')
+    os.environ.pop("CORTEX_BLOOD_PROJECT")
     event('remember',"user's id",'The lake station runs a portable sqlite database server.')
     for op,key,value in [('link','Amber:a','Blue:a'),('link','Blue:b','Blue:b'),
                          ('archive','absent','manual'),('correct','absent','Missing record.'),

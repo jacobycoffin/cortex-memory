@@ -1,0 +1,71 @@
+namespace cortex
+
+// Build inside the operator read transaction. Preserve whole event order for
+// last wording, and last timestamp per distinct target for the tie break.
+@derive(std.Json)
+struct UsedObservation { query:str, mid:str, stamp:str, normalized:str }
+
+// Keep the builder's lower() key on the supported folding subset. storage_text
+// supplies whitespace cleanup; expanding casefolds that differ from lower()
+// (sharp s, ligatures) stay as in Python rather than over-grouping.
+priv fn cohort_key(query:str) -> str {
+    let spaced=storage_text(query,false)
+    let out=std.bytes.Bytes.new()
+    for ch in spaced.chars() {
+        let cp:u32=ch
+        if cp==223 || cp==7838 { out.push_scalar(223) }
+        else if cp==304 { out.push_scalar(105); out.push_scalar(775) }
+        else if cp>=64256 && cp<=64262 { out.push_scalar(cp) }
+        else if cp==962 { out.push_scalar(cp) }
+        else { out.push_scalar(std.text.fold_char(ch)) }
+    }
+    out.to_str() ?? ""
+}
+
+fn used_jsonl(db:u64) -> str needs { SQLite,CueRegex } {
+    let raw=select_rows(db,r#"SELECT json_object('query',a.query,'mid',a.memory_id,'stamp',a.created_at,'normalized','')
+        FROM access_log a JOIN memories m ON m.id=a.memory_id
+        WHERE a.event='used' AND length(trim(a.query))>=12 AND m.state='active'
+        AND length(trim(m.content))>0 ORDER BY a.created_at,a.id LIMIT 16385"#,"",false)
+    let events=try { std.json.decode<Vec<UsedObservation>>(raw)? } catch { std.json.Bad { .. } => return "" }
+    if events.len()>16384 { return "" }
+    let eligible:Vec<UsedObservation>=[]
+    for event in events {
+        for i in 0..event.query.len() { if event.query.byte(i)==0 { return "" } }
+        let q=cohort_key(event.query)
+        let alpha=false
+        let chars=0u64
+        for ch in q.chars() {
+            chars+=1
+            if std.text.is_alphabetic(ch) { alpha=true }
+        }
+        if !alpha || chars<12 || chars>400 || q.contains("task-outcome:") || q.contains("tool_result") || q.contains("\"role\"") || q.contains("<tool") { continue }
+        if credential(event.query) || event.query.len()>8192 { return "" }
+        eligible.push(UsedObservation {query:event.query.trim(),mid:event.mid.clone(),stamp:event.stamp.clone(),normalized:q})
+    }
+    let sql=r#"WITH obs AS (SELECT key idx,value->>'normalized' norm,value->>'query' wording,
+        value->>'mid' mid,value->>'stamp' stamp FROM json_each(?1)),
+        grouped AS (SELECT norm,count(*) strength,max(idx) last FROM obs GROUP BY norm ORDER BY strength DESC,norm LIMIT 240),
+        targets AS (SELECT norm,mid,max(stamp) stamp FROM obs GROUP BY norm,mid),
+        ranked AS (SELECT norm,mid,row_number() OVER(PARTITION BY norm ORDER BY stamp DESC,mid DESC) pos FROM targets),
+        chosen AS (SELECT norm,json_group_array(mid) ids FROM (SELECT norm,mid FROM ranked WHERE pos<=4 ORDER BY norm,pos) GROUP BY norm)
+        SELECT json_object('schema_version',1,'case_id',printf('used-%d',row_number() OVER(ORDER BY g.norm)),
+          'query',o.wording,'relevant_memory_ids',json(c.ids)) FROM grouped g JOIN obs o ON g.last=o.idx
+          JOIN chosen c ON c.norm=g.norm ORDER BY g.norm"#
+    let rows=select_rows(db,sql,std.json.encode(eligible),true)
+    if rows.is_empty() || rows=="[]" { return "" }
+    one_row(select_rows(db,"SELECT group_concat(value,char(10))||char(10) FROM json_each(?1)",rows,true))
+}
+
+fn freeze_used(path:str,min_cases:u64) -> str needs { SQLite,CueRegex,std.os.Libc } fails { std.os.Errno } {
+    if min_cases<1 || min_cases>240 || !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() { return "" }
+    let .Some(s)=prepare_rank(path,6) else { return "" }
+    defer release_rank(s)
+    if !exec_sql(s.db,"BEGIN") { return "" }
+    let data=used_jsonl(s.db)
+    if data.is_empty() { return "" }
+    let n=data.trim().split("\n").len()
+    let pin=hex_digest(std.bytes.of_str(data),64)
+    if n<min_cases || pin.len()!=64 { return "" }
+    "{\"labels_sha256\":\"$pin\",\"case_count\":$n,\"min_cases\":$min_cases}"
+}

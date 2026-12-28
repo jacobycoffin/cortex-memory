@@ -1,5 +1,7 @@
 # Cortex development roadmap
 
+See [Cortex as a personal memory application](PRODUCT_DIRECTION.md) for the Blood conversion target, headless and native Mac workflows, memory types and cross-client acceptance tests.
+
 Cortex evolves through measured, reversible changes. An item is not complete because code exists; it is complete only when its intended metric improves without an unacceptable regression in accuracy, latency, privacy, or recoverability.
 
 The stable `main` branch remains the latest released preview. Active development happens on `testing` and reaches `main` only after the relevant acceptance gates pass.
