@@ -966,6 +966,24 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
         if path == 'negative_cues.py':
             native, diff, remaining = done_row(('negative_cues.blood','ranking.blood'),('tests/parity/negative_cues.py',),
                 'ASCII phrase and term exclusions; Unicode boundaries and nested punctuation unverified.')
+        if path == 'scripts/build_frozen_evalset.py':
+            native, diff, remaining = done_row(('used_cohort.blood','frozen_replay.blood','main.blood'), ('tests/parity/frozen_replay.py',),
+                'Native used-event selection and digest replay, checked against synthetic builder output. ASCII normalization and ordinal keys only, no private file persistence.')
+        if path in ('scripts/evaluate_real_history.py', 'scripts/frozen_evalset.py'):
+            native, diff, remaining = done_row(native + ('frozen_replay.blood','main.blood'),
+                diff + ('tests/parity/frozen_replay.py',),
+                'Multi-label JSONL, retirement, context, fixed aggregate and baseline comparisons on edge-free fixtures. Restricted adaptive plans, no private history, group outputs or persistent baseline writes.')
+        if path in ('label_independence.py', 'scripts/label_independence.py'):
+            native, diff, remaining = done_row(('label_agreement.blood','usefulness.blood','main.blood'),
+                ('tests/parity/label_agreement.py',),
+                'Aggregate independent coverage and Jaccard for one or two named sets. No blind order, adversarial slice, filesystem discovery or per-case exports.')
+        if path == 'scripts/ablate_adaptive.py':
+            native, diff, remaining = done_row(native + ('frozen_replay.blood','usefulness.blood'),
+                diff + ('tests/parity/frozen_replay.py','tests/parity/usefulness.py'),
+                'Fixed, adaptive and two lexical ablations on a synthetic subset, plus repeated CLI and MCP sessions. No retraining, live outcome evidence or Sleep apply.')
+        if path in ('scripts/benchmark.py','scripts/benchmark_compare.py'):
+            native, diff, remaining = done_row(native, diff + ('tests/parity/evaluation_evidence.py','tests/parity/rank_bench.py'),
+                remaining + ' Separate matched 48-document rank diagnostic measures process peak RSS, first response and warm tails, not full dashboard scales.')
         for evidence in (*native, *diff):
             if not (ROOT / evidence).is_file():
                 fail(f"{path}: evidence path missing: {evidence}")

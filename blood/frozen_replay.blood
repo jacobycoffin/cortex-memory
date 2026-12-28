@@ -1,0 +1,151 @@
+namespace cortex
+
+// Operator replay only. Metadata travels separately so the digest covers
+// every original JSONL byte, including comments and line endings.
+@derive(std.Json)
+struct ReplaySpec { labels_sha256:str, case_count:u64, min_cases:u64, top_k:u64, token_budget:u64, policy:str }
+@derive(std.Json)
+struct ReplayLabel { case_id:str, query:str, relevant_memory_ids:Vec<str>, retired:u64 }
+@derive(std.Json)
+struct ReplayObservation { hits:u64, targets:u64, first:u64, returned:u64, tokens:u64, micros:u64 }
+
+priv fn replay_label(db:u64,line:str) -> str needs { SQLite } {
+    let sql=r#"WITH ids AS (SELECT DISTINCT value id FROM json_each(?1,'$.relevant_memory_ids'))
+        SELECT json_object('case_id',trim(?1->>'case_id'),'query',trim(?1->>'query'),
+          'relevant_memory_ids',json((SELECT json_group_array(id) FROM ids)),
+          'retired',EXISTS(SELECT 1 FROM ids LEFT JOIN memories m ON m.id=ids.id WHERE m.state IS NOT 'active'))
+        WHERE json_valid(?1) AND json_type(?1)='object'
+          AND (json_type(?1,'$.schema_version') IS NULL OR (json_type(?1,'$.schema_version')='integer' AND ?1->>'schema_version'=1))
+          AND json_type(?1,'$.case_id')='text' AND json_type(?1,'$.query')='text'
+          AND (coalesce(json_type(?1,'$.group'),'null')='null' OR (json_type(?1,'$.group')='text' AND trim(?1->>'group')!=''))
+          AND json_type(?1,'$.relevant_memory_ids')='array' AND json_array_length(?1,'$.relevant_memory_ids') BETWEEN 1 AND 256
+          AND NOT EXISTS(SELECT 1 FROM json_each(?1,'$.relevant_memory_ids') WHERE type!='text' OR trim(value)='')
+          AND NOT EXISTS(SELECT 1 FROM json_each(?1) GROUP BY key HAVING count(*)>1)"#
+    one_row(select_rows(db,sql,line,true))
+}
+
+priv fn replay_spec(raw:str) -> str needs { SQLite } {
+    let handle:Vec<u64>=[0]
+    let name=terminated(":memory:")
+    let rc=SQLite.open(name.view_of(),mut handle.view_of_mut(),6,0)
+    let db=handle[0]
+    if db==0 { return "" }
+    defer SQLite.close(db)
+    if rc!=0 { return "" }
+    let sql=r#"SELECT json_object('labels_sha256',?1->>'labels_sha256','case_count',?1->>'case_count',
+        'min_cases',coalesce(?1->>'min_cases',200),'top_k',coalesce(?1->>'top_k',6),
+        'token_budget',coalesce(?1->>'token_budget',700),'policy',coalesce(?1->>'policy','fixed'))
+        WHERE json_valid(?1) AND json_type(?1)='object'
+        AND NOT EXISTS(SELECT 1 FROM json_tree(?1) WHERE key IS NOT NULL GROUP BY parent,key HAVING count(*)>1)
+        AND NOT EXISTS(SELECT 1 FROM json_each(?1) WHERE key NOT IN ('labels_sha256','case_count','min_cases','top_k','token_budget','policy','baseline')
+          OR (key IN ('case_count','min_cases','top_k','token_budget') AND type!='integer'))
+        AND coalesce(json_type(?1,'$.policy'),'text')='text' AND coalesce(?1->>'policy','fixed') IN ('fixed','adaptive','no_graph','no_expansion')
+        AND coalesce(?1->>'min_cases',200) BETWEEN 1 AND (?1->>'case_count') AND ?1->>'case_count'<=4096
+        AND coalesce(?1->>'top_k',6) BETWEEN 1 AND 50 AND coalesce(?1->>'token_budget',700) BETWEEN 1 AND 1000000
+        AND (json_type(?1,'$.baseline') IS NULL OR (
+          ?1->'baseline'->>'labels_sha256'=?1->>'labels_sha256'
+          AND ?1->'baseline'->>'policy'=coalesce(?1->>'policy','fixed')
+          AND ?1->'baseline'->>'top_k'=coalesce(?1->>'top_k',6)
+          AND ?1->'baseline'->>'token_budget'=coalesce(?1->>'token_budget',700)
+          AND (SELECT count(*) FROM json_each(?1,'$.baseline.metrics') WHERE key IN ('mrr','hit_at_k','mean_recall_at_k','zero_result_rate')
+             AND type IN ('integer','real') AND value BETWEEN 0 AND 1)=4))"#
+    one_row(select_rows(db,sql,raw,true))
+}
+
+// Interpolate at (n-1)*p, matching benchmarks/core.py.
+priv fn replay_distribution(mut values:Vec<u64>,scale:f64) -> str {
+    values.sort_by { a,b => a.cmp(b) }
+    let result:Vec<f64>=[]
+    let points:Vec<u64>=[0,50,95,99,100]
+    for p in points {
+        let pos=(values.len()-1)*p
+        let low=values[pos/100]
+        let high=values[(pos+99)/100]
+        result.push((low.to_f64()+(high-low).to_f64()*(pos%100).to_f64()/100.0)/scale)
+    }
+    "{\"minimum_ms\":${result[0]},\"p50_ms\":${result[1]},\"p95_ms\":${result[2]},\"p99_ms\":${result[3]},\"maximum_ms\":${result[4]}}"
+}
+
+priv fn replay_summary(db:u64,rows:Vec<ReplayObservation>,raw:str,n:u64) -> str needs { SQLite } {
+    let times:Vec<u64>=[]
+    let tokens:Vec<u64>=[]
+    for row in rows { times.push(row.micros); tokens.push(row.tokens) }
+    let latency=replay_distribution(mut times,1000.0)
+    let context=replay_distribution(mut tokens,1.0)
+    let sql=r#"WITH obs AS (SELECT value->>'first' pos,value->>'returned' k,value->>'hits' hits,value->>'targets' targets FROM json_each(?1->0)),
+        metrics AS (SELECT count(*) cases,round(avg(hits>0),6) hit,round(avg(round(1.0*hits/targets,6)),6) recall,
+          round(avg(coalesce(round(1.0*hits/k,6),0)),6) prec,round(avg(coalesce(1.0/pos,0)),6) mrr,
+          round(avg(k=0),6) zero,?1->1->'baseline'->'metrics' base FROM obs)
+        SELECT json_object('cases_pinned',?1->>2,'cases_retired',(?1->>2)-cases,'summary',
+          json_object('cases',cases,'hit_at_k',hit,'mean_recall_at_k',recall,'mean_precision_at_k',prec,'mrr',mrr,
+          'zero_result_rate',zero,'retrieval_latency_ms',json(?1->3),'approximate_context_tokens',json(?1->4)),
+          'gate',CASE WHEN base IS NULL THEN 'missing_baseline'
+            WHEN (base->>'hit_at_k')-hit>0.01 OR (base->>'mean_recall_at_k')-recall>0.01
+              OR (base->>'mrr')-mrr>0.02 OR zero-(base->>'zero_result_rate')>0.01 THEN 'regression' ELSE 'pass' END)
+        FROM metrics"#
+    one_row(select_rows(db,sql,"[${std.json.encode(rows)},$raw,$n,$latency,$context]",true))
+}
+
+fn frozen_replay(path:str,raw:str,input:str,used:bool) -> str needs { SQLite,CueRegex,std.os.Libc } fails { std.Malformed,std.os.Errno } {
+    if !path.starts_with("/") || !safe_field(path) || private_size(path)?.is_none() || raw.len()>8192 { return "" }
+    let cfg=try { std.json.decode<ReplaySpec>(replay_spec(raw))? } catch { std.json.Bad { .. } => return "" }
+    let .Some(s)=prepare_rank(path,cfg.top_k) else { return "" }
+    defer release_rank(s)
+    if !exec_sql(s.db,"BEGIN") || scalar(s.db,"SELECT EXISTS(SELECT 1 FROM edges)")!=0 { return "" }
+    let data=if used { used_jsonl(s.db) } else { input.clone() }
+    if cfg.labels_sha256!=hex_digest(std.bytes.of_str(data),64) || cfg.labels_sha256.len()!=64 { return "" }
+    let seen:Map<str,bool>=Map.new()
+    let count=0u64
+    let labels:Vec<ReplayLabel>=[]
+    for line in data.split("\n") {
+        if line.trim().is_empty() || line.trim().starts_with("#") { continue }
+        count+=1
+        if count>cfg.case_count || line.len()>65536 { return "" }
+        let label=try { std.json.decode<ReplayLabel>(replay_label(s.db,line))? } catch { std.json.Bad { .. } => return "" }
+        if label.case_id.trim().is_empty() || seen.contains(label.case_id) || label.query.trim().is_empty() || label.query.len()>8192 || credential(label.query) { return "" }
+        seen.insert(label.case_id.clone(),true)
+        if label.retired==0 { labels.push(label.clone()) }
+    }
+    if count!=cfg.case_count || labels.len()<cfg.min_cases { return "" }
+    let rows:Vec<ReplayObservation>=[]
+    for label in labels {
+        let limit=cfg.top_k
+        let budget=cfg.token_budget
+        let graph=cfg.policy!="no_graph"
+        let threshold=0.16
+        if cfg.policy=="adaptive" {
+            let .Some(plan)=recall_plan(label.query) else { return "" }
+            if plan.temporal_mode!="current" || plan.graph_depth>1 { return "" }
+            limit=std.num.min(limit,plan.limit)
+            budget=std.num.min(budget,plan.token_budget)
+            graph=plan.graph_depth>0
+            threshold=plan.threshold
+        }
+        let start=SQLite.micros()
+        let output="[]"
+        if limit>0 {
+            let query=if cfg.policy=="no_expansion" { label.query.clone() } else { expand_terms(label.query)? }
+            let candidates=rank_pool(s,query)?
+            let items=try { std.json.decode<Vec<Candidate>>(candidates)? } catch { std.json.Bad { .. } => return "" }
+            let pool=score_candidates(items,query,threshold,false)?
+            if graph && !graph_boost(s,mut pool) { return "" }
+            apply_exclusions(mut pool,items,label.query,threshold)
+            output=preload_hits(mut pool,limit,budget)
+            if output.is_empty() { output=select_hits(mut pool,limit,budget,false) }
+        }
+        let elapsed=SQLite.micros()-start
+        let picks=try { std.json.decode<Vec<Pick>>(output)? } catch { std.json.Bad { .. } => return "" }
+        let hits=0u64
+        let first=0u64
+        for i in 0..picks.len() {
+            if label.relevant_memory_ids.contains(picks[i].id) {
+                hits+=1
+                if first==0 { first=i+1 }
+            }
+        }
+        let size=one_row(select_rows(s.db,"SELECT (coalesce(sum(length(m.content)),0)+max(0,count(*)-1)+3)/4 FROM json_each(?1) j JOIN memories m ON m.id=j.value->>'id' HAVING count(*)=json_array_length(?1)",output,true))
+        let tokens=try { std.json.decode<u64>(size)? } catch { std.json.Bad { .. } => return "" }
+        rows.push(ReplayObservation {hits,first,returned:picks.len(),targets:label.relevant_memory_ids.len(),tokens,micros:elapsed})
+    }
+    replay_summary(s.db,rows,raw,count)
+}
