@@ -11,6 +11,7 @@ Only pass synthetic data in process arguments during evaluation.
 
 After `--sync DB` use these operations.
 
+- `own DEVICE` returns only eligible device-specific rows. `visible DEVICE` includes eligible global rows too. `device-split ''` counts up to 5,000 nonarchived rows by device. Shared in this diagnostic means no device constraint. Other authorization checks still apply. Ambiguous or invalid device scopes count as unknown.
 - `scoped '{"device":"dock","channel":"team","namespaces":["work"]}' [ROOT_ID]` intersects every scope component. Supply empty fields to omit a grant. Unknown, duplicate or ambiguous dimensions are withheld. One namespace key (namespace, namespaces or domain) can name a string or up to eight names. Match is case-insensitive and any listed name qualifies. Device aliases follow the existing ASCII normalization. The optional root returns only visible graph neighbors. Both ends come from the same bounded 200-row snapshot. Python stringifies lists on some writer paths, so a list-shaped string is never interpreted as an array.
 - `bridges '["home","other"]' QUERY` opts into a single authorized project pair per call. Only project-only rows in the named foreign project qualify. At most two bridges from 400 recent eligible rows, with at least three common terms and 60% shorter-set coverage. No implicit provider injection.
 - `session-report ''` summarizes distinct nonblank sessions by unordered pair and up to 50 single-session examples. `sessions LEFT RIGHT` checks a single pair. Neither operation grants graph access or creates edges.
@@ -24,7 +25,7 @@ Both ends explicitly run `--sync DB fleet-enable TENANT`. Use lower-case technic
 3. `--sync RECIPIENT fleet-search SOURCE QUERY` checks current grants and exact record revisions against the read-only source. Returns layer and origin labels. No cache. The merge uses at most 200 recent candidates per store, simple token containment, 0.85 shared weight, six slots, three shared slots and 1,000 estimated tokens. Identical normalized local content wins. Archive, delete, correction, scope restriction or recall-set revocation suppresses a shared result on the next read. The source must be accessible on each call.
 4. `--sync SOURCE fleet-audit TENANT` shows up to 200 grant receipts without bodies. `fleet-revoke DIGEST` withdraws one. Re-sharing needs a fresh preview and approval. `fleet-disable TENANT` retires a generation. Re-enrollment cannot resurrect old grants. Physical deletion cascades the source grant rows.
 
-For a separate reviewed file transfer, keep the existing `export-v2`, `review-v2`, `accept-v2` flow. `--sync RECEIVER revoke-v2 LOCAL_ID ORIGINAL_SHA256` archives a received copy. `restore-v2` with the same arguments checks the original scope, content, acceptance and revocation history. The receipt remains consumed. This explicit receiver action cannot recall exported files remotely. Legacy v1 files never authorize import.
+For a separate reviewed file transfer, use `--sync SOURCE export-v2 FILE '["origin","channel","ID"]'` for global records or `export-channel-v2` with the same arguments for a record already restricted to exactly that channel. A channel-only export rejects a missing, different, duplicate or composite scope. Both refuse active holds. The trusted operator must establish the same audience across profiles before authorizing a transfer. On the destination, run `review-v2 FILE SHA256`, inspect the returned record, then use `accept-v2 FILE TOKEN` to approve it. `--sync RECEIVER revoke-v2 LOCAL_ID ORIGINAL_SHA256` archives a received copy. `restore-v2` with the same arguments checks the original scope, content, acceptance and revocation history. The receipt remains consumed. This explicit receiver action cannot recall exported files remotely. Legacy v1 files never authorize import.
 
 ## Offline queue
 
@@ -72,9 +73,9 @@ Keep these operations outside model-facing tools. A caller with raw file access 
 
 Blood 0.0.19 check and release build passed on macOS. All five focused scripts
 above passed during this implementation, including the 48 paired merge selections.
-The final build reran tenant_sync, offline, federation and layer_merge after
-profile binding and stricter input checks. review_share passed before that
-last hardening pass. The expanded tenant test simulates target commit followed
+All five scripts passed again on the final release binary after profile binding,
+device-only reads, inventory and channel-preserving export. The export test
+also checks active and released legal holds. The expanded tenant test simulates target commit followed
 by queue acknowledgement failure, a profile replaced at the same path,
 two independently enrolled recipients with the same tenant name, revoked
 membership, a suppressed grant insert and re-approval after explicit withdrawal.

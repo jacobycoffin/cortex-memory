@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as tmp:
     uid = sender.add_memory(text, approval_state='operator_approved',source_type='benchmark',
                             source_category='TOOL_VERIFIED',storage_policy='explicit')[0]
     def call(op,arg,fail=False):
-        db = src if op=='export-v2' else dst
+        db = src if op in ('export-v2','export-channel-v2') else dst
         before = c.execute('pragma data_version').fetchone()[0]
         p = subprocess.run([ROOT/'cortex-bin','--sync',db,op,path,arg],env={'HOME':tmp,'PATH':''},
                            text=True,capture_output=True,timeout=8)
@@ -32,7 +32,32 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not path.exists()
     sender._conn.execute("update memories set scope_json='{}'")
     sender._conn.commit()
+    def channel_export(channel,fail=False):
+        return call('export-channel-v2',json.dumps(['dock',channel,uid]),fail)
+    channel_export('amber',True)
+    for scope in ('{"channel":"blue"}','{"channel":"amber","device":"dock"}',
+                  '{"channel":"amber","channel":"blue"}'):
+        sender._conn.execute("update memories set scope_json=?",(scope,))
+        sender._conn.commit()
+        channel_export('amber',True)
+        assert not path.exists()
+    sender._conn.execute("update memories set scope_json=json_object('channel','amber')")
+    sender._conn.commit()
+    channel_export('blue',True)
+    sender._conn.execute('CREATE TABLE legal_holds(memory_id TEXT,released_at TEXT)')
+    sender._conn.execute('INSERT INTO legal_holds VALUES(?,NULL)',(uid,))
+    sender._conn.commit()
+    channel_export('amber',True)
+    assert not path.exists()
+    sender._conn.execute("UPDATE legal_holds SET released_at=datetime('now')")
+    sender._conn.commit()
+    bound=channel_export('amber')['sha256']
+    assert json.loads(path.read_text())['audience']=='amber'
+    path.unlink()
+    sender._conn.execute("update memories set scope_json='{}'")
+    sender._conn.commit()
     digest=export()['sha256']
+    assert bound==digest
     original=path.read_bytes()
     assert hashlib.sha256(original).hexdigest()==digest and path.stat().st_mode&0o077==0
     call('accept-v2',digest,True)

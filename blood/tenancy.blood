@@ -112,3 +112,29 @@ fn bridges(db:u64,request:str,query:str) -> str needs { SQLite, CueRegex } {
     hits.sort_by { x,y => if x.score>y.score { .Less } else if x.score<y.score { .Greater } else { x.memory_id.cmp(y.memory_id) } }
     one_row(select_rows(db,"SELECT json_group_array(json_set(value,'$$.score',round(value->>'score',3))) FROM json_each(?1) WHERE key<2",std.json.encode(hits),true))
 }
+
+// Inventory only. Never return a device name for an invalid or ambiguous
+// value, and never count such a row as shared.
+fn device_inventory(db:u64) -> str needs { SQLite, CueRegex } {
+    let sql=r#"SELECT json_quote(CASE
+      WHEN NOT json_valid(scope_json) THEN NULL
+      WHEN json_type(scope_json)!='object' OR (SELECT count(*)!=count(DISTINCT key) FROM json_each(scope_json)) THEN NULL
+      WHEN json_type(scope_json,'$.device') IS NULL THEN ''
+      WHEN json_type(scope_json,'$.device')='text' AND length(scope_json->>'device') BETWEEN 1 AND 32 THEN scope_json->>'device'
+      ELSE NULL END) FROM memories WHERE state!='archived' ORDER BY rowid LIMIT 5000"#
+    let rows=try { std.json.decode<Vec<Option<str>>>(select_rows(db,sql,"",false))? } catch { std.json.Bad { .. } => return "" }
+    let labels:Vec<str>=[]
+    let unknown:u64=0
+    let shared:u64=0
+    for row in rows {
+        let .Some(raw)=row else { unknown+=1; continue }
+        if raw.is_empty() { shared+=1; continue }
+        let label=normalize_device(raw)
+        if raw.len()>32 || label.is_empty() || credential(raw) || credential(label) { unknown+=1; continue }
+        labels.push(label)
+    }
+    let note=if labels.is_empty() && unknown==0 { "no memory carries a device scope, so every memory is visible to every device; that is the current behaviour, not a namespace" } else { "" }
+    let counts=one_row(select_rows(db,"SELECT json_group_object(label,n) FROM (SELECT value label,count(*) n FROM json_each(?1) GROUP BY value ORDER BY value)",std.json.encode(labels),true))
+    if counts.is_empty() { return "" }
+    "{\"memories\":${rows.len()},\"by_device\":$counts,\"shared\":$shared,\"unknown_scopes\":$unknown,\"note\":${std.json.encode(note)}}"
+}

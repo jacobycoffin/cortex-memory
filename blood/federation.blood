@@ -24,16 +24,16 @@ struct DeviceItem { id: str, content: str, device: str }
 @derive(std.Json)
 struct VisibleItem { id: str, content: str, scope: str }
 
-fn device_read(db: u64, device: str, root: str) -> str needs { SQLite, CueRegex } {
+fn device_read(db: u64, device: str, root: str, own: bool) -> str needs { SQLite, CueRegex } {
     let name = normalize_device(device)
     if name.is_empty() || device.len()>32 || credential(device) { return "" }
-    let sql = "SELECT json_object('id',m.id,'content',m.content,'device',coalesce(m.scope_json->>'device','')) FROM (SELECT * FROM memories WHERE state<>'archived' ORDER BY created_at DESC LIMIT 200) m WHERE m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND ${base_fence()} AND (json(m.scope_json)='{}' OR (json_type(m.scope_json,'$$.device')='text' AND json_remove(m.scope_json,'$$.device')='{}' AND length(m.scope_json->>'device')>0)) ORDER BY m.created_at DESC"
+    let sql = "SELECT json_object('id',m.id,'content',m.content,'device',coalesce(m.scope_json->>'device','')) FROM (SELECT * FROM memories WHERE state<>'archived' ORDER BY created_at DESC LIMIT 200) m WHERE ${tenant_candidates()} AND (json(m.scope_json)='{}' OR (json_type(m.scope_json,'$$.device')='text' AND json_remove(m.scope_json,'$$.device')='{}' AND length(m.scope_json->>'device')>0)) ORDER BY m.created_at DESC"
     let raw = select_rows(db,sql,"",false)
     let rows = try { std.json.decode<Vec<DeviceItem>>(raw)? } catch { std.json.Bad { .. } => return "" }
     let kept: Vec<VisibleItem> = []
     let ids: Vec<str> = []
     for row in rows {
-        if row.device.len()>32 || (!row.device.is_empty() && normalize_device(row.device)!=name) { continue }
+        if (own && row.device.is_empty()) || row.device.len()>32 || (!row.device.is_empty() && normalize_device(row.device)!=name) { continue }
         if refused_write("",row.id,row.content) || protected_class(row.content)!="technical" { continue }
         kept.push(VisibleItem {id:row.id.clone(),content:row.content.clone(),scope:if row.device.is_empty() { "shared" } else { "own" }})
         ids.push(row.id.clone())
@@ -175,11 +175,16 @@ fn valid_share(row: ShareV2) -> bool needs { SQLite, CueRegex } {
         cue(row.text,r#"[/@\\]|\b(password|passwd|secret|token|credential|passphrase|api[_ -]?key)\b|[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+|::"#)==0
 }
 
-priv fn export_v2(db:u64,path:str,request:str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+priv fn export_v2(db:u64,path:str,request:str,channel:bool) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
     if !path.starts_with("/") || !safe_field(path) || request.len()>1024 { return "" }
     let args=try { std.json.decode<Vec<str>>(request)? } catch { std.json.Bad { .. } => return "" }
     if args.len()!=3 { return "" }
-    let raw=select_rows(db,"SELECT json_quote(m.content) FROM memories m WHERE m.id=?1 AND m.kind='semantic' AND m.valid_to IS NULL AND m.source_type<>'blood_share_v2' AND m.protected=0 AND m.dirty=0 AND m.quarantine_reason IS NULL AND ${provider_fence()}",args[2],true)
+    let scope=if channel { "json(m.scope_json)=json_object('channel',?1->>1)" } else { "json(m.scope_json)='{}'" }
+    let sql="SELECT json_quote(m.content) FROM memories m WHERE m.id=(?1->>2) AND m.kind='semantic' AND m.valid_to IS NULL AND m.source_type<>'blood_share_v2' AND m.protected=0 AND ${tenant_candidates()} AND $scope"
+    if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name='legal_holds'")!=0 {
+        sql.push(" AND NOT EXISTS(SELECT 1 FROM legal_holds WHERE memory_id=m.id AND released_at IS NULL)")
+    }
+    let raw=select_rows(db,sql,std.json.encode(args),true)
     let bodies=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
     if bodies.len()!=1 { return "" }
     let item=ShareV2 {format:"cortex-share-2",origin:args[0].clone(),audience:args[1].clone(),source_id:args[2].clone(),text:bodies[0].clone()}
@@ -249,11 +254,12 @@ fn federation(args: Vec<str>) -> str needs { SQLite, CueRegex, std.os.Libc } fai
     if args[2]=="verify" && args.len()==4 { return verify_share(db,args[3]) }
     if transition { return share_state(db,args[3],args[4],args[2]=="restore-v2") }
     if receiving { return receive_v2(db,args[3],args[4],args[2]=="review-v2") }
-    if args.len()==5 && args[2]=="export-v2" { return export_v2(db,args[3],args[4])? }
+    if args.len()==5 && (args[2]=="export-v2" || args[2]=="export-channel-v2") { return export_v2(db,args[3],args[4],args[2]=="export-channel-v2")? }
     if assign { return assign_device(db,args[3],args[4]) }
-    if args[2]=="visible" && args.len()==4 { return device_read(db,args[3],"") }
+    if args[2]=="device-split" && args.len()==4 && args[3]=="" { return device_inventory(db) }
+    if (args[2]=="visible" || args[2]=="own") && args.len()==4 { return device_read(db,args[3],"",args[2]=="own") }
     if args.len()!=5 { return "" }
-    if args[2]=="neighbors" && safe_field(args[4]) { return device_read(db,args[3],args[4]) }
+    if args[2]=="neighbors" && safe_field(args[4]) { return device_read(db,args[3],args[4],false) }
     if args[2]=="sessions" { return admission_sessions(db,args[3],args[4]) }
     if args[2]=="export" { return share_slice(db,args[3],args[4])? }
     ""
