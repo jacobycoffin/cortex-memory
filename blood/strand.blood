@@ -1,0 +1,54 @@
+namespace cortex
+
+// Called inside the operator's IMMEDIATE transaction. Keep two copies of the
+// ordered snapshot and require agreement before re-attaching any edge.
+fn strand_edges(db:u64,undo:bool,regret:bool) -> bool needs { SQLite } {
+    if !exec_sql(db,"CREATE TEMP TABLE incident AS SELECT e.* FROM edges e,review r WHERE e.src_id=r.memory_id OR e.dst_id=r.memory_id ORDER BY e.created_at,e.src_id,e.dst_id,e.relation") { return false }
+    if !undo {
+        if scalar(db,"SELECT count(*) FROM incident WHERE src_id IN guarded OR dst_id IN guarded")!=0 { return false }
+        let snapshot=r#"UPDATE adaptive_pruning_decisions SET edge_snapshot_json=(SELECT json_group_array(json_object(
+            'src_id',src_id,'dst_id',dst_id,'relation',relation,'weight',weight,'evidence_count',evidence_count,
+            'created_at',created_at,'last_reinforced_at',last_reinforced_at)) FROM incident)
+            WHERE decision_id IN (SELECT decision_id FROM review) AND status='applied'"#
+        if !exec_sql(db,snapshot) || scalar(db,"SELECT changes()")!=1 { return false }
+        let n=scalar(db,"SELECT count(*) FROM incident")
+        if n<0 || !exec_sql(db,"DELETE FROM edges WHERE src_id IN (SELECT memory_id FROM review) OR dst_id IN (SELECT memory_id FROM review)") || scalar(db,"SELECT changes()")!=n { return false }
+        let save="INSERT INTO memory_strands(strand_id,decision_id,memory_id,prior_state,reason,edge_snapshot_json,status,created_at) SELECT ${storage_uuid()},"
+        save.push(r#"decision_id,memory_id,prior_state,substr(reason,1,600),edge_snapshot_json,'active',stamp
+            FROM adaptive_pruning_decisions,clock WHERE decision_id IN (SELECT decision_id FROM review);
+            UPDATE memories SET stranded=1,stranded_reason=(SELECT memory_strands.reason FROM memory_strands JOIN review USING(decision_id)),
+            stranded_at=stamp,updated_at=stamp FROM clock WHERE id IN (SELECT memory_id FROM review) AND state='cold' AND stranded=0"#)
+        return exec_sql(db,save) && scalar(db,"SELECT changes()")==1
+    }
+    if scalar(db,r#"SELECT count(*) FROM memory_strands s JOIN adaptive_pruning_decisions d USING(decision_id,memory_id,prior_state,edge_snapshot_json)
+        JOIN review USING(decision_id) WHERE s.status='active' AND json_type(s.edge_snapshot_json)='array'"#)!=1 { return false }
+    if !exec_sql(db,r#"CREATE TEMP TABLE saved_edges AS SELECT j.value->>'src_id' a,j.value->>'dst_id' b,j.value->>'relation' rel,
+        j.value->>'weight' w,j.value->>'evidence_count' n,j.value->>'created_at' t,j.value->>'last_reinforced_at' last, r.memory_id owner
+        FROM review r JOIN memory_strands s USING(decision_id),json_each(s.edge_snapshot_json) j"#) { return false }
+    if scalar(db,r#"SELECT count(*) FROM saved_edges WHERE a IS NULL OR b IS NULL OR (a<>owner AND b<>owner)
+        OR a IN guarded OR b IN guarded OR rel IS NULL OR w IS NULL OR n IS NULL OR t IS NULL OR last IS NULL
+        OR EXISTS(SELECT 1 FROM memories WHERE id IN (a,b) AND id<>owner AND (stranded OR state IN ('suppressed','tombstoned','deleted')))"#)!=0 { return false }
+    // A newer edge with the same key wins.
+    if !exec_sql(db,r#"INSERT INTO edges(src_id,dst_id,relation,weight,evidence_count,created_at,last_reinforced_at)
+        SELECT a,b,rel,w,n,t,last FROM saved_edges WHERE true ON CONFLICT(src_id,dst_id,relation) DO NOTHING;
+        CREATE TEMP TABLE restored AS SELECT changes() n;
+        UPDATE memories SET stranded=0,stranded_reason=NULL,stranded_at=NULL,updated_at=stamp FROM clock
+        WHERE id IN (SELECT memory_id FROM review) AND stranded=1"#) || scalar(db,"SELECT changes()")!=1 { return false }
+    let state=if regret { "restored" } else { "reversed" }
+    exec_sql(db,"UPDATE memory_strands SET status='$state',restored_at=(SELECT stamp FROM clock) WHERE decision_id IN (SELECT decision_id FROM review) AND status='active'") && scalar(db,"SELECT changes()")==1
+}
+
+// Deliberately accept no free-form query here. Never persist a raw prompt.
+fn record_regret(db:u64,arg:str,restore:bool) -> str needs { SQLite } {
+    let flag:u64=if restore { 1 } else { 0 }
+    if !write_step(db,"CREATE TEMP TABLE regret AS SELECT id,state,stranded,min(1.0,max(0.0,?1->>'score')) score FROM memories WHERE id=(?1->>'memory_id') AND json_type(?1,'$.score') IN ('integer','real') AND (state='archived' OR stranded) AND id NOT IN guarded",arg) || scalar(db,"SELECT count(*) FROM regret")!=1 { return "" }
+    if restore {
+        if scalar(db,"SELECT stranded FROM regret")==1 {
+            let raw=select_rows(db,"SELECT json_quote(decision_id) FROM memory_strands JOIN regret ON memory_id=id WHERE status='active'","",false)
+            let ids=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "" }
+            if ids.len()!=1 || pruning_tx(db,"regret-undo",ids[0]).is_empty() { return "" }
+        } else if !exec_sql(db,"INSERT INTO moves SELECT id,state,'active','automatic pruning-regret restoration' FROM regret") || !life_apply(db) { return "" }
+    }
+    if !exec_sql(db,"INSERT INTO pruning_regret(memory_id,query,score,restored,created_at) SELECT id,'',score,$flag,stamp FROM regret,clock") { return "" }
+    select_rows(db,"SELECT json_object('memory_id',id,'score',score,'restored',$flag) FROM regret","",false)
+}

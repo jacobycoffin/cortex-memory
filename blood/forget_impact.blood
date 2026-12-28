@@ -21,6 +21,10 @@ fn period_impact(db:u64,spec:str) -> str needs { SQLite,CueRegex } {
 }
 
 fn entity_impact(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
+    entity_matches(db,arg,false)
+}
+
+fn entity_matches(db:u64,arg:str,preview:bool) -> str needs { SQLite,CueRegex } {
     let term=arg.trim()
     if cue(term,r#"^[a-z0-9_ -]{1,128}$"#)!=1 || credential(term) || protected_class(term)!="technical" { return "" }
     let sql="WITH structured AS (SELECT m.id,json_array(m.id,m.content,'structured') item FROM memories m,json_each(m.entities_json) e WHERE ${provider_fence()} AND e.value=?1 LIMIT 200), mentions AS (SELECT m.id,json_array(m.id,m.content,'mention') item FROM memories m WHERE ${provider_fence()} AND content LIKE '%'||?1||'%' LIMIT 800) SELECT item FROM structured UNION ALL SELECT item FROM mentions WHERE id NOT IN (SELECT id FROM structured)"
@@ -31,9 +35,10 @@ fn entity_impact(db:u64,arg:str) -> str needs { SQLite,CueRegex } {
     for row in rows {
         if row.len()!=3 || row[1].len()>8192 || credential(row[1]) || protected_class(row[1])!="technical" { return "" }
         if row[2]=="structured" || cue(row[1],pattern)>0 {
-            if !keys.contains(row[0]) { keys.push(row[0].clone()) }
+            if keys.len()<200 && !keys.contains(row[0]) { keys.push(row[0].clone()) }
         }
     }
+    if preview { return std.json.encode(keys) }
     "[{\"matches\":${std.num.min(200u64,keys.len())}}]"
 }
 

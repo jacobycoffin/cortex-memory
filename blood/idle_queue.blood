@@ -1,0 +1,43 @@
+namespace cortex
+
+// Caller holds BEGIN IMMEDIATE across the verdict, shadow pass and completion.
+// A concurrent scheduler cannot claim the same work between those steps.
+fn idle_queue(db:u64,op:str,arg:str) -> str needs { SQLite } {
+    if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS consolidation_queue(
+        memory_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'queued',last_error TEXT NOT NULL DEFAULT '',queued_at TEXT NOT NULL,drained_at TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS idle_runs(run_id TEXT PRIMARY KEY,started_at TEXT NOT NULL,finished_at TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'running',note TEXT NOT NULL DEFAULT '')"#) { return "" }
+    if op=="enqueue" {
+        if !safe_field(arg) || arg.len()>128 || !write_step(db,r#"INSERT INTO consolidation_queue(memory_id,queued_at,reason)
+            SELECT id,stamp,'operator' FROM memories,clock WHERE id=?1 AND id NOT IN guarded AND state IN ('active','cold') AND NOT stranded
+            ON CONFLICT(memory_id) DO UPDATE SET attempts=0,state='queued',last_error='',queued_at=excluded.queued_at,
+            reason=excluded.reason WHERE consolidation_queue.state='parked'"#,arg) { return "" }
+        return select_rows(db,"SELECT json_object('state',state,'attempts',attempts) FROM consolidation_queue WHERE memory_id=?1",arg,true)
+    }
+    if !arg.is_empty() { return "" }
+    if !exec_sql(db,r#"CREATE TEMP TABLE verdict AS WITH activity(t) AS (
+        SELECT max(created_at) FROM access_log UNION ALL SELECT max(created_at) FROM memory_traces UNION ALL
+        SELECT max(created_at) FROM episodes UNION ALL SELECT max(created_at) FROM tool_executions),
+        facts AS (SELECT (julianday('now')-max(julianday(t)))*86400 quiet,
+        (SELECT run_id FROM idle_runs WHERE status='running' AND julianday(started_at)>=julianday('now','-1 hour')
+        ORDER BY started_at DESC LIMIT 1) holder FROM activity)
+        SELECT holder IS NULL AND (quiet IS NULL OR quiet>=600) allowed,
+        CASE WHEN holder IS NOT NULL THEN 'another run holds the lock ('||holder||')'
+        WHEN quiet<600 THEN printf('busy: last activity %.0fs ago, need 600s',quiet) ELSE 'idle and unlocked' END reason FROM facts"#) { return "" }
+    if op=="idle" || scalar(db,"SELECT allowed FROM verdict")!=1 {
+        return select_rows(db,"SELECT json_object('run',json(iif(allowed,'true','false')),'reason',reason) FROM verdict","",false)
+    }
+    if !replay_view(db) || !exec_sql(db,"CREATE TEMP TABLE sweep AS SELECT ${storage_uuid()} id; INSERT INTO idle_runs(run_id,started_at,note) SELECT id,stamp,'consolidation sweep' FROM sweep,clock") { return "" }
+    if !exec_sql(db,r#"CREATE TEMP TABLE batch AS SELECT memory_id,attempts,
+        memory_id IN replayable AND EXISTS(SELECT 1 FROM memory_features f WHERE f.memory_id=q.memory_id)
+        AND EXISTS(SELECT 1 FROM memories WHERE id=q.memory_id AND kind<>'prospective') ok
+        FROM consolidation_queue q WHERE state='queued' ORDER BY queued_at,memory_id LIMIT 500"#) { return "" }
+    if scalar(db,"SELECT count(*) FROM batch WHERE ok")>0 && cluster_tx(db,true).is_empty() { return "" }
+    if !exec_sql(db,r#"UPDATE consolidation_queue AS q SET state=CASE WHEN ok THEN 'done' WHEN b.attempts>=2 THEN 'parked' ELSE 'queued' END,
+        attempts=b.attempts+NOT ok,last_error=iif(ok,'','not eligible or missing features'),drained_at=stamp
+        FROM batch b,clock WHERE q.memory_id=b.memory_id;
+        UPDATE idle_runs SET status='done',finished_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now') WHERE run_id=(SELECT id FROM sweep)"#) { return "" }
+    select_rows(db,r#"SELECT json_object('ran',json('true'),'status','done','items',count(*),'done',count(*) FILTER(WHERE ok),
+        'failed',count(*) FILTER(WHERE NOT ok),'parked',count(*) FILTER(WHERE NOT ok AND attempts>=2)) FROM batch"#,"",false)
+}
