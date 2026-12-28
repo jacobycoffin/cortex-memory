@@ -3,6 +3,7 @@ namespace cortex
 // v1 projections. Never forward arbitrary JSON, labels, text, keys or IDs.
 // Return the same JSON array shape to the operator CLI and embedded readers.
 fn observation_report(db:u64,op:str,arg:str,size:i64) -> str needs { SQLite } {
+    if op=="observe-history" { return observation_history(db,arg) }
     if op=="observe-turn" && !arg.is_empty() { return select_rows(db,turn_projection(db),arg,true) }
     if op=="observe-phases" { return select_rows(db,phase_projection(),arg,true) }
     if !arg.is_empty() { return "" }

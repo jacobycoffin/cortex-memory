@@ -1,0 +1,40 @@
+namespace cortex
+
+// Optional ledgers may be absent on a new store. Read a single snapshot,
+// never create the tables just to inspect them. Only numeric facts survive.
+fn observation_history(db:u64,id:str) -> str needs { SQLite } {
+    let tools=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='memory_tool_links'")==1 {
+        "SELECT memory_id,count(*) n FROM memory_tool_links WHERE created_at>=start GROUP BY memory_id"
+    } else { "SELECT NULL memory_id,0 n WHERE 0" }
+    let outcomes=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='memory_outcomes'")==1 {
+        "SELECT memory_id,sum(outcome='success') successes,sum(outcome='failure') failures FROM memory_outcomes WHERE created_at>=start GROUP BY memory_id"
+    } else { "SELECT NULL memory_id,0 successes,0 failures WHERE 0" }
+    let corrections=if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='self_corrections'")==1 {
+        "SELECT superseded_id memory_id,count(*) n FROM self_corrections WHERE created_at>=start GROUP BY superseded_id"
+    } else { "SELECT NULL memory_id,0 n WHERE 0" }
+    let since="strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-90 days')"
+    let sql=r#"WITH events AS (SELECT memory_id,event,count(*) n,count(DISTINCT session_id) sessions FROM access_log
+        WHERE created_at>=start AND created_at<=strftime('%Y-%m-%dT%H:%M:%f999+00:00','now') AND (?1='' OR memory_id=?1)
+        GROUP BY memory_id,event),
+    counts AS (SELECT memory_id,sum(iif(event='selected',n,0)) selected,sum(iif(event='injected',n,0)) injected,
+        sum(iif(event='used',n,0)) used,max(sessions) sessions FROM events GROUP BY memory_id),
+    sample AS (SELECT memory_id FROM counts WHERE used>0 AND ?1='' ORDER BY used DESC,memory_id LIMIT 4000),
+    subjects AS (SELECT memory_id FROM sample UNION ALL SELECT id FROM memories WHERE id=?1 AND ?1!=''),
+    links AS (SELECT src_id memory_id FROM edges WHERE created_at>=start UNION ALL SELECT dst_id FROM edges WHERE created_at>=start AND dst_id<>src_id),
+    associations AS (SELECT memory_id,min(200,count(*)) n FROM links GROUP BY memory_id),
+    "#
+    sql.push("tools AS ($tools), outcomes AS ($outcomes), corrections AS ($corrections), ")
+    sql.push(r#"effects AS (SELECT s.memory_id,coalesce(c.selected,0) selected,coalesce(c.injected,0) injected,
+        coalesce(c.used,0) used,coalesce(c.sessions,0) sessions,coalesce(t.n,0) calls,coalesce(o.successes,0) successes,
+        coalesce(o.failures,0) failures,coalesce(x.n,0) corrections,coalesce(a.n,0) associations
+        FROM subjects s LEFT JOIN counts c USING(memory_id) LEFT JOIN tools t USING(memory_id)
+        LEFT JOIN outcomes o USING(memory_id) LEFT JOIN corrections x USING(memory_id) LEFT JOIN associations a USING(memory_id)),
+    ranked AS (SELECT *,used+2*calls+associations score FROM effects ORDER BY score DESC,memory_id LIMIT 10)
+    SELECT json_object('version',1,'days',90,'effects',(SELECT json_group_array(json_object('selected',selected,'injected',injected,
+        'used',used,'sessions',sessions,'injected_but_unused',max(0,injected-used),'tool_calls_informed',calls,
+        'tasks_succeeded',successes,'tasks_failed',failures,'corrections_replacing_it',corrections,
+        'associations_formed',associations,'score',score,'taught_something',json(iif(score>0,'true','false')))) FROM ranked),
+        'silently_useless',(SELECT json_group_array(json_object('injected',injected,'used',used)) FROM
+        (SELECT injected,used FROM counts WHERE injected>=5 AND used=0 ORDER BY injected DESC LIMIT 20)))"#)
+    select_rows(db,std.text.replace(sql,"created_at>=start","created_at>=$since"),id,true)
+}

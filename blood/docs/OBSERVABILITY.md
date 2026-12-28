@@ -61,6 +61,7 @@ audience-scoped browser routes. Their outputs exclude durable identifiers.
 | observe-events | Lifetime ranked/citation counts and component coverage over the last 200 traces. |
 | observe-receipts | Latest 200 receipts, offered, used, share and zero-use turns. |
 | observe-effects | 90-day access events, repeated unused injections, lifetime capped use boost and resolved outcome totals. A model of benefit requires additional evidence. |
+| observe-history | An optional private memory ID selects its 90-day effects. Empty ARG ranks ten influential rows among up to 4,000 used memories and shows the twenty most frequently injected but unused rows with at least five injections. Outputs omit identifiers and queries. |
 | observe-health | Seven checks with status and worst verdict. Latency and abstention use 500 rows. Storage growth uses the observed memory lifespan. Missing data may yield unknown. |
 | observe-timing | Newest 512 timed runs. Excludes cache hits, separates allowlisted counters, reports p50/p95/max and stage p99. |
 | observe-phases | ARG is a JSON array of recorded phase samples within the 8 KiB CLI limit. Nearest-rank p50/p95, maxima, skipped rows and strict default budget breaches for recall, write, prune and consolidate. |
@@ -70,6 +71,24 @@ The storage projection requires SQLite dbstat. The pinned macOS archive
 supports it. Estimates follow Python's character count and 320-byte overhead
 convention. Archiving alone does not free space. Projection uses logical
 page count, which may differ from file size with WAL. No vacuum or sweep runs.
+
+## Local CLI phase measurements
+
+Set `CORTEX_BLOOD_PHASES=stderr` to receive one JSONL record per measured CLI
+operation with version, phase, duration_ms and ok. Explicit candidate tracing
+takes precedence if both modes are enabled. The phase report accepts the
+resulting records as an array. File routing and retention belong to the host.
+The measured calls are batch begin and remember, provider recall after preload,
+write-db, and lifecycle prune, cli-prune, shadow and consolidate. A rejected
+operation can be timed with ok false. Validation before dispatch is excluded.
+The reporter includes refused samples in duration distributions.
+
+History follows the oracle's 90-day scoring policy. Each used event contributes
+one point, each linked tool call two, and each newly formed association one
+up to 200 associations. Session counts use the largest per-event distinct
+count. Absent optional ledgers contribute no evidence. Ties at the sample
+boundary use memory ID for deterministic selection. This report cannot infer
+causation and never changes ranking.
 
 ## Persistence and attribution
 
@@ -115,12 +134,12 @@ replay, private operator exports, usage tables or command arguments.
   complete identity list for erasure. There is no new replay browser or
   scheduled pruning job. The existing access and usage tables can contain
   private queries. Numeric telemetry and these reports omit them.
-* Phase reporting accepts supplied samples. A general-purpose JSONL file
-  writer for write, prune and consolidation paths is still missing.
+* Phase measurement covers CLI boundaries only. No automatic profile file,
+  per-process log rotation, background workers or MCP phase stream is enabled.
   Timing excludes arbitrary counter names and numeric strings. SQLite decimal
   rounding may differ from Python at half ties.
-* The aggregate effects view does not implement per-memory tool archaeology,
-  the complete influential list or ranking changes. Write handles do not
+* History deliberately omits raw query samples and free-form digests.
+  The usage boost is diagnostic only. Write handles do not
   parse free-text corrections or mutate by prefix. The existing versioned
   edit and reversible lifecycle paths remain authoritative. The observation
   views implement fixed, privacy-safe shapes rather than the full legacy
@@ -146,7 +165,7 @@ with open("/tmp/cortex-blood-port-build.lock","a") as lock:
 }
 obs_run blood check --all-errors
 obs_run blood build --release -o cortex-bin
-for suite in observability trace_stream audit batch provider erase
+for suite in observability trace_stream audit batch provider erase observation_history observation_phases
 do
   obs_run "$D/pinned/bin/python" -B "tests/parity/$suite.py" || exit 1
 done
@@ -165,3 +184,11 @@ including retry and rollback. The numeric stream regression exercised 23
 traces. The provider regression used the macOS network-denial sandbox.
 The erase regression covered held successors, rollback, restart and ID
 reuse. No full system suite, installed service or live history was tested.
+
+The follow-up release build passed the type check and the two additional
+scripts for history and phase measurement. The observability and trace_stream
+scripts also passed again on that build. History was compared against the
+pinned archaeology reader with and without optional ledgers. The phase test
+measured a real write, provider recall, shadow consolidation and refused prune
+on a disposable database. It verified disabled tracing, candidate stream
+priority and compatibility with the Python phase reader and budget summary.
