@@ -1,6 +1,9 @@
 namespace cortex
 
 extern service Loopback {
+    fn equal(a:[u8],b:[u8]) -> i32 = "cortex_fixed_equal";
+    fn mac(key:[u8],data:[u8],mut out:[u8]) -> i32 = "cortex_session_mac";
+    fn now() -> u64 = "cortex_session_now";
     fn listen(port: u64) -> i32 = "cortex_listen";
     fn accept(socket: i32) -> i32 = "cortex_accept";
     fn receive(fd: i32, mut buf: [u8]) -> i32 = "cortex_receive";
@@ -22,9 +25,17 @@ fn dashboard(path: str, reviews: bool) -> str needs { SQLite, std.os.Libc } {
     let attention = one_row(select_rows(db,report_sql("attention-learning"),"100",true))
     let refinery = one_row(select_rows(db,report_sql("refinery-summary"),"",false))
     if log.is_empty() || attention.is_empty() || refinery.is_empty() { return "" }
+    // Only recorded selections, never fabricated activations or raw trace prompts.
+    let traces=select_rows(db,r#"SELECT json_object('created_at',created_at,'outcome',outcome,'selected',json(iif(json_valid(selected_memory_ids_json) AND json_type(selected_memory_ids_json)='array',selected_memory_ids_json,'null'))) FROM memory_traces ORDER BY created_at DESC,rowid DESC LIMIT 1"#,"",false)
+    if traces.is_empty() { traces="[]" }
+    let copilot=r#"{"enabled":false,"provider":"not configured","model":"not configured","reason":"Review Copilot is disabled on this host."}"#
+    let capture=std.json.encode(proposal_capture_paused(db))
+    let paused=std.json.encode(provider_paused(db))
+    let reversible=select_rows(db,"SELECT json_object('review_id',review_id,'action',action,'content',content) FROM operator_review_decisions JOIN memory_creation_proposals USING(review_id,proposal_id) WHERE item_type='creation' AND operator_review_decisions.actor='blood-operator' AND reversed_at IS NULL ORDER BY created_at DESC LIMIT 50","",false)
+    if reversible.is_empty() { return "" }
     let pending = pending_rows(db,"",50)
     if counts.is_empty() || rows.is_empty() || links.is_empty() || pending.is_empty() { return "" }
-    "{\"stats\":$counts,\"memories\":$rows,\"edges\":$links,\"pending\":$pending,\"decision_log\":$log,\"attention_learning\":$attention,\"refinery\":$refinery,\"review_writes_enabled\":${std.json.encode(reviews)}}"
+    "{\"review_copilot\":$copilot,\"traces\":$traces,\"proposal_capture_paused\":$capture,\"provider_recall_paused\":$paused,\"reversible\":$reversible,\"stats\":$counts,\"memories\":$rows,\"edges\":$links,\"pending\":$pending,\"decision_log\":$log,\"attention_learning\":$attention,\"refinery\":$refinery,\"review_writes_enabled\":${std.json.encode(reviews)}}"
 }
 
 fn http_reply(status: str, mime: str, body: str) -> str {
@@ -34,50 +45,14 @@ fn http_reply(status: str, mime: str, body: str) -> str {
     head
 }
 
+fn cookie_reply(body:str,token:str,age:u64) -> str {
+    http_reply("200 OK","application/json",body).replace("Connection: close","Set-Cookie: cortex_session=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$age\r\nConnection: close")
+}
+
 fn http_status(code: str) -> str { http_reply(code,"text/plain",code) }
 
 @derive(std.Json)
 struct TimeRequest { since:str, until:str, entity:str }
-
-// Never put a historical query in the URL. The three version projections
-// and the separate all-time entity trail share one read transaction.
-// Read-only recent view. The snapshot cap is applied before the eligibility
-// fence: never look beyond the existing operator window to fill a page.
-priv fn phone_rows(path:str) -> str needs { SQLite,CueRegex,std.os.Libc } {
-    let db=surface_open(path,false)
-    if db==0 { return http_status("503 Unavailable") }
-    defer SQLite.close(db)
-    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return http_status("503 Unavailable") }
-    let sql="WITH shown AS MATERIALIZED (SELECT * FROM memories ORDER BY observed_at DESC LIMIT 1000) SELECT json_array(m.id,m.kind,m.state,m.content,substr(m.created_at,1,19),m.approval_state) FROM shown m WHERE ${provider_fence()} AND m.protected=0 ORDER BY m.created_at DESC,m.id DESC"
-    let raw=select_rows(db,sql,"",false)
-    let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return http_status("503 Unavailable") }
-    let result="["
-    let n=0u64
-    for row in rows {
-        if row.len()!=6 || row[3].len()>8192 || cue(row[0],r#"^[a-z0-9_-]{1,128}$"#)!=1 { continue }
-        let malformed=false
-        for field in row {
-            if credential(field) { malformed=true; break }
-            for i in 0..field.len() { if field.byte(i)==0 { malformed=true; break } }
-        }
-        if malformed || protected_class(row[3])!="technical" { continue }
-        let body=compact_query(row[3])
-        let sample=clip_chars(body,140) ?? return http_status("503 Unavailable")
-        let preview=sample.clone()
-        if sample.len()<body.len() {
-            let head=clip_chars(body,139) ?? return http_status("503 Unavailable")
-            preview="${head.trim()}…"
-        }
-        if n<30 {
-            if n>0 { result.push(",") }
-            result.push("{\"id\":${std.json.encode(row[0])},\"kind\":${std.json.encode(row[1])},\"state\":${std.json.encode(row[2])},\"text\":${std.json.encode(preview)},\"created_at\":${std.json.encode(row[4])},\"approval_state\":${std.json.encode(row[5])}}")
-        }
-        n+=1
-    }
-    result.push("]")
-    let more=if n>30 { n-30 } else { 0u64 }
-    http_reply("200 OK","application/json","{\"view\":\"list\",\"kind\":\"\",\"items\":$result,\"total\":$n,\"more\":$more}")
-}
 
 priv fn historical(path:str,body:str) -> str needs { SQLite, CueRegex, std.os.Libc } {
     let req=try { std.json.decode<TimeRequest>(body)? } catch { std.json.Bad { .. } => return http_status("400 Bad Request") }
@@ -127,7 +102,7 @@ priv fn review_http(path: str, body: str, apply: bool) -> str needs { SQLite, Cu
     http_reply("200 OK","application/json","{\"preview\":\"$hash\",\"rows\":$rows}")
 }
 
-priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc } {
+priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool,file:str,mut attempts:Vec<u64>) -> str needs { Loopback, SQLite, CueRegex, std.os.Libc } {
     let data = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(4096,0)
     let end: u64 = 0
@@ -150,6 +125,8 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
     let length: u64 = 0
     let found = false
     let auth = false
+    let cookie=""
+    let verified=false
     let origin = false
     let json = false
     let seen: Vec<str> = []
@@ -163,7 +140,9 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
         seen.push(key.clone())
         let value = cut_text(line,key.len()+1,line.len()).trim()
         if key == "host" { found = value == host }
-        if key == "authorization" { auth = value == "Bearer $token" }
+        if key == "authorization" { auth = !token.is_empty() && viewer_equal(value,"Bearer $token") }
+        if key=="cookie" { cookie=value.clone() }
+        if key=="x-cortex-request" { verified=value=="1" }
         if key == "origin" {
             if value != "http://$host" { return http_status("403 Forbidden") }
             origin = true
@@ -174,9 +153,31 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
     }
     if !found { return http_status("403 Forbidden") }
     if length > 4096 { return http_status("413 Payload Too Large") }
-    if route == "GET / HTTP/1.1" { return http_reply("200 OK","text/html",viewer_html()) }
+    if route == "GET / HTTP/1.1" { return http_reply("200 OK","text/html",viewer_html(!file.is_empty())) }
+    if route=="GET /brain.js HTTP/1.1" { return http_reply("200 OK","text/javascript",brain_js()) }
+    if route=="GET /pulse HTTP/1.1" { return http_reply("200 OK","text/html",viewer_pulse_html()) }
+    if route=="GET /pulse.js HTTP/1.1" { return http_reply("200 OK","text/javascript",viewer_pulse_js()) }
+    if route=="GET /phone.js HTTP/1.1" { return http_reply("200 OK","text/javascript",mobile_js()) }
+    if route=="GET /phone HTTP/1.1" { return http_reply("200 OK","text/html",mobile_html()) }
     if route == "GET /viewer.js HTTP/1.1" { return http_reply("200 OK","text/javascript",viewer_js()) }
-    if !auth { return http_status("401 Unauthorized") }
+    let post=route.starts_with("POST ")
+    if !file.is_empty() && post && (!origin || !json || !verified) { return http_status("403 Forbidden") }
+    if file.is_empty() && route=="GET /api/auth/status HTTP/1.1" {
+        return http_reply("200 OK","application/json",r#"{"auth_enabled":false,"authenticated":false,"mode":"bearer"}"#)
+    }
+    if file.is_empty() && !auth { return http_status("401 Unauthorized") }
+    while data.len() < end+length {
+        let n = Loopback.receive(fd,mut chunk.view_of_mut())
+        if n <= 0 { return http_status("400 Bad Request") }
+        for i in 0..n.to_u64() { data.push_byte(chunk[i]) }
+    }
+    let text = data.to_str() ?? ""
+    if text.len() != end+length { return http_status("400 Bad Request") }
+    let body=cut_text(text,end,text.len())
+    if !file.is_empty() {
+        let response=viewer_authorize(file,route,cookie,body,mut attempts)
+        if !response.is_empty() { return response }
+    }
     if route=="GET /health HTTP/1.1" {
         let result=viewer_health(path)
         if result.is_empty() { return http_status("503 Unavailable") }
@@ -191,40 +192,57 @@ priv fn answer_http(fd: i32, path: str, host: str, token: str, reviews: bool) ->
             return http_reply("200 OK","application/json",result)
         }
     }
+    if cue(route,r#"^GET /api/why[?]id=[a-z0-9_-]{1,128} HTTP/1[.]1$"#)==1 {
+        return viewer_why(path,cut_text(route,16,route.len()-9))
+    }
     if cue(route,r#"^GET /api/memory[?]id=[a-z0-9_-]{1,128} HTTP/1[.]1$"#)==1 {
         let result = explain_record(path,cut_text(route,19,route.len()-9))
         if result.is_empty() { return http_status("503 Unavailable") }
         if result=="null" { return http_reply("404 Not Found","application/json",r#"{"error":"memory not found"}"#) }
         return http_reply("200 OK","application/json",result)
     }
-    if route == "GET /api/attention-learning HTTP/1.1" {
-        let result = operator_report(["--db",path.clone(),"attention-learning"])
+    if route == "GET /api/attention-learning HTTP/1.1" || route=="GET /api/refinery/summary HTTP/1.1" || route=="GET /api/decision-log HTTP/1.1" {
+        let report=if route.contains("refinery") { "refinery-summary" } else if route.contains("decision-log") { "decision-log" } else { "attention-learning" }
+        let result = operator_report(["--db",path.clone(),report])
         if result.is_empty() { return http_status("503 Unavailable") }
         return http_reply("200 OK","application/json",result)
     }
-    if route == "GET /api/phone HTTP/1.1" { return phone_rows(path) }
+    if route == "GET /api/phone HTTP/1.1" { return phone_rows(path,"") }
+    if route.starts_with("GET /api/phone?") && route.ends_with(" HTTP/1.1") {
+        return phone_rows(path,cut_text(route,15,route.len()-9))
+    }
+    if route=="GET /api/watch HTTP/1.1" { return phone_rows(path,"view=watch") }
+    if route=="GET /api/voice HTTP/1.1" { return phone_rows(path,"view=voice") }
     if route == "GET /api/snapshot HTTP/1.1" {
         let result = dashboard(path,reviews)
         if result.is_empty() { return http_status("503 Unavailable") }
         return http_reply("200 OK","application/json",result)
     }
+    if route=="POST /api/review/undo HTTP/1.1" || route=="POST /api/review/creation/batch HTTP/1.1" || route=="POST /api/capture/pause HTTP/1.1" || route=="POST /api/provider/pause HTTP/1.1" || route=="POST /api/memory/correct HTTP/1.1" {
+        if !reviews || !origin || !json || !verified { return http_status("403 Forbidden") }
+        return viewer_action(path,route,body)
+    }
     let apply = route == "POST /api/review/creation HTTP/1.1"
     let history=route=="POST /api/history HTTP/1.1"
     if !history && !apply && route != "POST /api/review/preview HTTP/1.1" { return http_status("404 Not Found") }
     if (!history && !reviews) || !origin || !json { return http_status("403 Forbidden") }
-    while data.len() < end+length {
-        let n = Loopback.receive(fd,mut chunk.view_of_mut())
-        if n <= 0 { return http_status("400 Bad Request") }
-        for i in 0..n.to_u64() { data.push_byte(chunk[i]) }
-    }
-    let text = data.to_str() ?? ""
-    if text.len() != end+length { return http_status("400 Bad Request") }
     if history { return historical(path,cut_text(text,end,text.len())) }
     review_http(path,cut_text(text,end,text.len()),apply)
 }
 
-fn viewer(path: str, port: u64, token: str, reviews: bool) needs { Loopback, SQLite, CueRegex, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    if token.len()<32 || token.len()>128 || cue(token,r#"^[a-z0-9_-]+$"#)!=1 || dashboard(path,reviews).is_empty() { std.os.exit(2) }
+fn viewer(path: str, port: u64, token: str, reviews: bool,auth_file:str) needs { Loopback, SQLite, CueRegex, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let file=auth_file.clone()
+    if token.is_empty() && file.is_empty() {
+        let split=0u64
+        for i in 0..path.len() { if path.byte(i)==47 { split=i+1 } }
+        if split<2 { std.os.exit(2) }
+        file="${cut_text(path,0,split)}dashboard-auth.json"
+    }
+    if !file.is_empty() {
+        if !token.is_empty() || !file.starts_with("/") || !file.ends_with(".json") || viewer_state(file).is_empty() { std.os.exit(2) }
+    } else if token.len()<32 || token.len()>128 || cue(token,r#"^[a-z0-9_-]+$"#)!=1 { std.os.exit(2) }
+    if dashboard(path,reviews).is_empty() { std.os.exit(2) }
+    let attempts:Vec<u64>=[]
     let server = Loopback.listen(port)
     if server < 0 { std.os.exit(2) }
     let host = "127.0.0.1:$port"
@@ -233,7 +251,7 @@ fn viewer(path: str, port: u64, token: str, reviews: bool) needs { Loopback, SQL
         let fd = Loopback.accept(server)
         if fd == -2 { return }
         if fd < 0 { std.os.exit(1) }
-        let response = answer_http(fd,path,host,token,reviews)
+        let response = answer_http(fd,path,host,token,reviews,file,mut attempts)
         let _ = Loopback.finish(fd,std.bytes.of_str(response))
     }
 }

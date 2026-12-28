@@ -1,0 +1,161 @@
+namespace cortex
+
+@derive(std.Json)
+struct ViewerState {
+    username:str, salt:str, password_hash:str, session_secret:str,
+    session_version:u64, version:u64, iterations:u64, must_change_password:bool
+}
+@derive(std.Json)
+struct ViewerTicket { exp:u64, iat:u64, u:str, v:u64 }
+@derive(std.Json)
+struct ViewerLogin { username:str, password:str }
+@derive(std.Json)
+struct ViewerChange { current_password:str, new_password:str }
+
+fn viewer_equal(a:str,b:str) -> bool needs { Loopback } {
+    Loopback.equal(std.bytes.of_str(a),std.bytes.of_str(b))==1
+}
+
+priv fn unbase(text:str) -> Vec<u8> {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let bytes:Vec<u8>=[]
+    let acc=0u64
+    let bits=0u64
+    for i in 0..text.len() {
+        let j=0u64
+        while j<64 && alphabet.byte(j)!=text.byte(i) { j+=1 }
+        if j==64 { return [] }
+        acc=acc*64+j
+        bits+=6
+        if bits>=8 {
+            bits-=8
+            let divisor=1u64
+            for k in 0..bits { divisor*=2 }
+            bytes.push((acc/divisor).to_u8())
+            acc=acc%divisor
+        }
+    }
+    if bits>=6 || acc!=0 { return [] }
+    bytes
+}
+
+fn viewer_state(file:str) -> str needs { SQLite } {
+    let name=terminated(file)
+    let buf:Vec<u8>=Vec.filled(4096,0)
+    let n=SQLite.private_read(name.view_of(),mut buf.view_of_mut())
+    if n<=0 { return "" }
+    let raw=std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { raw.push_byte(buf[i]) }
+    raw.to_str() ?? ""
+}
+
+priv fn viewer_mac(state:ViewerState,payload:str) -> str needs { Loopback } {
+    let key=unbase(state.session_secret)
+    let mac:Vec<u8>=Vec.filled(32,0)
+    if Loopback.mac(key.view_of(),std.bytes.of_str(payload),mut mac.view_of_mut())!=1 { return "" }
+    base64url(mac)
+}
+
+priv fn viewer_signed(state:ViewerState,cookie:str) -> bool needs { Loopback } {
+    let token=""
+    for item in cookie.split(";") {
+        let field=item.trim()
+        if field.starts_with("cortex_session=") {
+            if !token.is_empty() { return false }
+            token=cut_text(field,15,field.len())
+        }
+    }
+    let parts=token.split(".")
+    if token.len()>512 || parts.len()!=2 || !viewer_equal(viewer_mac(state,parts[0]),parts[1]) { return false }
+    let bytes=std.bytes.Bytes.new()
+    for byte in unbase(parts[0]) { bytes.push_byte(byte) }
+    let raw=bytes.to_str() ?? ""
+    let ticket=try { std.json.decode<ViewerTicket>(raw)? } catch { std.json.Bad { .. } => return false }
+    let now=Loopback.now()
+    ticket.u==state.username && ticket.v==state.session_version && ticket.iat<=now && ticket.exp>now && ticket.exp-ticket.iat==43200
+}
+
+priv fn viewer_status(state:ViewerState,ok:bool) -> str {
+    let user=if ok { state.username.clone() } else { "" }
+    "{\"auth_enabled\":true,\"authenticated\":${std.json.encode(ok)},\"must_change_password\":${std.json.encode(ok && state.must_change_password)},\"username\":${std.json.encode(user)}}"
+}
+
+priv fn viewer_issue(state:ViewerState) -> str needs { Loopback } {
+    let now=Loopback.now()
+    let raw=std.json.encode(ViewerTicket{exp:now+43200,iat:now,u:state.username.clone(),v:state.session_version})
+    let bytes:Vec<u8>=[]
+    for i in 0..raw.len() { bytes.push(raw.byte(i)) }
+    let encoded=base64url(bytes)
+    let mac=viewer_mac(state,encoded)
+    if mac.len()!=43 { return http_status("503 Unavailable") }
+    let result=viewer_status(state,true).replace("{","{\"success\":true,")
+    cookie_reply(result,"$encoded.$mac",43200)
+}
+
+priv fn viewer_hash(password:str,salt:Vec<u8>) -> str needs { SQLite } {
+    let hash:Vec<u8>=Vec.filled(32,0)
+    if SQLite.derive(std.bytes.of_str(password),salt.view_of(),mut hash.view_of_mut())!=1 { return "" }
+    base64url(hash)
+}
+
+fn viewer_chars(s:str) -> u64 {
+    let count=0u64
+    for i in 0..s.len() { if s.byte(i)<128 || s.byte(i)>=192 { count+=1 } }
+    count
+}
+
+// Empty response grants access only after a complete, current session.
+// Reload on every request, including after collecting the bounded POST body.
+fn viewer_authorize(file:str,route:str,cookie:str,body:str,mut attempts:Vec<u64>) -> str needs { Loopback,SQLite,CueRegex } {
+    let raw=viewer_state(file)
+    let state=try { std.json.decode<ViewerState>(raw)? } catch { std.json.Bad { .. } => return http_status("503 Unavailable") }
+    if state.iterations!=310000 || state.version!=1 || state.session_version<1 || state.session_version>2147483647 ||
+        cue(state.username,r#"^[a-z0-9._-]{1,64}$"#)!=1 || unbase(state.salt).len()!=16 ||
+        unbase(state.password_hash).len()!=32 || unbase(state.session_secret).len()!=32 { return http_status("503 Unavailable") }
+    let signed=viewer_signed(state,cookie)
+    if route=="GET /api/auth/status HTTP/1.1" { return http_reply("200 OK","application/json",viewer_status(state,signed)) }
+    let login=route=="POST /api/auth/login HTTP/1.1"
+    let change=route=="POST /api/auth/change-password HTTP/1.1"
+    if !signed && !login { return http_status("401 Unauthorized") }
+    if route=="POST /api/auth/logout HTTP/1.1" { return cookie_reply("{\"success\":true}","",0) }
+    if !login && !change {
+        if state.must_change_password { return http_status("403 Forbidden") }
+        return ""
+    }
+    let user=state.username.clone()
+    let current=""
+    let next=""
+    if login {
+        let req=try { std.json.decode<ViewerLogin>(body)? } catch { std.json.Bad { .. } => return http_status("400 Bad Request") }
+        user=req.username
+        current=req.password
+    } else {
+        let req=try { std.json.decode<ViewerChange>(body)? } catch { std.json.Bad { .. } => return http_status("400 Bad Request") }
+        current=req.current_password
+        next=req.new_password
+    }
+    let now=SQLite.micros()
+    let recent:Vec<u64>=[]
+    for stamp in attempts { if now<stamp+300000000 { recent.push(stamp) } }
+    if recent.len()>=8 { return http_status("429 Too Many Requests") }
+    recent.push(now)
+    attempts=recent
+    if viewer_chars(current)>256 || !viewer_equal(viewer_hash(current,unbase(state.salt)),state.password_hash) || !viewer_equal(user,state.username) {
+        return http_status("401 Unauthorized")
+    }
+    attempts=[]
+    if login { return viewer_issue(state) }
+    if viewer_chars(next)<12 || viewer_chars(next)>256 || lower_ascii(next).contains(lower_ascii(user)) || next==current || state.session_version>=2147483647 { return http_status("400 Bad Request") }
+    let random:Vec<u8>=Vec.filled(128,0)
+    if SQLite.entropy(mut random.view_of_mut())!=1 { return http_status("503 Unavailable") }
+    let salt:Vec<u8>=[]
+    let secret:Vec<u8>=[]
+    for i in 0..16 { salt.push(random[i]) }
+    for i in 16..48 { secret.push(random[i]) }
+    let updated=ViewerState{username:user,salt:base64url(salt),password_hash:viewer_hash(next,salt),session_secret:base64url(secret),
+        session_version:state.session_version+1,version:1,iterations:310000,must_change_password:false}
+    let name=terminated(file)
+    let data=std.json.encode(updated)
+    if updated.password_hash.len()!=43 || SQLite.auth_swap(name.view_of(),std.bytes.of_str(raw),std.bytes.of_str(data))!=1 { return http_status("409 Conflict") }
+    viewer_issue(updated)
+}

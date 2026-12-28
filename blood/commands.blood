@@ -15,7 +15,7 @@ priv fn review_clear(db:u64) -> bool needs { SQLite } {
     exists==0 || (exists==1 && scalar(db,"SELECT count(*) FROM legal_holds WHERE released_at IS NULL")==0)
 }
 
-priv fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str,confirmation:str,cap:u64) -> str needs { SQLite,CueRegex,std.os.Libc } {
+fn review_decide(path:str,prefixes:Vec<str>,action:str,preview:str,note:str,confirmation:str,cap:u64) -> str needs { SQLite,CueRegex,std.os.Libc } {
     if !note.is_empty() && (!safe_field(note) || note.len()>1000 || credential(note)) { return "" }
     if prefixes.is_empty() || prefixes.len()>1000 || (!preview.is_empty() && prefixes.len()!=1) { return "" }
     if action!="remember" && action!="reject" { return "" }

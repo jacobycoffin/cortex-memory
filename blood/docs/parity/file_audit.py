@@ -312,10 +312,9 @@ SURFACE_ROWS = {
         "sender authentication or v1 admission.",
     ),
     "dashboard.py": (
-        ("viewer.blood", "viewer_assets.blood"),
-        ("tests/parity/viewer.py",),
-        "Loopback ephemeral-bearer diagnostic snapshot at tested sizes; no stored "
-        "auth file, credential flow, TLS, remote service or full visual parity.",
+        ("viewer.blood","viewer_assets.blood","viewer_actions.blood","viewer_auth.blood","viewer_brain.blood"),
+        ("tests/parity/viewer.py","tests/parity/viewer_sessions.py","tests/parity/viewer_native.py"),
+        "Loopback operator snapshot, signed sessions and guarded creation reviews. No TLS, proxy, full control suite or visual parity.",
     ),
     "dashboard.css": (
         ("viewer.blood", "viewer_assets.blood"),
@@ -336,13 +335,12 @@ SURFACE_ROWS = {
         "are partial, not the complete dashboard.",
     ),
     "dashboard_auth.py": (
-        ("password.blood", "auth_io.c"),
-        ("tests/parity/password_reset.py",),
-        "Auth-file reset interoperates with the pinned verifier; the Blood viewer "
-        "uses its environment bearer and does not consume that file.",
+        ("password.blood", "auth_io.c", "viewer_auth.blood"),
+        ("tests/parity/password_reset.py","tests/parity/viewer_sessions.py"),
+        "Owner-only v1 auth file, signed 12-hour sessions and password rotation. ASCII account names, no Basic auth or forwarded proxy trust.",
     ),
     "pulse.html": (
-        ("viewer_assets.blood", "pulse.blood"),
+        ("viewer_pulse_assets.blood", "pulse.blood"),
         ("tests/parity/pulse.py",),
         "Authenticated loopback pulse and health revision only; no durable "
         "generation, remote service or installed worker.",
@@ -884,8 +882,14 @@ def build_rows(base: Path, manifest: dict, path_subsystem: dict[str, str]) -> li
             native, diff, remaining = done_row(('evaluation_counts.blood', 'cognition.blood', 'reader.blood'), ('tests/parity/evaluation_counts.py',),
                 'Synthetic task-label set, signed CPU arithmetic, counter separation and all-time cost only. Not legacy classifier, private probes, time windows, vault or full validity reports.')
         if path in ('phone.html', 'phone_surface.py'):
-            native, diff, remaining = done_row(('viewer.blood', 'viewer_assets.blood'), ('tests/parity/viewer.py',),
-                'Authenticated Recent within 1000-row snapshot, 30 previews, paired DOM labels and totals. No confidence field, query tabs, full sheets or cookie auth. Filters scope and approval.')
+            native, diff, remaining = done_row(('viewer.blood','viewer_mobile.blood','viewer_phone_assets.blood'), ('tests/parity/viewer.py',),
+                'Authenticated list, search, timeline, detail and sheet. Only eligible technical rows in latest 1000, bare Recent omits confidence. No device testing.')
+        if path in ('voice_summary.py','watch_surface.py'):
+            native, diff, remaining = done_row(('viewer_glance.blood','viewer_mobile.blood','confidence_summary.blood'), ('tests/parity/viewer.py','tests/parity/confidence_summary.py'),
+                'Filtered glance, bounded spoken text, confidence and age. No prompt recording, synthesized audio, hardware or delivery. Token cleanup and prompt wording differ.')
+        if path == 'audit_view.py':
+            native, diff, remaining = done_row(native+('viewer_evidence.blood',),diff+('tests/parity/viewer_sessions.py',),
+                'Operator reports and 20-turn why-memory counts. No complete turn replay or scoring narrative.')
         if path in ('accessibility.py', 'scripts/explain_recall.py', 'telegram_controls.py'):
             native, diff, remaining = done_row(('viewer_metric.blood', 'reader.blood'), ('tests/parity/viewer_metric.py',),
                 'Hex WCAG threshold and numeric factors, aggregate prefix collision audit only. No full accessibility audit, keyed explanations, Telegram callbacks or action dispatch.')
