@@ -476,6 +476,11 @@ fn open_lookup(input_path:str,limit:u64,trial:bool,archive:bool,evidence:bool) -
         return .None
     }
     let cap = if limit > 5 { limit*8 } else { 40 }
+    // Broaden candidate generation independently of the user's selection
+    // limit and token budget. Prepared statements live for the rank session.
+    if !archive && !evidence && cap<96 && scalar(db,"SELECT count(*) FROM meta WHERE key='blood_recall_profile' AND value='personal-wide-v1'")==1 {
+        cap=96
+    }
     let lex=lookup_filter(privacy_candidates(fts_statement(false,cap)),archive,evidence)
     // Python feature_search does not receive evidence_lookup.
     let features=lookup_filter(privacy_candidates(feature_statement(cap)),archive,false)

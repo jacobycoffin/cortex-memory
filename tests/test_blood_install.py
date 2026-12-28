@@ -25,11 +25,38 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _make_v34(path: Path) -> Path:
+def _make_v34(path: Path, *memories: str) -> Path:
     store = CortexStore(str(path))
-    store.close()
+    try:
+        for content in memories:
+            store.add_memory(
+                content,
+                source_type="benchmark",
+                source_category="TOOL_VERIFIED",
+                approval_state="operator_approved",
+                storage_policy="explicit",
+            )
+    finally:
+        store.close()
     path.chmod(0o600)
     return path
+
+
+def _memory_contents(path: Path) -> list[str]:
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return [row[0] for row in con.execute("SELECT content FROM memories ORDER BY content")]
+    finally:
+        con.close()
+
+
+def _tree_state(root: Path) -> dict[str, tuple[int, bytes | None]]:
+    state: dict[str, tuple[int, bytes | None]] = {}
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        mode = path.stat().st_mode & 0o777
+        state[rel] = (mode, path.read_bytes() if path.is_file() else None)
+    return state
 
 
 class BloodInstallTests(unittest.TestCase):
@@ -328,6 +355,324 @@ class BloodInstallTests(unittest.TestCase):
         self.assertEqual(_sha(self.db), db_hashes["one"])
         self.assertEqual(_sha(db2), db_hashes["two"])
         self.assertEqual(self.config.read_bytes(), before_config)
+
+    def test_upgrade_and_rollback_restore_semantic_config_and_preserve_memory_data(self) -> None:
+        repo = self.copied_repo()
+        script = repo / "scripts" / "install_blood_hermes.sh"
+        binary2 = self.root / "cortex-bin-memory-2"
+        binary2.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        binary2.chmod(0o755)
+        memory_one = "Synthetic preference: amber lanterns belong to the private workshop."
+        memory_two = "Synthetic fact: cobalt shingles cover the cedar shed."
+        db1 = _make_v34(self.root / "memory-one.db", memory_one)
+        db2 = _make_v34(self.root / "memory-two.db", memory_two)
+        db_hashes = {"one": _sha(db1), "two": _sha(db2)}
+        model1 = self.root / "model-one"
+        model2 = self.root / "model-two"
+        for model in (model1, model2):
+            model.mkdir(mode=0o700)
+            (model / "tokenizer.json").write_text("{}\n", encoding="utf-8")
+            (model / "model_optimized.onnx").write_bytes(b"onnx\n")
+        ort1 = self.root / "libort-one.so"
+        ort2 = self.root / "libort-two.so"
+        ort1.write_bytes(b"ort-one\n")
+        ort2.write_bytes(b"ort-two\n")
+        plugins = self.profile / "plugins"
+        plugins.mkdir(mode=0o700)
+        sibling = plugins / "unrelated-plugin"
+        sibling.mkdir(mode=0o700)
+        sibling_file = sibling / "keep.txt"
+        sibling_file.write_text("another plugin\n", encoding="utf-8")
+        before_config = self.config.read_bytes()
+        v1_init = (ROOT / "blood" / "hermes_plugin" / "__init__.py").read_bytes()
+        v1_yaml = (ROOT / "blood" / "hermes_plugin" / "plugin.yaml").read_bytes()
+        v1_bridge = (ROOT / "blood" / "hermes_bridge.py").read_bytes()
+
+        first = self.run_blood(
+            "install", "--home", str(self.profile),
+            "--binary", str(self.binary), "--db", str(db1), "--auto-capture",
+            "--model-dir", str(model1), "--ort-lib", str(ort1),
+            script=script,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        target = self.profile / "plugins" / "cortex"
+        v1_config = (target / "blood.json").read_bytes()
+        self.assertEqual(json.loads(v1_config), {
+            "binary": str(self.binary),
+            "db": str(db1),
+            "auto_capture": True,
+            "model_dir": str(model1),
+            "ort_lib": str(ort1),
+        })
+        self.assertEqual(_sha(db1), db_hashes["one"])
+        self.assertEqual(_memory_contents(db1), [memory_one])
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(sibling_file.read_text(encoding="utf-8"), "another plugin\n")
+
+        (repo / "blood" / "hermes_bridge.py").write_bytes(v1_bridge + b"\n# v2\n")
+        (repo / "blood" / "hermes_plugin" / "plugin.yaml").write_text(
+            "name: cortex\nversion: 0.2.0\n", encoding="utf-8"
+        )
+        v2_bridge = (repo / "blood" / "hermes_bridge.py").read_bytes()
+        upgraded = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(binary2), "--db", str(db2),
+            "--model-dir", str(model2), "--ort-lib", str(ort2),
+            script=script,
+        )
+        self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+        self.assertIn("backup_id=000001", upgraded.stdout)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v2_bridge)
+        self.assertEqual(json.loads((target / "blood.json").read_text(encoding="utf-8")), {
+            "binary": str(binary2),
+            "db": str(db2),
+            "auto_capture": False,
+            "model_dir": str(model2),
+            "ort_lib": str(ort2),
+        })
+        backup1 = self.profile / "blood" / "backups" / "000001"
+        self.assertEqual((backup1 / "blood.json").read_bytes(), v1_config)
+        self.assertEqual((backup1 / "hermes_bridge.py").read_bytes(), v1_bridge)
+        self.assertEqual((backup1 / "__init__.py").read_bytes(), v1_init)
+        self.assertEqual((backup1 / "plugin.yaml").read_bytes(), v1_yaml)
+        self.assertEqual(_sha(db1), db_hashes["one"])
+        self.assertEqual(_sha(db2), db_hashes["two"])
+        self.assertEqual(_memory_contents(db1), [memory_one])
+        self.assertEqual(_memory_contents(db2), [memory_two])
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(sibling_file.read_text(encoding="utf-8"), "another plugin\n")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        for name in PLUGIN_FILES:
+            self.assertEqual((target / name).stat().st_mode & 0o777, 0o600)
+
+        rollback = self.run_blood("rollback", "--home", str(self.profile), script=script)
+        self.assertEqual(rollback.returncode, 0, rollback.stdout + rollback.stderr)
+        self.assertIn("restored_from=000001", rollback.stdout)
+        self.assertEqual((target / "blood.json").read_bytes(), v1_config)
+        self.assertEqual((target / "__init__.py").read_bytes(), v1_init)
+        self.assertEqual((target / "plugin.yaml").read_bytes(), v1_yaml)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v1_bridge)
+        self.assertFalse(backup1.exists())
+        self.assertEqual(_sha(db1), db_hashes["one"])
+        self.assertEqual(_sha(db2), db_hashes["two"])
+        self.assertEqual(_memory_contents(db1), [memory_one])
+        self.assertEqual(_memory_contents(db2), [memory_two])
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(sibling_file.read_text(encoding="utf-8"), "another plugin\n")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        for name in PLUGIN_FILES:
+            self.assertEqual((target / name).stat().st_mode & 0o777, 0o600)
+
+        empty = self.run_blood("rollback", "--home", str(self.profile), script=script)
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn("no blood plugin backup", empty.stderr.lower())
+        self.assertEqual((target / "blood.json").read_bytes(), v1_config)
+        self.assertEqual(_memory_contents(db1), [memory_one])
+        self.assertEqual(self.config.read_bytes(), before_config)
+
+    def test_upgrade_failures_and_noop_leave_existing_install_untouched(self) -> None:
+        repo = self.copied_repo()
+        script = repo / "scripts" / "install_blood_hermes.sh"
+        memory = "Synthetic memory: the private profile keeps its existing record."
+        db = _make_v34(self.root / "stable.db", memory)
+        db2 = _make_v34(self.root / "next.db", "Synthetic memory: unreferenced until upgrade.")
+        db_hash = _sha(db)
+        binary2 = self.root / "cortex-bin-next"
+        binary2.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        binary2.chmod(0o755)
+        before_config = self.config.read_bytes()
+
+        first = self.run_blood(
+            "install", "--home", str(self.profile),
+            "--binary", str(self.binary), "--db", str(db),
+            script=script,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        target = self.profile / "plugins" / "cortex"
+        v1_config = (target / "blood.json").read_bytes()
+        v1_bridge = (target / "hermes_bridge.py").read_bytes()
+        (repo / "blood" / "hermes_bridge.py").write_bytes(v1_bridge + b"\n# pending\n")
+
+        not_exec = self.root / "not-executable"
+        not_exec.write_text("plain\n", encoding="utf-8")
+        not_exec.chmod(0o600)
+        wrong_db = self.root / "wrong-schema.db"
+        con = sqlite3.connect(wrong_db)
+        try:
+            con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            con.execute("INSERT INTO meta VALUES('schema_version', '33')")
+            con.commit()
+        finally:
+            con.close()
+        wrong_db.chmod(0o600)
+        invalid_upgrades = (
+            ("--binary", "relative-bin", "--db", str(db2)),
+            ("--binary", str(not_exec), "--db", str(db2)),
+            ("--binary", str(binary2), "--db", str(wrong_db)),
+            ("--binary", str(binary2), "--db", str(db2), "--model-dir", str(self.root)),
+        )
+        for extra in invalid_upgrades:
+            before = _tree_state(self.profile)
+            result = self.run_blood(
+                "upgrade", "--home", str(self.profile), *extra, script=script
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(_tree_state(self.profile), before)
+            self.assertEqual(_sha(db), db_hash)
+            self.assertEqual(_memory_contents(db), [memory])
+            self.assertEqual(self.config.read_bytes(), before_config)
+            self.assertFalse((self.profile / "blood" / "backups").exists())
+
+        backed = self.run_blood("backup", "--home", str(self.profile), script=script)
+        self.assertEqual(backed.returncode, 0, backed.stdout + backed.stderr)
+        before = _tree_state(self.profile)
+        rejected = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(binary2), "--db", str(wrong_db),
+            script=script,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(_tree_state(self.profile), before)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v1_bridge)
+
+        # Restoring the installed source makes a same-config upgrade a true no-op.
+        (repo / "blood" / "hermes_bridge.py").write_bytes(v1_bridge)
+        noop = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(self.binary), "--db", str(db),
+            script=script,
+        )
+        self.assertEqual(noop.returncode, 0, noop.stdout + noop.stderr)
+        self.assertIn("already current", noop.stdout)
+        self.assertEqual(_tree_state(self.profile), before)
+
+        # A settings-only change still creates a backup and can be rolled back.
+        changed = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(self.binary), "--db", str(db), "--auto-capture",
+            script=script,
+        )
+        self.assertEqual(changed.returncode, 0, changed.stdout + changed.stderr)
+        self.assertIn("backup_id=000002", changed.stdout)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v1_bridge)
+        self.assertEqual(json.loads((target / "blood.json").read_text(encoding="utf-8"))["auto_capture"], True)
+        self.assertEqual(
+            (self.profile / "blood" / "backups" / "000002" / "blood.json").read_bytes(),
+            v1_config,
+        )
+        rollback = self.run_blood("rollback", "--home", str(self.profile), script=script)
+        self.assertEqual(rollback.returncode, 0, rollback.stdout + rollback.stderr)
+        self.assertIn("restored_from=000002", rollback.stdout)
+        self.assertEqual((target / "blood.json").read_bytes(), v1_config)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v1_bridge)
+        self.assertTrue((self.profile / "blood" / "backups" / "000001").exists())
+        self.assertEqual(_sha(db), db_hash)
+        self.assertEqual(_memory_contents(db), [memory])
+        self.assertEqual(self.config.read_bytes(), before_config)
+
+    def test_rollback_explicit_backup_id_restores_selected_revision(self) -> None:
+        repo = self.copied_repo()
+        script = repo / "scripts" / "install_blood_hermes.sh"
+        binary2 = self.root / "cortex-bin-history-2"
+        binary2.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        binary2.chmod(0o755)
+        memory = "Synthetic history memory: preserved across explicit rollback."
+        db = _make_v34(self.root / "history.db", memory)
+        db_hash = _sha(db)
+        before_config = self.config.read_bytes()
+
+        first = self.run_blood(
+            "install", "--home", str(self.profile),
+            "--binary", str(self.binary), "--db", str(db),
+            script=script,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        target = self.profile / "plugins" / "cortex"
+        v1_config = (target / "blood.json").read_bytes()
+        v1_bridge = (target / "hermes_bridge.py").read_bytes()
+
+        (repo / "blood" / "hermes_bridge.py").write_bytes(v1_bridge + b"\n# v2\n")
+        second = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(binary2), "--db", str(db), "--auto-capture",
+            script=script,
+        )
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        v2_config = (target / "blood.json").read_bytes()
+        v2_bridge = (target / "hermes_bridge.py").read_bytes()
+        (repo / "blood" / "hermes_bridge.py").write_bytes(v2_bridge + b"\n# v3\n")
+        third = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(binary2), "--db", str(db), "--auto-capture",
+            script=script,
+        )
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        backups = self.profile / "blood" / "backups"
+
+        rollback = self.run_blood(
+            "rollback", "--home", str(self.profile), "--backup-id", "1", script=script
+        )
+        self.assertEqual(rollback.returncode, 0, rollback.stdout + rollback.stderr)
+        self.assertIn("restored_from=000001", rollback.stdout)
+        self.assertEqual((target / "blood.json").read_bytes(), v1_config)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v1_bridge)
+        self.assertFalse((backups / "000001").exists())
+        self.assertTrue((backups / "000002").exists())
+        self.assertEqual(_sha(db), db_hash)
+        self.assertEqual(_memory_contents(db), [memory])
+        self.assertEqual(self.config.read_bytes(), before_config)
+
+        rollback = self.run_blood(
+            "rollback", "--home", str(self.profile), "--backup-id", "000002", script=script
+        )
+        self.assertEqual(rollback.returncode, 0, rollback.stdout + rollback.stderr)
+        self.assertIn("restored_from=000002", rollback.stdout)
+        self.assertEqual((target / "blood.json").read_bytes(), v2_config)
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v2_bridge)
+        self.assertFalse((backups / "000002").exists())
+        empty = self.run_blood("rollback", "--home", str(self.profile), script=script)
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn("no blood plugin backup", empty.stderr.lower())
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), v2_bridge)
+        self.assertEqual(_sha(db), db_hash)
+        self.assertEqual(_memory_contents(db), [memory])
+        self.assertEqual(self.config.read_bytes(), before_config)
+
+    def test_rollback_rejects_manifest_with_duplicate_or_missing_entry(self) -> None:
+        repo = self.copied_repo()
+        script = repo / "scripts" / "install_blood_hermes.sh"
+        first = self.run_blood(*self.install_args(), script=script)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        (repo / "blood" / "hermes_bridge.py").write_text("# changed\n", encoding="utf-8")
+        upgraded = self.run_blood(
+            "upgrade", "--home", str(self.profile),
+            "--binary", str(self.binary), "--db", str(self.db), "--auto-capture",
+            script=script,
+        )
+        self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+        target = self.profile / "plugins" / "cortex"
+        current_bridge = (target / "hermes_bridge.py").read_bytes()
+        backup = self.profile / "blood" / "backups" / "000001"
+        manifest = backup / "MANIFEST.sha256"
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+        manifest.write_text("\n".join(lines) + "\n" + lines[0], encoding="utf-8")
+        trailing = self.run_blood("rollback", "--home", str(self.profile), script=script)
+        self.assertNotEqual(trailing.returncode, 0)
+        self.assertIn("integrity", trailing.stderr.lower())
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), current_bridge)
+        blood_line = next(line for line in lines if line.endswith("  blood.json"))
+        rewritten = [
+            blood_line if line.endswith("  hermes_bridge.py") else line for line in lines
+        ]
+        self.assertEqual(len(rewritten), 4)
+        self.assertNotEqual(rewritten, lines)
+        manifest.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+        (backup / "hermes_bridge.py").write_bytes(b"tampered through manifest omission\n")
+        result = self.run_blood("rollback", "--home", str(self.profile), script=script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("integrity", result.stderr.lower())
+        self.assertEqual((target / "hermes_bridge.py").read_bytes(), current_bridge)
+        self.assertTrue(backup.exists())
 
     def test_rollback_rejects_tampered_backup_and_leaves_current_install(self) -> None:
         repo = self.copied_repo()

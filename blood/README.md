@@ -13,6 +13,9 @@ a plaintext log below exercise the original standalone graph prototype.
 
 ### Evaluate personal ranking
 
+See [how to investigate a missed memory](docs/parity/MEMORY_FAILURES.md) for
+retrieval diagnostics and proposed experiments.
+
 For a private evaluation copy with recorded uses, try the reversible
 [personal retrieval profile](docs/parity/EVALUATION_PORT.md#personal-retrieval-profile).
 The profile applies to native search and Hermes on the same store.

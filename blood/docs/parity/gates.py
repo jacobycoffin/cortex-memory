@@ -205,7 +205,7 @@ def cli_flag_proof(matrix):
             raise ValueError('missing paired flag evidence: ' + name)
 
 
-def reviewed(subsystems):
+def dispositions(subsystems):
     rows = {}
     for line in (HERE/'gates.tsv').read_text().splitlines():
         key, status, names, detail = line.split('\t')
@@ -216,6 +216,11 @@ def reviewed(subsystems):
     expected = [t['id'] for s in subsystems for t in s['parity']['tests']]
     if len(expected) != 51 or len(rows) != 51 or set(rows) != set(expected):
         raise ValueError('gate inventory drift')
+    return rows
+
+
+def reviewed(subsystems):
+    rows = dispositions(subsystems)
     digest, hashes = measurement_proof(HERE, SOURCE, [item['id'] for item in subsystems])
     paths = {path for line in (HERE/'file_audit.tsv').read_text().splitlines()
              for path in line.split('\t')[3].split(',') if path}
@@ -227,10 +232,37 @@ def reviewed(subsystems):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('suite',type=Path,help='stdout from bash tests/parity/run-local.sh')
+    parser.add_argument('suite',nargs='?',type=Path,help='stdout from bash tests/parity/run-local.sh')
     parser.add_argument('--write',action='store_true',help='update the reviewed table')
     parser.add_argument('--strict',action='store_true',help='fail on blocked contracts, unmapped paths or remaining file limitations')
+    parser.add_argument('--gaps', action='store_true',
+                        help='inspect current file and contract gaps without certifying a release')
     args = parser.parse_args()
+    if args.gaps:
+        if args.suite or args.write:
+            parser.error('--gaps cannot review or write release evidence')
+        import file_audit
+        import os
+        manifest, mapping = file_audit.load_manifest()
+        base = Path(os.environ.get('CORTEX_SRC', file_audit.DEFAULT_SOURCE))
+        rows = file_audit.build_rows(base, manifest, mapping)
+        if file_audit.check_existing(rows, file_audit.render(rows)):
+            return 1
+        contracts = dispositions(manifest['subsystems'])
+        scripts = set(suite_scripts())
+        for key, row in contracts.items():
+            if not set(row['scripts']) <= scripts:
+                raise SystemExit('missing fixture for ' + key)
+        files = file_proof(file_audit.TSV_PATH.read_bytes(), manifest['subsystems'], scripts)
+        blocked = sorted(key for key, row in contracts.items() if row['status'] == 'blocked')
+        print('Static review only. No current release certification.')
+        print('Blocked contracts:', ', '.join(blocked) or 'none')
+        print(f"{files['unmapped']} unmapped files, {files['limited']} with limitations "
+              f"({files['distinct_limitations']} distinct notes)")
+        gaps = strict_gaps(dict(counts={'blocked': len(blocked)}, file_evidence=files))
+        return int(args.strict and gaps)
+    if not args.suite:
+        parser.error('provide suite output or use --gaps')
     manifest = json.loads((HERE/'manifest.json').read_text())
     report = reviewed(manifest['subsystems'])
     if report != manifest['verification']:
@@ -288,4 +320,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

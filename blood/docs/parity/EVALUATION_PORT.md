@@ -174,16 +174,26 @@ Linux, installed Hermes and the native Mac UI remain unmeasured.
 
 ## Personal retrieval profile
 
-Use a new private copy for evaluation. Both commands below change a single
+Use a new private copy for evaluation. Each command below changes a single
 metadata setting in that copy. No process needs to export history or upload
 an embedding. The default ranking applies until the profile is selected.
 
 ```sh
 ./cortex-bin --recall-profile "$COPY" personal-v1
+./cortex-bin --recall-profile "$COPY" personal-wide-v1
 ./cortex-bin --recall-profile "$COPY" standard
 ```
 
-The profile takes effect on the next read transaction. Only candidates
+The experimental `personal-wide-v1` profile uses the same scoring as
+`personal-v1` and raises the candidate limit for each ordinary lexical and
+feature lookup to at least 96. The usual limit is eight times the requested
+result count with a minimum of 40. This trades extra search work for more
+candidates to rank. Result count, token budget and visibility rules stay
+unchanged. Archive and evidence lookups keep their original candidate limits.
+Restart persistent readers after switching profiles because they prepare
+lookup statements when opening the store. Use `standard` to reset.
+
+Only candidates
 that already passed the standard retrieval threshold receive an adjustment.
 The profile adds up to 0.20 for direct relevance, adds 0.10 times the natural
 log of one plus recorded uses (capped at 0.30), and subtracts up to 0.24
@@ -202,3 +212,24 @@ Keep the labels, token budget, top-k, database snapshot and retrieval
 policy identical within each pair. Record the profile alongside each report.
 Historical labels reflect what an earlier agent used. They can favor
 familiar material and cannot establish unbiased relevance or future utility.
+
+## Diagnose missed memories
+
+Set `"diagnose_misses": true` in the native `--evaluate` configuration to
+add `retrieval_stages` to the aggregate report. Leave it off for timing runs.
+Each scored query counts once at the furthest stage reached by any labeled
+target. Retired cases do not contribute.
+
+| Counter | Interpretation | Next check |
+| --- | --- | --- |
+| `skipped` | The plan supplied no search slots. | Check whether abstention was appropriate. |
+| `outside_pool` | No target appeared in the candidate or scored pool after expansion. | Check scope and validity first, then indexing, paraphrases and graph coverage. |
+| `filtered` | Targets appeared but none survived the initial scoring and exclusion rules. | Examine false negatives on synthetic examples without relaxing visibility or approval rules. |
+| `not_selected` | At least one target reached selection but none made the final list. | Compare ranking, diversity, near-miss suppression, result limits and token budgets separately. |
+| `hit` | At least one target made the final list. | Evaluate whether the agent used it correctly. |
+
+These counts describe retrieval stages, not causes. A missing target can be
+correctly withheld. A labeled use can also be stale or incomplete. The output
+does not contain target IDs, queries or per-case traces. Keep labels private
+and vary one parameter at a time on a disposable snapshot. Changing the
+result limit or budget requires a separately matched baseline.

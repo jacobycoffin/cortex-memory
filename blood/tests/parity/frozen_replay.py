@@ -66,6 +66,18 @@ with fixture() as (store, db, c):
 
     observed = run(2, report=True)
     assert observed['gate'] == 'missing_baseline'
+    assert 'retrieval_stages' not in observed
+    diagnostic = run(2, dict(config, diagnose_misses=True), report=True)
+    stages = diagnostic['retrieval_stages']
+    assert set(stages) == {'skipped', 'outside_pool', 'filtered', 'not_selected', 'hit'}
+    assert sum(stages.values()) == observed['summary']['cases']
+    assert stages['hit'] == round(observed['summary']['hit_at_k'] * sum(stages.values()))
+    assert diagnostic['gate'] == observed['gate']
+    for key, value in observed['summary'].items():
+        if key != 'retrieval_latency_ms':
+            assert diagnostic['summary'][key] == value
+    for bad in (1, 'true', None):
+        run(2, dict(config, diagnose_misses=bad))
     summary = observed['summary'].copy()
     latency = summary.pop('retrieval_latency_ms')
     assert 0 < latency['p50_ms'] <= latency['p95_ms'] <= latency['p99_ms'] <= latency['maximum_ms']

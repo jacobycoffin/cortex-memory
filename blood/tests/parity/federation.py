@@ -128,6 +128,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert dst_store._conn.execute('PRAGMA data_version').fetchone()[0]==dst_rev
     assert src_store._conn.execute('PRAGMA data_version').fetchone()[0]==src_rev
     assert dst_store._conn.execute("SELECT count(*) FROM sqlite_master WHERE name='fleet_shared_usage'").fetchone()[0]==0
+    local_only=json.dumps(dict(query=query,session_id='session-1',results=[
+        dict(id=local,layer='local',score=0.25)]))
+    assert sync(dst,'fleet-use',local_only)==[dict(id=local,layer='local',score=0.25)]
+    assert dst_store._conn.execute('PRAGMA data_version').fetchone()[0]==dst_rev
+    assert dst_store._conn.execute("SELECT count(*) FROM sqlite_master WHERE name='fleet_shared_usage'").fetchone()[0]==0
+    assert sync(dst,'fleet-use',json.dumps(dict(query=query,session_id='session-1',results=[])))==[]
+    assert dst_store._conn.execute('PRAGMA data_version').fetchone()[0]==dst_rev
+    assert dst_store._conn.execute("SELECT count(*) FROM sqlite_master WHERE name='fleet_shared_usage'").fetchone()[0]==0
     request=json.dumps(dict(query=query,session_id='session-1',results=[
         dict(id=public,layer='shared',score=0.5),dict(id=local,layer='local',score=0.25)]))
     assert sync(dst,'fleet-use',request)==[dict(id=local,layer='local',score=0.25)]
@@ -144,6 +152,8 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         local_hit=SimpleNamespace(memory={'id':local},score=0.25,layer='local')
         shared_hit=SimpleNamespace(memory={'id':public},score=0.5,layer='shared')
+        assert py_memory.audit_results([local_hit],query=query,session_id='session-1')==[local_hit]
+        assert py_memory.local_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==0
         assert py_memory.audit_results([shared_hit,local_hit],query=query,session_id='session-1')==[local_hit]
         expected=py_memory.local_store._conn.execute('SELECT tenant,memory_id,query,score,event,session_id FROM fleet_shared_usage').fetchone()
         assert tuple(rows[0][:6])==tuple(expected),(rows[0],expected)
@@ -152,13 +162,36 @@ with tempfile.TemporaryDirectory() as tmp:
     for bad in [json.dumps(dict(query=query,session_id='s',results=[dict(id=public,layer='shared')])),
                 json.dumps(dict(query=query,session_id='s',results=[dict(id=public,layer='shared',score='x')])),
                 json.dumps(dict(query=query,session_id='s',extra=1,results=[])),
-                json.dumps(dict(query='sk-'+'q'*32,session_id='s',results=[dict(id=public,layer='shared',score=0.5)]))]:
+                json.dumps(dict(query='sk-'+'q'*32,session_id='s',results=[dict(id=public,layer='shared',score=0.5)])),
+                json.dumps(dict(query=query,session_id='sk-'+'s'*32,results=[dict(id=public,layer='shared',score=0.5)])),
+                json.dumps(dict(query=query,session_id='s',results=[dict(id='sk-'+'i'*32,layer='shared',score=0.5)]))]:
         sync(dst,'fleet-use',bad,fail=True)
     assert dst_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==1
+    dst_store._conn.execute("CREATE TRIGGER fail_fleet_use BEFORE INSERT ON fleet_shared_usage WHEN NEW.memory_id='rollback-second' BEGIN SELECT RAISE(ABORT,'fixture'); END")
+    dst_store._conn.commit()
+    partial=json.dumps(dict(query=query,session_id='s',results=[
+        dict(id='rollback-first',layer='shared',score=0.5),
+        dict(id='rollback-second',layer='shared',score=0.5)]))
+    sync(dst,'fleet-use',partial,fail=True)
+    assert dst_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==1
+    assert not dst_store._conn.execute("SELECT 1 FROM fleet_shared_usage WHERE memory_id IN ('rollback-first','rollback-second')").fetchall()
+    dst_store._conn.execute('DROP TRIGGER fail_fleet_use')
+    dst_store._conn.commit()
+    both=json.dumps(dict(query=query,session_id='session-2',results=[
+        dict(id='rollback-first',layer='shared',score=0.5),
+        dict(id='rollback-second',layer='shared',score=0.25)]))
+    assert sync(dst,'fleet-use',both)==[]
+    extra=dst_store._conn.execute("SELECT tenant,memory_id,query,score,session_id,created_at FROM fleet_shared_usage WHERE session_id='session-2' ORDER BY usage_id").fetchall()
+    assert [tuple(row[:5]) for row in extra]==[
+        ('south','rollback-first',query,0.5,'session-2'),
+        ('south','rollback-second',query,0.25,'session-2')]
+    assert len(extra)==2 and extra[0][5]==extra[1][5]
+    assert len(extra[0][5])==29 and extra[0][5].endswith('+00:00')
     with dst_store._conn:
         dst_store._conn.execute("INSERT INTO meta(key,value) VALUES('blood_privacy_pause','1')")
+    sync(dst,'fleet-use',local_only,fail=True)
     sync(dst,'fleet-use',request,fail=True)
-    assert dst_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==1
+    assert dst_store._conn.execute('SELECT count(*) FROM fleet_shared_usage').fetchone()[0]==3
     src_store.close();dst_store.close()
     store.close()
     print('device rows, hidden neighbors, session dedupe, export redaction, checksum and overwrite refusal passed')

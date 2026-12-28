@@ -2,6 +2,8 @@ namespace cortex
 
 // No envelopes, query log, tombstones, or connected-only expansion. The counts
 // refer only to visible records and cannot authorize a later mutation.
+// provider_fence() withholds channel/project-scoped rows when no trusted
+// audience is bound, so counts, kinds and preview IDs use the same visibility.
 fn period_impact(db:u64,spec:str) -> str needs { SQLite,CueRegex } {
     let parts=spec.trim().split("..")
     if parts.is_empty() || parts.len()>2 { return "" }

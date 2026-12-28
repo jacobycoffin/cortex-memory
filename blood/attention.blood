@@ -157,7 +157,7 @@ fn attention_usage(db:u64,mut pool:Vec<Scored>,threshold:f64) -> bool needs { SQ
     let boosts=try { std.json.decode<Vec<GraphWeight>>(raw)? } catch { std.json.Bad { .. } => return false }
     // This opt-in ranking profile only reorders admitted candidates.
     // Keep the standard threshold decision and all visibility exclusions.
-    let personal=scalar(db,"SELECT count(*) FROM meta WHERE key='blood_recall_profile' AND value='personal-v1'")==1
+    let personal=scalar(db,"SELECT count(*) FROM meta WHERE key='blood_recall_profile' AND value IN ('personal-v1','personal-wide-v1')")==1
     let costs:Vec<f64>=[]
     if personal {
         let tokens:Vec<u64>=[]

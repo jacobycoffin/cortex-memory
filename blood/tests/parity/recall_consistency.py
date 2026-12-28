@@ -139,6 +139,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert tuned[0]['id'] == used_many and tuned[0]['score'] > after[used_many]
         order = [row['id'] for row in tuned]
         assert order == [row['id'] for row in mcp_search(query)] == hermes_ids(query)
+        profile('personal-wide-v1')
+        assert c.execute("SELECT value FROM meta WHERE key='blood_recall_profile'").fetchone()[0] == 'personal-wide-v1'
+        assert [row['id'] for row in cli_search(query)] == order
+        assert order == [row['id'] for row in mcp_search(query)] == hermes_ids(query)
         with c:
             c.execute("UPDATE memories SET scope_json=? WHERE id=?", (json.dumps({'channel':'other'}),used_many))
         assert used_many not in [row['id'] for row in cli_search(query)]

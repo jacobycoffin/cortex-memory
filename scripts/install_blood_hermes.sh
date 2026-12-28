@@ -336,6 +336,7 @@ write_backup_manifest() {
 
 verify_backup() {
   local dir="$1" manifest="$1/MANIFEST.sha256" name entry lines=0
+  local digest file line seen=" "
   [[ -d "$dir" && ! -L "$dir" ]] || return 1
   [[ -f "$manifest" && ! -L "$manifest" ]] || return 1
   for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
@@ -350,20 +351,30 @@ verify_backup() {
   for name in "${PLUGIN_FILES[@]}"; do
     [[ -f "$dir/$name" && ! -L "$dir/$name" ]] || return 1
   done
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -n "$line" ]] || return 1
     [[ "$line" == *"  "* ]] || return 1
-    local digest file
     digest="${line%%  *}"; file="${line#*  }"
     case "$file" in
       __init__.py|plugin.yaml|hermes_bridge.py|blood.json) ;;
       *) return 1 ;;
     esac
-    [[ "$digest" == "${line%%  *}" && "$file" == "${line#*  }" ]] || return 1
+    case "$seen" in
+      *" $file "*) return 1 ;;
+    esac
+    seen="$seen$file "
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
     [[ "$digest" == "$(hash_file "$dir/$file")" ]] || return 1
     lines=$((lines + 1))
   done < "$manifest"
-  [[ "$lines" -eq 4 ]]
+  [[ "$lines" -eq "${#PLUGIN_FILES[@]}" ]] || return 1
+  for name in "${PLUGIN_FILES[@]}"; do
+    case "$seen" in
+      *" $name "*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
 }
 
 latest_backup_id() {

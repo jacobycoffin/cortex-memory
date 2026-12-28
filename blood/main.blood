@@ -263,13 +263,17 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
     let args = operator_args(raw)
     if args.len()==3 && args[0]=="--recall-profile" {
         provide { SQLite,std.os.Libc } {
-            if !args[1].starts_with("/") || (args[2]!="standard" && args[2]!="personal-v1") { std.os.exit(2) }
+            if !args[1].starts_with("/") || (args[2]!="standard" && args[2]!="personal-v1" && args[2]!="personal-wide-v1") { std.os.exit(2) }
             let db=surface_open(args[1],true)
             if db==0 { std.os.exit(1) }
             defer SQLite.close(db)
             if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 || scalar(db,"SELECT ${privacy_open()}")!=1 || provider_paused(db) { std.os.exit(1) }
-            let sql=if args[2]=="standard" { "DELETE FROM meta WHERE key='blood_recall_profile'" } else { "INSERT OR REPLACE INTO meta(key,value) VALUES('blood_recall_profile','personal-v1')" }
-            if !exec_sql(db,sql) || !exec_sql(db,"COMMIT") { std.os.exit(1) }
+            let changed=if args[2]=="standard" {
+                exec_sql(db,"DELETE FROM meta WHERE key='blood_recall_profile'")
+            } else {
+                write_step(db,"INSERT OR REPLACE INTO meta(key,value) VALUES('blood_recall_profile',?1)",args[2])
+            }
+            if !changed || !exec_sql(db,"COMMIT") { std.os.exit(1) }
             std.sys.Stdio.write_out("OK\n")?
         }
         return

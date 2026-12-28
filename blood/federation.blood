@@ -169,7 +169,7 @@ struct FleetUseHit { id: str, layer: str, score: f64 }
 @derive(std.Json)
 struct FleetUseRequest { query: str, session_id: str, results: Vec<FleetUseHit> }
 @derive(std.Json)
-struct FleetUsageRecord { tenant: str, memory_id: str, query: str, score: f64, session_id: str }
+struct FleetUsageRecord { tenant: str, memory_id: str, query: str, score: f64, session_id: str, created_at: str }
 
 // Explicit local accounting for shared fleet hits. The query and scores stay in
 // this tenant's ledger; shared content and the source store are never touched.
@@ -195,6 +195,14 @@ priv fn fleet_use(db:u64,request:str) -> str needs { SQLite, CueRegex } {
         if !score.is_finite() { return "" }
         if layer=="local" { local.push(hit) } else if layer=="shared" { shared.push(hit) } else { return "" }
     }
+    if shared.is_empty() {
+        if !exec_sql(db,"ROLLBACK") { return "" }
+        return std.json.encode(local)
+    }
+    let stamp_raw=select_rows(db,"SELECT json_quote(strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))","",false)
+    let stamps=try { std.json.decode<Vec<str>>(stamp_raw)? } catch { std.json.Bad { .. } => { let _=exec_sql(db,"ROLLBACK"); return "" } }
+    if stamps.len()!=1 { let _=exec_sql(db,"ROLLBACK"); return "" }
+    let stamp=stamps[0].clone()
     if !exec_sql(db,r#"CREATE TABLE IF NOT EXISTS fleet_shared_usage (
         usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant TEXT NOT NULL,
@@ -205,12 +213,12 @@ priv fn fleet_use(db:u64,request:str) -> str needs { SQLite, CueRegex } {
         session_id TEXT,
         created_at TEXT NOT NULL
     ); CREATE INDEX IF NOT EXISTS idx_fleet_usage_memory
-      ON fleet_shared_usage(tenant,memory_id,created_at DESC)"#) { return "" }
+      ON fleet_shared_usage(tenant,memory_id,created_at DESC)"#) { let _=exec_sql(db,"ROLLBACK"); return "" }
     for hit in shared {
-        let row=FleetUsageRecord{tenant:tenant.clone(),memory_id:hit.id.clone(),query:req.query.clone(),score:hit.score,session_id:req.session_id.clone()}
-        if !write_step(db,"INSERT INTO fleet_shared_usage(tenant,memory_id,query,score,event,session_id,created_at) VALUES(?1->>'tenant',?1->>'memory_id',?1->>'query',cast(?1->>'score' AS REAL),'injected',?1->>'session_id',strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))",std.json.encode(row)) || scalar(db,"SELECT changes()")!=1 { return "" }
+        let row=FleetUsageRecord{tenant:tenant.clone(),memory_id:hit.id.clone(),query:req.query.clone(),score:hit.score,session_id:req.session_id.clone(),created_at:stamp.clone()}
+        if !write_step(db,"INSERT INTO fleet_shared_usage(tenant,memory_id,query,score,event,session_id,created_at) VALUES(?1->>'tenant',?1->>'memory_id',?1->>'query',cast(?1->>'score' AS REAL),'injected',?1->>'session_id',?1->>'created_at')",std.json.encode(row)) || scalar(db,"SELECT changes()")!=1 { let _=exec_sql(db,"ROLLBACK"); return "" }
     }
-    if !exec_sql(db,"COMMIT") { return "" }
+    if !exec_sql(db,"COMMIT") { let _=exec_sql(db,"ROLLBACK"); return "" }
     std.json.encode(local)
 }
 

@@ -1,10 +1,68 @@
 """Offline Sleep operator path; compare repeated shadow, apply and conflict-aware undo."""
 from reader import ROOT, Path, isolate, tempfile, subprocess, json, add
 from unittest.mock import patch
-import contextlib, io, sys
+import contextlib, io, os, sys
+
+PROPOSALS_SQL = (
+    'select kind,src_id,dst_id,status,round(score,9),evidence_count,rationale,details_json '
+    'from sleep_proposals order by kind,src_id,dst_id,rationale'
+)
+SUMMARIES_SQL = 'select source_signature,title,summary_text,status from summary_candidates order by source_signature'
+CLAIMS_SQL = (
+    'select c.source_signature,cl.ordinal,cl.claim_text from summary_candidate_claims cl '
+    'join summary_candidates c using(candidate_id) order by c.source_signature,cl.ordinal'
+)
+SOURCES_SQL = (
+    'select c.source_signature,s.claim_ordinal,s.memory_id,s.excerpt from summary_candidate_sources s '
+    'join summary_candidates c using(candidate_id) order by c.source_signature,s.claim_ordinal'
+)
+
+
+def table_rows(conn, sql, decode=()):
+    rows = []
+    for row in conn.execute(sql):
+        values = list(row)
+        for index in decode:
+            values[index] = json.loads(values[index])
+        rows.append(tuple(values))
+    return rows
+
+
+def compare_state(con, native):
+    for sql, label, decode in (
+        (PROPOSALS_SQL, 'sleep_proposals', (7,)),
+        (SUMMARIES_SQL, 'summary_candidates', ()),
+        (CLAIMS_SQL, 'summary_candidate_claims', ()),
+        (SOURCES_SQL, 'summary_candidate_sources', ()),
+    ):
+        assert table_rows(con, sql, decode) == table_rows(native._conn, sql, decode), label
+    for sql in (
+        'select id,state from memories order by id',
+        'select src_id,dst_id,witness_key,score from sleep_association_evidence order by witness_key',
+        'select src_id,dst_id,relation,round(weight,6),evidence_count from edges order by src_id,dst_id,relation',
+    ):
+        assert list(map(tuple, con.execute(sql))) == list(map(tuple, native._conn.execute(sql))), sql
+
+
+def run_pair(cli, con, native, ref, db, tmp, *args):
+    stream = io.StringIO()
+    with patch.object(sys, 'argv', ['cortex', '--db', str(ref), *args]), contextlib.redirect_stdout(stream):
+        assert cli.main() == 0
+    want = json.loads(stream.getvalue())
+    p = subprocess.run([ROOT / 'cortex-bin', '--db', db, *args],
+                       env={'PATH': '', 'HOME': tmp}, text=True, capture_output=True, timeout=12)
+    assert p.returncode == 0, (args, want, p.returncode, p.stderr)
+    got = json.loads(p.stdout)
+    for obj, connection in ((want, con), (got, native._conn)):
+        uid = obj.pop('run_id')
+        row = connection.execute('select cutoff_at,status from sleep_runs where run_id=?', (uid,)).fetchone()
+        assert obj.pop('cutoff_at') == row[0] and row[1] == obj['status']
+    assert want == got, (want, got)
+    compare_state(con, native)
+    return want
+
 
 with tempfile.TemporaryDirectory() as tmp:
-    import os
     for key in ('CORTEX_SLEEP_ENDPOINT','CORTEX_SLEEP_MODEL','CORTEX_SLEEP_REFLECTION_TOKEN_BUDGET'):
         os.environ.pop(key,None)
     Store=isolate(tmp)
@@ -36,11 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
             row=connection.execute('select cutoff_at,status from sleep_runs where run_id=?',(uid,)).fetchone()
             if not undo: assert obj.pop('cutoff_at')==row[0] and row[1]==obj['status']
         assert want==got,(want,got)
-        for sql in ('select id,state from memories order by id','select src_id,dst_id,witness_key,score from sleep_association_evidence order by witness_key',
-                    'select kind,status,evidence_count,rationale from sleep_proposals order by kind,status',
-                    'select source_signature,status from summary_candidates order by source_signature',
-                    'select src_id,dst_id,relation,round(weight,6),evidence_count from edges order by src_id'):
-            assert list(map(tuple,con.execute(sql)))==list(map(tuple,native._conn.execute(sql))),sql
+        compare_state(con,native)
         return ids
     # Malformed or transport-capable requests cannot consume replay evidence.
     before=list(native._conn.iterdump())
@@ -69,3 +123,107 @@ with tempfile.TemporaryDirectory() as tmp:
     assert native._conn.execute("select status from sleep_runs where run_id=?",(ids[1],)).fetchone()[0]=='revert_partial'
     store.close();native.close()
     print('paired sleep shadow, session dedupe, lifecycle, co-use, apply and repeated undo passed')
+
+with tempfile.TemporaryDirectory() as tmp:
+    for key in ('CORTEX_SLEEP_ENDPOINT','CORTEX_SLEEP_MODEL','CORTEX_SLEEP_REFLECTION_TOKEN_BUDGET'):
+        os.environ.pop(key,None)
+    Store=isolate(tmp)
+    from _cortex_bench_src import cli
+    ref=Path(tmp)/'ref.db'; db=Path(tmp)/'native.db'
+    store=Store(ref); native=Store(db); db.chmod(0o600)
+    a,b,c,d=[add(store,t) for t in [
+        'The lantern uses a copper wick in the shed.',
+        'The harbor gate closes at dusk.',
+        'This ambiguous note mentions the lantern.',
+        'The slate roof has copper trim.']]
+    con=store._conn
+    con.execute("update memories set context_mode='context_dependent',metadata_completeness=.4,scope_json='{}',entities_json='',source_context='',preconditions_json='' where id=?",(a,))
+    con.execute("update memories set context_mode='context_dependent',metadata_completeness=.2,scope_json='{}',entities_json='[\"lantern\"]',source_context='shed',preconditions_json='{}' where id=?",(b,))
+    con.execute("update memories set context_mode='standalone',metadata_completeness=1.0,scope_json='{}',entities_json='',source_context=' \t ',preconditions_json='{}' where id=?",(c,))
+    con.execute("update memories set context_mode='standalone',metadata_completeness=1.0,scope_json='{}',entities_json='',source_context='shed',preconditions_json='{}' where id=?",(d,))
+    con.commit(); con.backup(native._conn)
+    report=run_pair(cli,con,native,ref,db,tmp,'sleep')
+    assert report['context_review_candidates']==3,report
+    details={row[0]:json.loads(row[1]) for row in con.execute("select src_id,details_json from sleep_proposals where kind='context_review'")}
+    assert details[a]=={'automatic_rewrite':False,'missing':['scope','entities','source context','preconditions']},details[a]
+    assert details[b]=={'automatic_rewrite':False,'missing':['scope','preconditions']},details[b]
+    assert details[c]=={'automatic_rewrite':False,'missing':['scope','entities','source context','preconditions']},details[c]
+    assert d not in details
+    assert run_pair(cli,con,native,ref,db,tmp,'sleep')['context_review_candidates']==0
+    store.close(); native.close()
+    print('paired context review missing metadata, empty field defaults and whitespace trim passed')
+
+with tempfile.TemporaryDirectory() as tmp:
+    for key in ('CORTEX_SLEEP_ENDPOINT','CORTEX_SLEEP_MODEL','CORTEX_SLEEP_REFLECTION_TOKEN_BUDGET'):
+        os.environ.pop(key,None)
+    Store=isolate(tmp)
+    from _cortex_bench_src import cli
+    ref=Path(tmp)/'ref.db'; db=Path(tmp)/'native.db'
+    store=Store(ref); native=Store(db); db.chmod(0o600)
+    con=store._conn
+    for g in range(52):
+        for v in ('alpha','beta'):
+            uid=add(store,f'Beacon group {g} registers value {v}.')
+            con.execute("update memories set subject=?,predicate='beacon_code',object_value=? where id=?",(f'group-{g}',v,uid))
+    for v in range(4):
+        uid=add(store,f'Beacon calibration group records value {v}.')
+        con.execute("update memories set subject='group-100',predicate='beacon_code',object_value=? where id=?",(f'cal-{v}',uid))
+    con.commit(); con.backup(native._conn)
+    report=run_pair(cli,con,native,ref,db,tmp,'sleep')
+    assert report['interference_proposals']==55,report
+    store.close(); native.close()
+    print('paired interference group priority and fifty-group bound passed')
+
+with tempfile.TemporaryDirectory() as tmp:
+    for key in ('CORTEX_SLEEP_ENDPOINT','CORTEX_SLEEP_MODEL','CORTEX_SLEEP_REFLECTION_TOKEN_BUDGET'):
+        os.environ.pop(key,None)
+    Store=isolate(tmp)
+    from _cortex_bench_src import cli
+    ref=Path(tmp)/'ref.db'; db=Path(tmp)/'native.db'
+    store=Store(ref); native=Store(db); db.chmod(0o600)
+    con=store._conn
+    for group,count in enumerate((10,9,8,7)):
+        for v in range(count):
+            uid=add(store,f'Calibration beacon {group} records reading {v}.')
+            con.execute("update memories set subject=?,predicate='beacon_code',object_value=?,confidence=? where id=?",
+                        (f'beacon-{group}',f'value-{v}',.5+.01*v,uid))
+    con.commit(); con.backup(native._conn)
+    report=run_pair(cli,con,native,ref,db,tmp,'sleep')
+    assert report['interference_proposals']==100,report
+    store.close(); native.close()
+    print('paired interference top-eight claims, ordered groups and hundred-proposal cap passed')
+
+with tempfile.TemporaryDirectory() as tmp:
+    for key in ('CORTEX_SLEEP_ENDPOINT','CORTEX_SLEEP_MODEL','CORTEX_SLEEP_REFLECTION_TOKEN_BUDGET'):
+        os.environ.pop(key,None)
+    Store=isolate(tmp)
+    from _cortex_bench_src import cli
+    ref=Path(tmp)/'ref.db'; db=Path(tmp)/'native.db'
+    store=Store(ref); native=Store(db); db.chmod(0o600)
+    a,b,c,d,e,f=[add(store,t) for t in [
+        'Lantern solar cell powers the shed.',
+        'Lantern battery stores energy.',
+        'Roof slate trim is copper.',
+        'Glass lens focuses the beam.',
+        'The copper gate needs a hinge.',
+        'The blue lantern hangs near the pier.']]
+    con=store._conn
+    con.execute("update memories set subject='   ',predicate='power',object_value=' solar   cell ' where id=?",(a,))
+    con.execute("update memories set subject='Topic',predicate='power',object_value='battery' where id=?",(b,))
+    con.execute("update memories set subject='topic',predicate='power_source',object_value='  CELL ' where id=?",(c,))
+    con.execute("update memories set subject=' TOPIC ',predicate='power_source',object_value='cell' where id=?",(d,))
+    con.execute("update memories set content='  The   copper   gate\nneeds\ta hinge.  ',subject=NULL,predicate=NULL,object_value=NULL where id=?",(e,))
+    con.execute("update memories set subject=NULL,predicate=NULL,object_value=NULL where id=?",(f,))
+    con.execute("insert into edges values(?,?,'related',.5,2,'2000-01-01','2001-01-01')",(a,b))
+    con.execute("insert into edges values(?,?,'supports',.5,1,'2000-01-01','2001-01-01')",(c,d))
+    con.execute("insert into edges values(?,?,'co_used',.4,1,'2000-01-01','2001-01-01')",(e,f))
+    con.commit(); con.backup(native._conn)
+    report=run_pair(cli,con,native,ref,db,tmp,'sleep')
+    assert report['summary_candidates']==2,report
+    titles=[row[0] for row in con.execute('select title from summary_candidates order by title')]
+    assert titles==['Evidence bundle · co used','Evidence bundle · related'],titles
+    assert [row[0] for row in con.execute("select excerpt from summary_candidate_sources where memory_id=?",(e,))]==[
+        'The copper gate needs a hinge.']
+    assert not con.execute("select 1 from summary_candidates where summary_text like '%Roof%' or summary_text like '%Glass%'").fetchall()
+    store.close(); native.close()
+    print('paired summary normalization, casefold skip, title fallback and source excerpts passed')
