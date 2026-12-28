@@ -1,0 +1,304 @@
+namespace cortex
+
+struct Daemon { path:str, assets:str, auth:str, hosts:str, upstream:u64, attempts:Vec<i64>, had_auth:bool }
+struct ServiceRequest { method:str, target:str, headers:Vec<str>, body:Vec<u8> }
+
+fn service_header(lines:Vec<str>,name:str) -> str {
+    for line in lines {
+        if line.len()>name.len() && line.byte(name.len())==58 && lower_ascii(line.split(":")[0])==name {
+            return cut_text(line,name.len()+1,line.len()).trim().clone()
+        }
+    }
+    ""
+}
+
+fn service_head(code:u64,headers:str,size:u64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $code \r\nContent-Length: $size\r\nConnection: close\r\n$headers")
+    if !lower_ascii(headers).starts_with("cache-control:") && !lower_ascii(headers).contains("\r\ncache-control:") { out.push_str("Cache-Control: no-store\r\n") }
+    out.push_str("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n")
+    out.push_str("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data:; worker-src 'self' blob:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\r\n")
+    out
+}
+
+fn service_json(code:u64,body:str,cookie:str) -> std.bytes.Bytes {
+    let headers="Content-Type: application/json; charset=utf-8\r\n"
+    if !cookie.is_empty() { headers.push("Set-Cookie: cortex_session=$cookie\r\n") }
+    let out=service_head(code,headers,body.len())
+    out.push_str(body)
+    out
+}
+
+fn service_error(code:u64,message:str) -> std.bytes.Bytes {
+    service_json(code,"{\"error\":${std.json.encode(message)}}","")
+}
+
+priv fn service_missing() -> std.bytes.Bytes {
+    let out=service_head(404,"Content-Type: text/plain; charset=utf-8\r\n",9)
+    out.push_str("not found")
+    out
+}
+
+priv fn service_asset(root:str,path:str) -> std.bytes.Bytes needs { ServiceIO } {
+    let name=cut_text(path,1,path.len())
+    if path.starts_with("/vendor/") {
+        name=pulse_decode(name,false)
+        if name.contains("\\\\") || !lower_ascii(name).ends_with(".js") { return service_missing() }
+    }
+    let mime="text/html; charset=utf-8"
+    let cache=false
+    if path=="/" { name="dashboard.html" }
+    else if path=="/phone" || path=="/pulse" { name.push(".html") }
+    else if path=="/dashboard.css" { mime="text/css; charset=utf-8"; cache=true }
+    else if path=="/dashboard.js" || path.starts_with("/vendor/") { mime="text/javascript; charset=utf-8"; cache=true }
+    else if path=="/favicon.svg" { mime="image/svg+xml" }
+    else if path=="/favicon.ico" { mime="image/x-icon" }
+    else if path=="/apple-touch-icon.png" { mime="image/png" }
+    else { return service_missing() }
+    let dir=terminated(root)
+    let empty:Vec<u8>=[]
+    let n=ServiceIO.asset(dir.view_of(),std.bytes.of_str(name),mut empty.view_of_mut())
+    if n<0 { return service_missing() }
+    let buf:Vec<u8>=Vec.filled(n.to_u64()+8,0)
+    if ServiceIO.asset(dir.view_of(),std.bytes.of_str(name),mut buf.view_of_mut())!=n { return service_missing() }
+    let headers="Content-Type: $mime\r\n"
+    if cache {
+        let stamp=0u64
+        for i in 0..8 { stamp=stamp*256+buf[i].to_u64() }
+        headers.push("Cache-Control: public, max-age=86400\r\nETag: \"$stamp-$n\"\r\n")
+    }
+    let out=service_head(200,headers,n.to_u64())
+    for i in 8..buf.len() { out.push_byte(buf[i]) }
+    out
+}
+
+priv fn upstream_down() -> std.bytes.Bytes {
+    service_json(503,r#"{"error":"snapshot unavailable","note":"python dashboard upstream is not running","schema_version":1}"#,"")
+}
+
+// Decode complete upstream chunks in place. Refuse incomplete framing,
+// unbounded extensions, trailers and ambiguous length/encoding combinations.
+priv fn service_chunks(mut buf:Vec<u8>,start:u64,end:u64) -> Option<u64> {
+    let read=start
+    let write=start
+    while read<end {
+        let size=0u64
+        let first=read
+        while read<end && buf[read]!=13 {
+            let digit=pulse_hex(buf[read])
+            if digit<0 || read-first>=8 { return .None }
+            size=size*16+digit.to_u64()
+            read+=1
+        }
+        if read==first || read+2>end || buf[read+1]!=10 { return .None }
+        read+=2
+        if read+size+2>end || buf[read+size]!=13 || buf[read+size+1]!=10 { return .None }
+        if size==0 {
+            if read+2!=end { return .None }
+            return .Some(write-start)
+        }
+        for i in 0..size { buf[write]=buf[read+i]; write+=1 }
+        read+=size+2
+    }
+    .None
+}
+
+priv fn service_forward(port:u64,req:ServiceRequest) -> std.bytes.Bytes needs { ServiceIO } {
+    if port==0 { return upstream_down() }
+    let query="${req.method} ${req.target} HTTP/1.1\r\nConnection: close\r\nContent-Length: ${req.body.len()}\r\n"
+    for name in ["host","cookie","authorization","x-forwarded-for","x-forwarded-proto","x-cortex-request","content-type"] {
+        let value=service_header(req.headers,name)
+        if !value.is_empty() { query.push("$name: $value\r\n") }
+    }
+    query.push("\r\n")
+    let wire=std.bytes.Bytes.new()
+    wire.push_str(query)
+    for byte in req.body { wire.push_byte(byte) }
+    let buf:Vec<u8>=Vec.filled(8388608+65537,0)
+    let n=ServiceIO.exchange(port,wire.view_of(),mut buf.view_of_mut())
+    if n<4 { return upstream_down() }
+    let header=std.bytes.Bytes.new()
+    let start=0u64
+    for i in 0..std.num.min(n.to_u64(),65536u64) {
+        if i>=3 && buf[i-3]==13 && buf[i-2]==10 && buf[i-1]==13 && buf[i]==10 { start=i+1; break }
+        header.push_byte(buf[i])
+    }
+    if start==0 || n.to_u64()-start>8388608 { return upstream_down() }
+    let raw=header.to_str() ?? return upstream_down()
+    let lines=raw.split("\r\n")
+    let status=lines[0].split(" ")
+    if status.len()<2 { return upstream_down() }
+    let code=std.num.parse_u64(status[1]) ?? 0
+    if code<200 || code>599 { return upstream_down() }
+    let encoding=lower_ascii(service_header(lines,"transfer-encoding"))
+    let count=n.to_u64()-start
+    let length=service_header(lines,"content-length")
+    if !encoding.is_empty() {
+        if status[0]!="HTTP/1.1" || encoding!="chunked" || !length.is_empty() { return upstream_down() }
+        count=service_chunks(mut buf,start,n.to_u64()) ?? return upstream_down()
+    }
+    if req.method!="HEAD" && !length.is_empty() && (std.num.parse_u64(length) ?? 99999999)!=count { return upstream_down() }
+    let headers=""
+    for line in lines {
+        let key=lower_ascii(line.split(":")[0])
+        if key=="content-type" || key=="cache-control" || key=="etag" || key=="location" || key=="www-authenticate" || key=="vary" || key=="last-modified" || key=="set-cookie" {
+            if !safe_field(line) { return upstream_down() }
+            headers.push("$line\r\n")
+        }
+    }
+    let out=service_head(code,headers,count)
+    for i in 0..count { out.push_byte(buf[start+i]) }
+    out
+}
+
+priv fn service_host(value:str) -> str {
+    let text=lower_ascii(value.trim())
+    if text.starts_with("[") {
+        let head=text.split("]")[0].clone()
+        return "$head]"
+    }
+    text.split(":")[0].trim().clone()
+}
+
+priv fn service_route(mut server:Daemon,req:ServiceRequest) -> std.bytes.Bytes needs { ServiceIO,SQLite,std.os.Libc,std.sys.Fs } {
+    let path=req.target.split("?")[0].clone()
+    let asset=req.method=="GET" && (path=="/" || path=="/phone" || path=="/pulse" || path=="/dashboard.css" || path=="/dashboard.js" || path=="/favicon.svg" || path=="/favicon.ico" || path=="/apple-touch-icon.png" || path.starts_with("/vendor/"))
+    let get=req.method=="GET" && (path=="/api/auth/status" || path=="/api/pulse" || path=="/api/health")
+    let post=req.method=="POST" && (path=="/api/auth/login" || path=="/api/auth/logout" || path=="/api/auth/change-password")
+    if !asset && !get && !post { return service_forward(server.upstream,req) }
+    let host=service_host(service_header(req.headers,"host"))
+    let allowed=false
+    for item in server.hosts.split(",") {
+        if !host.is_empty() && service_host(item)==host { allowed=true }
+    }
+    if !allowed { return service_error(403,"host not allowed") }
+    if asset { return service_asset(server.assets,path) }
+    if service_auth(mut server,path,req) is .Some(reply) { return reply }
+    if path=="/api/health" {
+        let health=viewer_health(server.path)
+        if health.is_empty() { return service_error(503,"store unavailable") }
+        return service_json(200,health,"")
+    }
+    let query=if req.target.len()>path.len() { cut_text(req.target,path.len()+1,req.target.len()) } else { "" }
+    let db=surface_open(server.path,false)
+    defer { if db!=0 { let _=SQLite.close(db) } }
+    let problem="pulse read failed"
+    if db==0 { problem=service_problem(0,server.path) }
+    else if exec_sql(db,"PRAGMA query_only=ON; BEGIN") {
+        problem=service_problem(db,server.path)
+        if problem.is_empty() {
+            let cells=pulse_query_dim(query,"cols",40)*pulse_query_dim(query,"rows",6)
+            let body=pulse_snapshot(db,cells.to_u64())
+            if !body.is_empty() { return service_json(200,body,"") }
+            problem="pulse read failed"
+        }
+    }
+    service_json(503,"{\"error\":\"store unavailable\",\"note\":${std.json.encode(problem)},\"schema_version\":1}","")
+}
+
+priv fn service_read(fd:i32,mut server:Daemon) -> std.bytes.Bytes needs { Loopback,ServiceIO,SQLite,std.os.Libc,std.sys.Fs } {
+    let data=std.bytes.Bytes.new()
+    let chunk:Vec<u8>=Vec.filled(8192,0)
+    let end=0u64
+    let deadline=ServiceIO.now()+5
+    while end==0 {
+        let n=Loopback.receive(fd,mut chunk.view_of_mut())
+        if n<=0 || ServiceIO.now()>deadline { return service_error(400,"invalid request") }
+        for i in 0..n.to_u64() {
+            data.push_byte(chunk[i])
+            let k=data.len()
+            if end==0 && k>=4 && data.byte(k-4)==13 && data.byte(k-3)==10 && data.byte(k-2)==13 && data.byte(k-1)==10 { end=k }
+        }
+        if end>32768 || (end==0 && data.len()>=32768) { return service_error(431,"headers too large") }
+    }
+    let head=std.bytes.Bytes.new()
+    for i in 0..end { head.push_byte(data.byte(i)) }
+    let raw=head.to_str() ?? return service_error(400,"invalid request")
+    let lines=raw.split("\r\n")
+    let parts=lines[0].split(" ")
+    if parts.len()!=3 || !safe_field(lines[0]) || !parts[1].starts_with("/") || (parts[2]!="HTTP/1.1" && parts[2]!="HTTP/1.0") { return service_error(400,"invalid request") }
+    let seen:Vec<str>=[]
+    let length=0u64
+    for i in 1..lines.len() {
+        let line=lines[i]
+        if line.is_empty() { continue }
+        let key=lower_ascii(line.split(":")[0])
+        if key.is_empty() || !line.contains(":") || !safe_field(line) || key.contains(" ") || seen.contains(key) || key=="transfer-encoding" { return service_error(400,"invalid request") }
+        seen.push(key.clone())
+        if key=="content-length" { length=std.num.parse_u64(service_header(lines,key)) ?? return service_error(400,"invalid request") }
+    }
+    if !seen.contains("host") { return service_error(400,"invalid request") }
+    if length>2097152 { return service_error(413,"request too large") }
+    while data.len()<end+length {
+        let n=Loopback.receive(fd,mut chunk.view_of_mut())
+        if n<=0 || ServiceIO.now()>deadline { return service_error(400,"invalid request") }
+        for i in 0..n.to_u64() { data.push_byte(chunk[i]) }
+    }
+    if data.len()!=end+length { return service_error(400,"invalid request") }
+    let body:Vec<u8>=[]
+    for j in end..data.len() { body.push(data.byte(j)) }
+    let req=ServiceRequest { method:parts[0].clone(),target:parts[1].clone(),headers:lines.clone(),body }
+    service_route(mut server,req)
+}
+
+fn service_serve(args:Vec<str>,mut launch:Vec<str>) -> u8 needs { CueRegex,Loopback,ServiceIO,SQLite,std.os.Libc,std.sys.Fs,std.sys.Env,std.sys.Stdio } {
+    let home=std.sys.Env.var("HERMES_HOME") ?? "${home_path()}/.hermes"
+    let path=std.sys.Env.var("CORTEX_DB") ?? "$home/cortex/cortex.db"
+    let bind="127.0.0.1:8090"
+    let assets=std.sys.Env.var("CORTEX_ASSET_DIR") ?? "."
+    let serve=false
+    let i=1u64
+    while i<args.len() {
+        let flag=args[i].clone(); i+=1
+        if flag=="serve" && !serve { serve=true; continue }
+        let key=flag.split("=")[0].clone()
+        let value=""
+        if flag.len()>key.len() { value=cut_text(flag,key.len()+1,flag.len()) }
+        else if i<args.len() { value=args[i].clone(); i+=1 }
+        if value.is_empty() { return 2 }
+        if key=="--db" { path=value.clone() }
+        else if key=="--assets" { assets=value.clone() }
+        else if key=="--bind" { bind=value.clone() }
+        else { return 2 }
+    }
+    if !serve || !bind.starts_with("127.0.0.1:") { return 2 }
+    let port=std.num.parse_u64(cut_text(bind,10,bind.len())) ?? return 2
+    path=expand_home(path)
+    let split=0u64
+    for j in 0..path.len() { if path.byte(j)==47 { split=j+1 } }
+    let auth=std.sys.Env.var("CORTEX_DASHBOARD_AUTH_FILE") ?? "${cut_text(path,0,split)}dashboard-auth.json"
+    let hosts=env_non_empty("CORTEX_DASHBOARD_ALLOWED_HOSTS") ?? "127.0.0.1,localhost"
+    let upstream=0u64
+    if std.sys.Env.var("CORTEX_PYTHON_UPSTREAM") is .Some(url) {
+        let prefix="http://127.0.0.1:"
+        if !url.starts_with(prefix) { return 2 }
+        upstream=std.num.parse_u64(trim_slash(cut_text(url,prefix.len(),url.len()))) ?? return 2
+        if upstream==0 || upstream>65535 || upstream==port { return 2 }
+    }
+    // Use the shared dashboard dispatcher so the viewer owns its auth and UI.
+    // Only validated path/port values cross this boundary. Never request review.
+    if std.sys.Env.var_bytes("CORTEX_VIEW_TOKEN").is_some() {
+        if upstream!=0 || std.sys.Env.var_bytes("CORTEX_DASHBOARD_AUTH_FILE").is_some() { return 2 }
+        let token=std.sys.Env.var("CORTEX_VIEW_TOKEN") ?? ""
+        if token.len()<32 || token.len()>128 || port<1024 || port>65535 { return 2 }
+        let _=ServiceIO.start()
+        launch.push("--db"); launch.push(path.clone()); launch.push("dashboard")
+        launch.push("--port"); launch.push("$port"); launch.push("--no-open")
+        return 0
+    }
+    let require_auth=std.sys.Env.var_bytes("CORTEX_DASHBOARD_AUTH_FILE").is_some()
+    let server=Daemon { path,assets:expand_home(assets),auth:expand_home(auth),hosts,upstream,attempts:[],had_auth:require_auth }
+    let _=ServiceIO.start()
+    let actual:Vec<u64>=[0]
+    let socket=ServiceIO.listen(port,mut actual.view_of_mut())
+    if socket<0 || actual[0]==upstream { return 1 }
+    std.sys.Stdio.eprintln("cortex-http listening on 127.0.0.1:${actual[0]}")
+    while true {
+        let fd=Loopback.accept(socket)
+        if fd == -2 { return 0 }
+        if fd<0 { return 1 }
+        let response=service_read(fd,mut server)
+        let _=Loopback.finish(fd,response.view_of())
+    }
+    0
+}

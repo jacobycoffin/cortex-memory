@@ -13,7 +13,7 @@ fn headless_query(sleep: bool, procedures: bool) -> str {
     }
     sql.push(r#"WITH instruments AS (SELECT "#)
     sql.push(r#"count(*) FILTER(WHERE state='active') AS active,count(*) FILTER(WHERE state='cold') AS cold, "#)
-    sql.push(r#"count(*) FILTER(WHERE state='archived') AS archived,count(*) FILTER(WHERE state NOT IN ('active','cold','archived')) AS other, "#)
+    sql.push(r#"count(*) FILTER(WHERE state='archived') AS archived,count(*) FILTER(WHERE state IS NULL OR state NOT IN ('active','cold','archived')) AS other, "#)
     sql.push(r#"nullif(count(*) FILTER(WHERE state='active' AND kind='procedure'),0) AS known, "#)
     sql.push(r#"(SELECT nullif(count(DISTINCT memory_id),0) FROM access_log WHERE event IN ('retrieved','selected','injected') "#)
     sql.push(r#"AND datetime(created_at)>=datetime('now','-7 days')) AS recalled, "#)
@@ -24,7 +24,7 @@ fn headless_query(sleep: bool, procedures: bool) -> str {
     sql.push(r#"SELECT json_object('schema_version',1,'memories',json_object('active',active,'cold',cold,'archived',archived,'other',other), "#)
     sql.push(r#"'recalled_7d',recalled,'graded',graded,'procedures',json_object('total',measured,'graded',measured,'known',known), "#)
     sql.push(r#"'health',json_object('readable',json('true'),'journal_mode',(SELECT journal_mode FROM pragma_journal_mode), "#)
-    sql.push(r#"'store_schema_version',(SELECT value FROM meta WHERE key='schema_version'), "#)
+    sql.push(r#"'store_schema_version',(SELECT CAST(value AS TEXT) FROM meta WHERE key='schema_version'), "#)
     sql.push(r#"'note',CASE WHEN measured IS NULL AND known IS NOT NULL THEN 'procedures are stored but none has been graded yet' "#)
     sql.push(r#"WHEN recalled IS NULL OR graded IS NULL OR measured IS NULL THEN 'not measurable yet' END), "#)
     sql.push(r#"'note',CASE WHEN active+cold+archived+other=0 THEN 'the store is empty' END) FROM instruments "#)

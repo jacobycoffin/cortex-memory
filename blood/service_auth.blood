@@ -1,0 +1,176 @@
+namespace cortex
+
+@derive(std.Json)
+struct ServiceAuth {
+    username:str, salt:str, password_hash:str, session_secret:str,
+    session_version:i64, iterations:i64, must_change_password:bool
+}
+@derive(std.Json)
+struct SessionClaims { exp:i64, iat:i64, u:str, v:i64 }
+
+priv fn auth_decode(input:str) -> Vec<u8> {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out:Vec<u8>=[]
+    let bits=0u64
+    let acc=0u64
+    for i in 0..input.len() {
+        let c=input.byte(i)
+        let digit=0u64
+        while digit<64 && alphabet.byte(digit)!=c { digit+=1 }
+        if digit==64 { return [] }
+        acc=acc*64+digit; bits+=6
+        if bits>=8 {
+            bits-=8
+            let divisor=1u64
+            for j in 0..bits { divisor*=2 }
+            out.push((acc/divisor).to_u8()); acc=acc%divisor
+        }
+    }
+    if bits>=6 || acc!=0 { return [] }
+    out
+}
+
+priv fn auth_text(data:Vec<u8>,n:u64) -> str {
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..n { bytes.push_byte(data[i]) }
+    bytes.to_str() ?? ""
+}
+
+priv fn auth_signature(state:ServiceAuth,encoded:str) -> str needs { ServiceIO } {
+    let key=auth_decode(state.session_secret)
+    let digest:Vec<u8>=Vec.filled(32,0)
+    if ServiceIO.mac(key.view_of(),std.bytes.of_str(encoded),mut digest.view_of_mut())!=1 { return "" }
+    base64url(digest)
+}
+
+priv fn auth_session(state:ServiceAuth,header:str,now:i64) -> bool needs { ServiceIO } {
+    let token=""
+    for part in header.split(";") {
+        let field=part.trim()
+        if field.starts_with("cortex_session=") { token=cut_text(field,15,field.len()) }
+    }
+    let pieces=token.split(".")
+    if pieces.len()!=2 || token.len()>4096 { return false }
+    let expected=auth_signature(state,pieces[0])
+    if ServiceIO.equal(std.bytes.of_str(expected),std.bytes.of_str(pieces[1]))!=1 { return false }
+    let data=auth_decode(pieces[0])
+    let claims=std.json.decode<SessionClaims>(auth_text(data,data.len())) catch { std.json.Bad { .. } => return false }
+    claims.exp>now && claims.v==state.session_version && claims.u==state.username
+}
+
+priv fn auth_issue(state:ServiceAuth,now:i64,secure:bool,changed:bool) -> std.bytes.Bytes needs { ServiceIO } {
+    let user=std.json.encode(state.username)
+    let raw="{\"exp\":${now+43200},\"iat\":$now,\"u\":$user,\"v\":${state.session_version}}"
+    let data:Vec<u8>=[]
+    for i in 0..raw.len() { data.push(raw.byte(i)) }
+    let encoded=base64url(data)
+    let signature=auth_signature(state,encoded)
+    if signature.is_empty() { return service_error(500,"dashboard auth file is unreadable") }
+    let cookie="$encoded.$signature; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200"
+    if secure { cookie.push("; Secure") }
+    let field=if changed { "success" } else { "authenticated" }
+    service_json(200,"{\"$field\":true,\"username\":$user,\"must_change_password\":${std.json.encode(state.must_change_password)}}",cookie)
+}
+
+priv fn auth_password(state:ServiceAuth,user:str,password:str) -> bool needs { SQLite,ServiceIO } {
+    if scalar_count(user)>128 || scalar_count(password)>256 { return false }
+    let salt=auth_decode(state.salt)
+    let expected=auth_decode(state.password_hash)
+    let actual:Vec<u8>=Vec.filled(32,0)
+    if SQLite.derive(std.bytes.of_str(password),salt.view_of(),mut actual.view_of_mut())!=1 { return false }
+    let same=ServiceIO.equal(actual.view_of(),expected.view_of())
+    ServiceIO.equal(std.bytes.of_str(user),std.bytes.of_str(state.username))==1 && same==1
+}
+
+priv fn auth_admit(mut server:Daemon,now:i64) -> bool {
+    let recent:Vec<i64>=[]
+    for t in server.attempts { if t>now-300 { recent.push(t) } }
+    if recent.len()>=8 { return false }
+    recent.push(now); server.attempts=recent
+    true
+}
+
+priv fn auth_change(path:str,prior:str,state:ServiceAuth,password:str,now:i64,secure:bool) -> std.bytes.Bytes needs { SQLite,ServiceIO } {
+    let chars=scalar_count(password)
+    if chars<12 { return service_error(400,"Use at least 12 characters.") }
+    if chars>256 { return service_error(400,"Password is too long.") }
+    if lower_ascii(password).contains(lower_ascii(state.username)) { return service_error(400,"Password cannot contain the username.") }
+    let random:Vec<u8>=Vec.filled(128,0)
+    let hash:Vec<u8>=Vec.filled(32,0)
+    if SQLite.entropy(mut random.view_of_mut())!=1 { return service_error(500,"could not update the password") }
+    let salt:Vec<u8>=[]
+    let secret:Vec<u8>=[]
+    for j in 0..16 { salt.push(random[j]) }
+    for j in 16..48 { secret.push(random[j]) }
+    if SQLite.derive(std.bytes.of_str(password),salt.view_of(),mut hash.view_of_mut())!=1 { return service_error(500,"could not update the password") }
+    let next=ServiceAuth { username:state.username.clone(),salt:base64url(salt),password_hash:base64url(hash),session_secret:base64url(secret),session_version:state.session_version+1,iterations:310000,must_change_password:false }
+    let json=std.json.encode(next)
+    let data="{\"version\":1,${cut_text(json,1,json.len())}"
+    let name=terminated(path)
+    if SQLite.auth_swap(name.view_of(),std.bytes.of_str(prior),std.bytes.of_str(data))!=1 { return service_error(500,"could not update the password") }
+    auth_issue(next,now,secure,true)
+}
+
+// Only authenticated reads continue to the store. A disappearing credential file
+// cannot switch a running authenticated daemon into an open one.
+fn service_auth(mut server:Daemon,path:str,req:ServiceRequest) -> Option<std.bytes.Bytes> needs { ServiceIO,SQLite } {
+    let post=req.method=="POST"
+    if post && service_header(req.headers,"x-cortex-request")!="1" { return .Some(service_error(403,"request verification failed")) }
+    let name=terminated(server.auth)
+    let buf:Vec<u8>=Vec.filled(65537,0)
+    let n=SQLite.private_read(name.view_of(),mut buf.view_of_mut())
+    let status=path=="/api/auth/status"
+    let logout=path=="/api/auth/logout"
+    let expired="; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    if n==0 && !server.had_auth {
+        if status { return .Some(service_json(200,r#"{"auth_enabled":false,"authenticated":true,"must_change_password":false,"username":""}"#,"")) }
+        if logout { return .Some(service_json(200,r#"{"success":true}"#,expired)) }
+        if post { return .Some(service_error(400,"authentication is disabled")) }
+        return .None
+    }
+    server.had_auth=true
+    if n<=0 { return .Some(service_error(500,"dashboard auth file is unreadable")) }
+    let raw=auth_text(buf,n.to_u64())
+    let state=std.json.decode<ServiceAuth>(raw) catch { std.json.Bad { .. } => return .Some(service_error(500,"dashboard auth file is incomplete")) }
+    if state.iterations!=310000 || state.session_version<1 || state.session_version>2147483646 || state.username.is_empty() || auth_decode(state.session_secret).len()!=32 || auth_decode(state.salt).len()!=16 || auth_decode(state.password_hash).len()!=32 {
+        return .Some(service_error(500,"dashboard auth file is incomplete"))
+    }
+    let now=ServiceIO.now()
+    let login=path=="/api/auth/login"
+    let ok=auth_session(state,service_header(req.headers,"cookie"),now)
+    let basic=service_header(req.headers,"authorization")
+    if !ok && !login && basic.starts_with("Basic ") {
+        let encoded=std.text.replace(std.text.replace(std.text.replace(cut_text(basic,6,basic.len()),"+","-"),"/","_"),"=","")
+        let data=auth_decode(encoded)
+        let pair=auth_text(data,data.len())
+        if pair.contains(":") && auth_admit(mut server,now) {
+            let user=pair.split(":")[0].clone()
+            ok=auth_password(state,user,cut_text(pair,user.len()+1,pair.len()))
+            if ok { server.attempts=[] }
+        }
+    }
+    if status {
+        let user=if ok { state.username.clone() } else { "" }
+        return .Some(service_json(200,"{\"auth_enabled\":true,\"authenticated\":${std.json.encode(ok)},\"username\":${std.json.encode(user)},\"must_change_password\":${std.json.encode(ok && state.must_change_password)}}",""))
+    }
+    if !login && !ok { return .Some(service_error(401,"authentication required")) }
+    if logout { return .Some(service_json(200,r#"{"success":true}"#,expired)) }
+    if !post {
+        if state.must_change_password { return .Some(service_json(403,r#"{"error":"password change required","must_change_password":true}"#,"")) }
+        return .None
+    }
+    if !auth_admit(mut server,now) { return .Some(service_error(429,"Too many attempts. Try again shortly.")) }
+    if req.body.len()>16384 { return .Some(service_error(400,"invalid JSON request")) }
+    let doc=std.json.Doc.parse(auth_text(req.body,req.body.len())) catch { std.json.Bad { .. } => return .Some(service_error(400,"invalid JSON request")) }
+    let root=doc.root()
+    if !root.is_object() { return .Some(service_error(400,"invalid JSON request")) }
+    let secure=lower_ascii(service_header(req.headers,"x-forwarded-proto"))=="https"
+    if login {
+        if !auth_password(state,json_str_field(root,"username") ?? "",json_str_field(root,"password") ?? "") { return .Some(service_error(401,"Username or password is incorrect.")) }
+        server.attempts=[]
+        return .Some(auth_issue(state,now,secure,false))
+    }
+    if !auth_password(state,state.username,json_str_field(root,"current_password") ?? "") { return .Some(service_error(400,"Current password is incorrect.")) }
+    server.attempts=[]
+    .Some(auth_change(server.auth,raw,state,json_str_field(root,"new_password") ?? "",now,secure))
+}

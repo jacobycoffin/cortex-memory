@@ -29,7 +29,7 @@ int32_t cortex_entropy(unsigned char *out,size_t n) {
 #endif
 }
 int32_t cortex_derive(const unsigned char *password,size_t n,const unsigned char *salt,size_t sn,unsigned char *out,size_t size) {
-    if(n!=23 || sn!=16 || size!=32) return 0;
+    if(!n || n>1024 || sn!=16 || size!=32) return 0;
 #ifdef __APPLE__
     return CCKeyDerivationPBKDF(kCCPBKDF2,(const char *)password,n,salt,sn,kCCPRFHmacAlgSHA256,310000,out,size)==kCCSuccess;
 #else

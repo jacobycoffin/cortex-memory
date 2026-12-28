@@ -161,6 +161,10 @@ fn pulse_http(path: str, query: str) -> str needs { SQLite, std.os.Libc } {
     if db == 0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
+    pulse_snapshot(db,cells)
+}
+
+fn pulse_snapshot(db:u64,cells:u64) -> str needs { SQLite } {
     let clock = select_rows(db,"SELECT CAST(strftime('%s','now') AS INTEGER)","",false)
     let times = try { std.json.decode<Vec<i64>>(clock)? } catch { std.json.Bad { .. } => return "" }
     if times.len() != 1 || times[0] < 0 { return "" }

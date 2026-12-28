@@ -250,7 +250,17 @@ fn apply(mut b: Brain, line: str) -> str needs { SQLite } fails { std.Malformed 
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let args = operator_args(std.os.args())
+    let raw=std.os.args()
+    if !raw.is_empty() && raw[0]=="--rust-service" {
+        provide { ServiceIO,Loopback,SQLite,CueRegex,std.os.Libc } {
+            let launch:Vec<str>=[]
+            let code=service_main(raw,mut launch)?
+            if code!=0 { std.os.exit(code) }
+            if launch.is_empty() { return }
+            raw=launch
+        }
+    }
+    let args = operator_args(raw)
     // Darwin aliases must be expanded before rank readers use SQLite NOFOLLOW.
     let db_args:Vec<str>=["--hermes-host","--batch","--client-v1","--write-db","--planned-rank","--rank-lines","--hybrid-lines"]
     if args.len()>=2 && (db_args.contains(args[0]) || (args[0]=="--db" && args.len()>=3 && args[2]!="stats")) {
@@ -790,7 +800,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
     }
     if args.len() == 2 && args[0] == "--init-db" {
         provide { std.os.Libc, SQLite } {
-            let ok = try { init_store(args[1])? } catch { std.os.Errno { .. } => false }
+            let ok = try { init_store(sqlite_path(args[1]))? } catch { std.os.Errno { .. } => false }
             if !ok { std.os.exit(1) }
             std.sys.Stdio.write_out("OK\n")?
         }

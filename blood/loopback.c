@@ -5,7 +5,7 @@
 #include <poll.h>
 #include <signal.h>
 
-// Only the standalone dashboard calls cortex_listen. Finish the request in
+// Both local servers finish the request in
 // progress before stopping; never touch the store from a signal handler.
 static volatile sig_atomic_t interrupted;
 static void interrupt_viewer(int sig) { (void)sig; interrupted = 1; }
@@ -14,8 +14,8 @@ static void interrupt_viewer(int sig) { (void)sig; interrupted = 1; }
 #include <sys/time.h>
 #include <unistd.h>
 
-int32_t cortex_listen(uint64_t port) {
-    if (port < 1024 || port > 65535) return -1;
+static int32_t listen_local(uint64_t port) {
+    if ((port && port < 1024) || port > 65535) return -1;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
     struct sockaddr_in addr = {0};
@@ -36,6 +36,22 @@ int32_t cortex_listen(uint64_t port) {
         return -1;
     }
     return s;
+}
+int32_t cortex_listen(uint64_t port) {
+    return port ? listen_local(port) : -1;
+}
+int32_t cortex_service_listen(uint64_t port, uint64_t *actual, size_t count) {
+    if (count!=1) return -1;
+    int fd=listen_local(port);
+    if (fd<0) return -1;
+    struct sockaddr_in addr={0};
+    socklen_t len=sizeof addr;
+    if (getsockname(fd,(struct sockaddr *)&addr,&len)<0) {
+        close(fd);
+        return -1;
+    }
+    *actual=ntohs(addr.sin_port);
+    return fd;
 }
 int32_t cortex_accept(int32_t s) {
     int fd;
@@ -85,4 +101,26 @@ int32_t cortex_finish(int32_t fd, const unsigned char *data, size_t n) {
         data += sent;
     }
     return close(fd);
+}
+
+#include <time.h>
+#include <stdio.h>
+int64_t cortex_service_now(void) { return time(NULL); }
+int32_t cortex_service_start(void) {
+    struct sigaction action = {0};
+    action.sa_handler = interrupt_viewer;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    signal(SIGHUP,SIG_IGN); // service reads auth and assets afresh per request
+    return isatty(STDOUT_FILENO);
+}
+int32_t cortex_service_pause(uint64_t ms) {
+    fflush(stdout);
+    while (!interrupted && ms) {
+        int step = ms > 50 ? 50 : (int)ms;
+        poll(NULL,0,step);
+        ms -= step;
+    }
+    return interrupted;
 }
