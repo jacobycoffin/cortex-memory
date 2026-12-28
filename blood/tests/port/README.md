@@ -34,7 +34,7 @@ cp "$D/../tmp.dW5SUKjQwm/clean/.native-lib/libsqlite3.a" .native-lib/
 "$P" -B tests/port/run.py hermes
 ```
 
-With no arguments the runner selects all 23 focused probes. Each takes the
+With no arguments the runner selects all 24 focused probes. Each takes the
 shared advisory lock separately. Do not wrap the runner in another lock.
 The initial direct CRUD test failed on the macOS /var symlink. The runner
 resolves temporary paths physically and keeps SQLite's no-follow check intact.
@@ -110,7 +110,7 @@ combined commit. Keep successful chat-backed P-CLI-01 and release parity open.
 
 ## Local evidence at eb94fb5
 
-Blood check and release build passed. All 23 named probes above passed
+Blood check and release build passed. All 24 named probes above passed
 across focused runs. The 15 sibling tips still pointed to the base at the
 integration check, so this evidence covers the baseline and these fixtures
 only. No sibling implementation was merged. The TSV contained 442 data rows
