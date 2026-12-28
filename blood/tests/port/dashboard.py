@@ -53,6 +53,8 @@ with tempfile.TemporaryDirectory() as home:
         a = add(store,'The workshop uses an amber lantern.')
         b = add(store,'The wick is made of linen.')
         assert store.add_edge(a,b,'related',evidence_type='manual',explanation='fixture')
+        with store._conn:
+            store._conn.execute("UPDATE memories SET approval_state='operator_approved' WHERE id IN (?,?)", (a,b))
         explanation = store.explain(a)
         before = store._conn.serialize()
         version = store._conn.execute('pragma data_version').fetchone()

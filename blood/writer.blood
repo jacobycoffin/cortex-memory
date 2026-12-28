@@ -122,6 +122,12 @@ fn present_tx(db: u64, uid: str, document: bool) -> bool needs { SQLite } {
 }
 
 fn change_tx(db: u64, op: str, uid: str, payload: str, grant: str) -> bool needs { SQLite, CueRegex } {
+    scoped_change_tx(db,op,uid,payload,grant,"","")
+}
+
+// Only the operator CLI passes a launch-bound project. A record ID alone
+// cannot grant a project, and composite scopes never match.
+priv fn scoped_change_tx(db:u64,op:str,uid:str,payload:str,grant:str,project_scope:str,channel_scope:str) -> bool needs { SQLite,CueRegex } {
     if !safe_field(uid) || uid.len() > 128 { return false }
     let holds = scalar(db,"SELECT count(*) FROM sqlite_master WHERE name='legal_holds'")
     if holds < 0 { return false }
@@ -133,9 +139,21 @@ fn change_tx(db: u64, op: str, uid: str, payload: str, grant: str) -> bool needs
         let prior=select_rows(db,"SELECT json_quote(content) FROM memory_versions WHERE memory_id=?1->>0 AND cast(version_id AS text)=?1->>1 AND system_to IS NOT NULL",profile_pair(uid,payload),true)
         let rows=try { std.json.decode<Vec<str>>(prior)? } catch { std.json.Bad { .. } => return false }
         if rows.len()!=1 { return false }
-        return change_tx(db,"correct",uid,rows[0],"technical")
+        return scoped_change_tx(db,"correct",uid,rows[0],"technical",project_scope,channel_scope)
     }
-    if op=="archive" || op=="restore" || op=="correct" || op=="link" { fence.push(" AND ${privacy_local()}") }
+    if op=="archive" || op=="restore" || op=="correct" || op=="link" {
+        if !channel_scope.is_empty() {
+            if !project_scope.is_empty() || channel_scope.len()>128 || !safe_field(channel_scope) || cue(channel_scope,r#"^[a-zA-Z0-9_.:-]+$"#)!=1 { return false }
+            let local=std.text.replace(privacy_local(),"scope_json='{}'","scope_json=json_object('channel','$channel_scope')")
+            fence.push(" AND source_type GLOB 'adapter:*' AND $local")
+        } else if project_scope.is_empty() {
+            fence.push(" AND ${privacy_local()}")
+        } else {
+            if project_scope.len()>128 || !safe_field(project_scope) || cue(project_scope,r#"^[a-zA-Z0-9_.:-]+$"#)!=1 { return false }
+            let local=std.text.replace(privacy_local(),"scope_json='{}'","scope_json=json_object('project','$project_scope')")
+            fence.push(" AND source_type='blood_local' AND $local")
+        }
+    }
     if op == "outcome" { return select_rows(db,"SELECT 1 FROM memories WHERE id=?1 AND state IN ('active','cold') AND ${privacy_local()}$fence",uid,true)=="[1]" && outcome_tx(db,uid,payload) }
     if op == "vault-note" { return document_tx(db,uid,payload,fence) }
     if op == "archive" || op == "restore" { return payload == "manual" && state_tx(db,uid,op,fence) }
@@ -212,6 +230,10 @@ priv fn batch_tx(db: u64, events: Vec<Vec<str>>) -> bool needs { SQLite, CueRege
 }
 
 fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str needs { SQLite, CueRegex, std.os.Libc } fails { std.os.Errno } {
+    write_operator_db(input_path,op,uid,payload,grant,"","")?
+}
+
+fn write_operator_db(input_path:str,op:str,uid:str,payload:str,grant:str,project_scope:str,channel_scope:str) -> str needs { SQLite,CueRegex,std.os.Libc } fails { std.os.Errno } {
     let path=sqlite_path(input_path)
     let reject = refused_write("",uid,payload)
     let events: Vec<Vec<str>> = []
@@ -254,7 +276,7 @@ fn write_db(input_path: str, op: str, uid: str, payload: str, grant: str) -> str
                     return "ERROR\n"
                 }
             }
-            if change_tx(db,op,uid,payload,grant) && exec_sql(db,"COMMIT") { result = "OK\n" }
+            if scoped_change_tx(db,op,uid,payload,grant,project_scope,channel_scope) && exec_sql(db,"COMMIT") { result = "OK\n" }
         }
     }
     if SQLite.close(db) != 0 { return "ERROR\n" }

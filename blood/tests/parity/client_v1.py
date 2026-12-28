@@ -108,6 +108,10 @@ with tempfile.TemporaryDirectory() as home:
     assert not call('recall',dict(query='astrolabe'))['results']
     assert call('review',dict(action='reject',id=proposal['id']),**cfg)
     assert call('review',dict(action='list'),**cfg)==[]
+    visible = call('stats')
+    assert 'archived' not in visible['states']
+    assert visible['memories']==sum(visible['states'].values())
+    assert 'episodes' not in visible and 'recall_runs' not in visible
     db.chmod(0o644)
     assert call('stats',rc=1)=='unavailable'
     store.close()

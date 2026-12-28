@@ -91,7 +91,8 @@ The original audit, historical differences and gate ledger remain unchanged.
   feed, explicit unavailable state, browser search/animation checks, and
   revocation of an open client. Linux and packaged Mac launch remain untested.
 - The source scan covers top-level Blood and C process calls, the launcher
-  and dynamic dependencies. Only libSystem appeared on this Mac. SQLite
+  and dynamic dependencies. It checks the exact self-launch arguments for
+  the isolated attention worker and rejects other process launches. Only libSystem appeared on this Mac. SQLite
   is static, optional ONNX Runtime uses dlopen, and the Python harness and
   pinned Rust CLI are test dependencies. This scan cannot exclude arbitrary
   indirect calls or identify every statically linked language.

@@ -2,9 +2,17 @@
 
 This work targets disposable, private v34 stores. The launch host selects the
 owner's database. A prompt, project name, browser header or model argument
-cannot grant a different identity. In particular, the native clients in this
-branch do not support authenticated multi-user switching or positive project
-grants. Isolate owners in separate private stores and restart the viewer with
+cannot grant a different identity. The native clients do not support
+authenticated multi-user switching.
+The launch host can bind an exact project with `CORTEX_BLOOD_PROJECT` for
+attention queries and single-record operator changes. A project-bound
+correction, archive, restore or link checks the exact local scope on each
+record. An omitted binding only permits unscoped changes. This setting is
+trusted process configuration and must never come from a model argument.
+For adapter records, use the exact launch channel in `CORTEX_BLOOD_CHANNEL`
+when correcting, reverting, archiving or restoring. Supplying both a project
+and a channel for those operations is refused.
+Isolate owners in separate private stores and restart the viewer with
 a fresh token when changing stores.
 
 ## Operator interface
@@ -62,9 +70,13 @@ JSON references and physical media sanitization are outside this certificate.
   a replacement for the mixed-class write veto. No provider auto-grants.
   Legacy receipt recovery recognizes API, AWS, GitHub, Google, JWT, private
   key and Slack placeholders only. Refusal persists an aggregate counter.
-* The viewer remains bearer-authenticated on IPv4 loopback. It checks Host,
+* The IPv4 loopback viewer accepts a bearer token or a local password session. It checks Host,
   Origin and duplicate headers and rejects forwarded identity. Leave review
-  writes off unless the operator explicitly enables them. The graph uses
+  writes off unless the operator explicitly enables them. With `--allow-review`,
+  the operator may also see and correct unpublished, unscoped technical
+  records created by the local Blood writer. History checks reject unrelated
+  versions, secrets and nontechnical content. This does not grant mobile
+  clients or providers access to those records. The graph uses
   eligible local rows and only edges between visible endpoints. Mixed stores
   get projected counts and no global reports or review queue. Full diagnostic
   reports require the entire visible set to fit, including history and proposal

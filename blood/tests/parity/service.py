@@ -186,6 +186,10 @@ with fixture() as (_, db, c):
                 p.wait()
     print('PASS headless, native init/write/restart, watch and signal stop', flush=True)
 
+    # Operator approval is required before the viewer can publish this CLI record.
+    with sqlite3.connect(fresh) as review:
+        review.execute("UPDATE memories SET approval_state='operator_approved' WHERE id=?", (saved['memory_id'],))
+    review.close()
     bearer = secrets.token_hex(32)
     for _ in range(2):
         with daemon(BLOOD, CORTEX_VIEW_TOKEN=bearer) as port:

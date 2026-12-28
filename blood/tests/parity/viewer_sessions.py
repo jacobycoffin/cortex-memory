@@ -115,7 +115,11 @@ with tempfile.TemporaryDirectory() as home:
         call('review/undo',dict(undo,confirm=False),403)
         call('review/undo',undo)
         assert store.get_memory(mid)['state']=='archived'
-        call('review/undo',undo,409)
+        # Archiving makes this store a partial view. Even an authenticated
+        # replay is denied before any details about the old review are shared.
+        call('review/undo',undo,403)
+        assert not call('snapshot')['review_writes_enabled']
+        assert store.get_memory(mid)['state']=='archived'
         assert call('auth/logout',{})['success'] and cookie=='cortex_session='
         call('snapshot',status=401)
         cookie=valid

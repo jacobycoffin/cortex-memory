@@ -6,7 +6,7 @@ fn host_profile(path:str) -> str needs { SQLite,CueRegex,std.os.Libc } fails { s
     let db=surface_open(path,false)
     if db==0 { return "" }
     defer SQLite.close(db)
-    if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if !exec_sql(db,"BEGIN") || provider_paused(db) || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
     let constraint="0"
     if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='constraints'")==1 {
         constraint="EXISTS(SELECT 1 FROM constraints c WHERE c.memory_id=m.id)"

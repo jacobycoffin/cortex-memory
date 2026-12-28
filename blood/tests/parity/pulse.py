@@ -115,9 +115,14 @@ with tempfile.TemporaryDirectory() as tmp:
         c.execute("update memories set state='archived' where id=?", (d,))
         c.execute("update memories set state='quarantined' where id=?", (q,))
         c.commit()
-        body = pulse('/api/pulse')
+        # Full-store counts are local operator data until the whole store is visible.
+        pulse('/api/pulse', 403)
+        pulse('/health', 403)
+        body = headless()
         assert body['status']['memories'] == {'active': 1, 'cold': 1, 'archived': 1, 'other': 1}
         assert body['note'] is None
+        with c:
+            c.execute("UPDATE memories SET approval_state='operator_approved', state=CASE WHEN id=? THEN 'cold' ELSE 'active' END", (b,))
         assert check_health()['memories']==4
         assert headless()==pulse('/api/pulse')
         assert body['buckets'] == [0] * 240

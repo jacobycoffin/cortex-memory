@@ -169,6 +169,7 @@ el('health').onclick=()=>{
 };
 async function refresh(){
   el('status').textContent=''; const next=await api('snapshot'); if(!next)return;
+  el('pulse').hidden=!passwordMode||!next.attention_learning;
   data=next;main.hidden=false;el('unlock').hidden=true;
   el('summary').textContent=data.stats.memories+' memories · '+data.stats.edges+' links';
   el('inbox').textContent='Review ('+data.pending.length+')';list();

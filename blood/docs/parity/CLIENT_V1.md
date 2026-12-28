@@ -16,7 +16,7 @@ Check the result as well as the exit status, especially for an archive miss.
 | Operation | Input | Result |
 | --- | --- | --- |
 | describe | none | supported operations, bounds and launch flags |
-| stats | `{}` | count and state summary without local paths |
+| stats | `{}` | visible counts and state summary without local paths. Mixed visibility omits unpartitioned episode, recall and proposal totals |
 | recall | `{"query":"violet lantern","limit":6}` | results with evidence IDs, scores, state and provenance. Limit defaults to 6 and caps at 25 |
 | explain | `{"id":"FULL_ID"}` | current version number, source, approval, confidence and outcome counts |
 | export | `{"id":"FULL_ID"}` | one visible current record, including content and revision |

@@ -189,7 +189,8 @@ fn feature_statement(cap: u64) -> str {
     sql.push(r#"JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL "#)
     sql.push(r#"JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' "#)
     sql.push(r#"WHERE m.state IN ('active','cold') AND rm.eligibility='primary' "#)
-    sql.push(r#"ORDER BY s.score DESC,s.hits DESC,m.pinned DESC LIMIT "#)
+    // Keep the reference GROUP BY order for ties regardless of the visibility query plan.
+    sql.push(r#"ORDER BY s.score DESC,s.hits DESC,m.pinned DESC,s.memory_id LIMIT "#)
     sql.push("$cap")
     sql
 }

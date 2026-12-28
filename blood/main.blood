@@ -694,7 +694,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
             if args.len() != 5 && (args.len() != 7 || args[5] != "--consent") { std.os.exit(1) }
             let grant = if args.len() == 7 { args[6].clone() } else { "technical" }
             let start=observation_start()
-            let result = try { write_db(args[1],args[2],args[3],args[4],grant)? } catch { std.os.Errno { .. } => "ERROR\n" }
+            let result = try { write_operator_db(args[1],args[2],args[3],args[4],grant,std.sys.Env.var("CORTEX_BLOOD_PROJECT") ?? "",std.sys.Env.var("CORTEX_BLOOD_CHANNEL") ?? "")? } catch { std.os.Errno { .. } => "ERROR\n" }
             observation_end(start,"write",result=="OK\n")
             if result != "ERROR\n" { std.sys.Stdio.write_out(result)? }
             if result != "OK\n" { std.os.exit(1) }

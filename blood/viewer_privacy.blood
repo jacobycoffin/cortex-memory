@@ -2,8 +2,14 @@ namespace cortex
 
 // One authorization set for nodes, incident links and totals. No scope is
 // inferred from a browser request, a trace subscription or a previous page.
-fn viewer_ids(db:u64) -> str needs { SQLite,CueRegex } {
-    let sql="SELECT json_array(m.id,m.content,m.kind,m.source_category,m.observed_at) FROM memories m WHERE ${provider_fence()} AND m.protected=0 AND length(CAST(m.content AS BLOB))<=8192 ORDER BY m.observed_at DESC,m.id LIMIT 1000"
+fn viewer_ids(db:u64,reviews:bool) -> str needs { SQLite,CueRegex } {
+    let visible="(${provider_fence()} AND m.protected=0)"
+    // Operator corrections are limited to technical, local, unpublished rows.
+    // Never grant the provider, mobile surfaces or a read-only session this access.
+    if reviews {
+        visible.push(" OR (m.source_type='blood_local' AND m.state='active' AND m.approval_state='unreviewed' AND m.scope_json='{}' AND m.source_ref IS NULL AND m.pinned=0 AND (m.protected=0 OR m.correction_count>0) AND ${base_fence()})")
+    }
+    let sql="SELECT json_array(m.id,m.content,m.kind,m.source_category,m.observed_at) FROM memories m WHERE ($visible) AND length(CAST(m.content AS BLOB))<=8192 ORDER BY m.observed_at DESC,m.id LIMIT 1000"
     let raw=select_rows(db,sql,"",false)
     let rows=try { std.json.decode<Vec<Vec<str>>>(raw)? } catch { std.json.Bad { .. } => return "" }
     let ids:Vec<str>=[]
@@ -18,10 +24,19 @@ fn viewer_ids(db:u64) -> str needs { SQLite,CueRegex } {
 
 // Full operator reports are indivisible. Withhold them when any row lies
 // outside this snapshot, including old or deleted data and unbound proposals.
-fn viewer_complete(db:u64,ids:str) -> bool needs { SQLite,CueRegex } {
+fn viewer_complete(db:u64,ids:str,reviews:bool) -> bool needs { SQLite,CueRegex } {
     if ids.is_empty() || select_rows(db,"SELECT (SELECT count(*) FROM memories)=json_array_length(?1)",ids,true)!="[1]" { return false }
     if scalar(db,"SELECT count(*) FROM sqlite_schema WHERE name IN ('deletions','rtbf_certificates')")!=0 { return false }
-    if scalar(db,"SELECT count(*) FROM memory_versions v LEFT JOIN memories m ON m.id=v.memory_id WHERE m.id IS NULL OR v.content IS NOT m.content")!=0 { return false }
+    let prior=select_rows(db,"SELECT json_array(m.source_type,m.approval_state,v.reason,v.content) FROM memory_versions v LEFT JOIN memories m ON m.id=v.memory_id WHERE m.id IS NULL OR v.content IS NOT m.content LIMIT 101","",false)
+    if prior!="[]" {
+        if !reviews { return false }
+        let versions=try { std.json.decode<Vec<Vec<str>>>(prior)? } catch { std.json.Bad { .. } => return false }
+        if versions.len()>100 { return false }
+        for v in versions {
+            if v.len()!=4 || v[0]!="blood_local" || v[1]!="unreviewed" || (v[2]!="created" && v[2]!="corrected") ||
+                v[3].len()>8192 || credential(v[3]) || protected_class(v[3])!="technical" { return false }
+        }
+    }
     let pending=select_rows(db,"SELECT json_array(proposal_id,content) FROM memory_creation_proposals WHERE status='pending' LIMIT 51","",false)
     let proposals=try { std.json.decode<Vec<Vec<str>>>(pending)? } catch { std.json.Bad { .. } => return false }
     if proposals.len()>50 || scalar(db,"SELECT count(*) FROM memory_creation_proposals WHERE status='pending' AND NOT (context_mode='standalone' AND quarantine_reason IS NULL AND redacted=0 AND source_ref IS NULL AND session_id IS NULL AND kind='semantic' AND source_type='conversation' AND source_category='AGENT_INFERENCE' AND candidate_json=json_object('blood_local',1,'content',content,'kind','semantic'))")!=0 { return false }
@@ -37,5 +52,7 @@ fn viewer_projection(db:u64,ids:str) -> str needs { SQLite,CueRegex } {
     if rows.is_empty() || links.is_empty() || credential(links) { return "" }
     let totals=one_row(select_rows(db,"SELECT json_object('memories',json_array_length(?1->0),'edges',json_array_length(?1->1))","[$ids,$links]",true))
     if totals.is_empty() { return "" }
-    "{\"stats\":$totals,\"memories\":$rows,\"edges\":$links,\"pending\":[],\"decision_log\":[],\"attention_learning\":null,\"refinery\":null,\"review_writes_enabled\":false}"
+    let capture=std.json.encode(proposal_capture_paused(db))
+    let paused=std.json.encode(provider_paused(db))
+    "{\"traces\":[],\"provider_recall_paused\":$paused,\"proposal_capture_paused\":$capture,\"stats\":$totals,\"memories\":$rows,\"edges\":$links,\"pending\":[],\"decision_log\":[],\"attention_learning\":null,\"refinery\":null,\"review_writes_enabled\":false}"
 }

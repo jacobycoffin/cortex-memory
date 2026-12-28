@@ -2,6 +2,7 @@
 from reader import Path, tempfile, isolate, read, json
 from refusal import invoke
 import sqlite3
+import os
 
 with tempfile.TemporaryDirectory() as tmp:
     Store=isolate(tmp)
@@ -40,6 +41,10 @@ with tempfile.TemporaryDirectory() as tmp:
             assert got==want,(got.keys()-want.keys(),want.keys()-got.keys())
         assert c.execute('select memory_id,due_at,status from prospective_items').fetchall()==[('prospective',due,'open')]
         original,=read(db,'versions','semantic')
+        write('archive','episode','manual',code=1)
+        os.environ['CORTEX_BLOOD_CHANNEL']='Blue'
+        write('revert-version','semantic',str(original['version_id']),code=1)
+        os.environ['CORTEX_BLOOD_CHANNEL']='Amber'
         write('correct','semantic','The new copper lantern uses a green lens.')
         write('revert-version','procedure',str(original['version_id']),code=1)
         write('revert-version','semantic',str(original['version_id']))
@@ -49,6 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
         write('archive','episode','manual')
         write('restore','episode','manual')
         assert read(db,'get','episode')[0]['valid_to']==due
+        os.environ.pop('CORTEX_BLOOD_CHANNEL')
         write('remember-project','Straße:1','École workshop uses a silver lantern.')
         assert ('strasse',) in c.execute("select term_value from memory_context_terms where term_type='scope'")
         write('remember','plain','The north telescope has a copper lens.')

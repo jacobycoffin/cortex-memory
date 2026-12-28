@@ -12,9 +12,9 @@ def exercise(store,db):
     retriever = _cortex_modules()[1](store,semantic_weight=0.0)
     retriever.density_budget_enabled = False
     decisions = set()
-    for confidence,trust,dirty in [(1.0,1.0,0),(0.4,0.4,0),(0.1,0.1,1)]:
-        conn.execute('UPDATE memories SET confidence=?,trust=?,dirty=? WHERE id=?',
-                     (confidence,trust,dirty,mid))
+    for confidence,trust,currentness in [(1.0,1.0,1.0),(0.4,0.4,0.7),(0.1,0.1,0.1)]:
+        conn.execute('UPDATE memories SET confidence=?,trust=?,currentness_confidence=? WHERE id=?',
+                     (confidence,trust,currentness,mid))
         conn.commit()
         q = 'cedar boxes'
         hits = retriever.search(q,limit=10,token_budget=1000000,graph_depth=0)
@@ -25,6 +25,10 @@ def exercise(store,db):
         assert actual==expected,(actual,expected)
         assert [x['id'] for x in before]==[x['id'] for x in read(db,'rank',q)]==[mid]
         decisions.add(actual[0]['decision'])
+    # Changed dependencies must be revalidated before scoring, even on an exact match.
+    with conn:
+        conn.execute('UPDATE memories SET dirty=1 WHERE id=?', (mid,))
+    assert read(db,'rank',q)==[] and read(db,'assess',q)==[]
     assert decisions == {'use','verify','abstain'},decisions
     assert read(db,'assess','zzzznonexistent')==[]
     print('shadow assessment records matched: use, verify, abstain; rank unchanged')

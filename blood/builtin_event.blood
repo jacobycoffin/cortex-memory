@@ -15,6 +15,7 @@ fn builtin_stage(path:str,session:str,action:str,target:str,raw:str) -> str need
     if db==0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'")!=1 { return "" }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 || proposal_capture_paused(db) { return "" }
     if credential(raw) {
         if !refusal_tx(db) { return "" }
         return "REFUSED"

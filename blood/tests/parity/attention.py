@@ -227,6 +227,12 @@ def safety(store, db, env, add):
         assert result["state"] == "joined", result["state"]
         assert {pref, alpha, due} <= set(ids(result)), len(result["rows"])
         assert not {beta, mix, old}.intersection(ids(result))
+        with c:
+            c.execute("INSERT INTO meta(key,value) VALUES('blood_privacy_pause','1')")
+        assert not ids(call(q))
+        with c:
+            c.execute("DELETE FROM meta WHERE key='blood_privacy_pause'")
+        assert alpha in ids(call(q))
         warm = []
         for _ in range(10):
             started = time.perf_counter()

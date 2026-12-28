@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as home:
     c=s._conn
     uid=s.add_memory('The cedar workshop uses a violet lantern.',source_type='benchmark',
                      source_category='TOOL_VERIFIED',approval_state='operator_approved',storage_policy='explicit')[0]
-    c.execute('update memories set confidence=0.1,trust=0.1,dirty=1,volatility=0,updated_at="2099-01-01T00:00:00+00:00" where id=?',(uid,))
+    c.execute('update memories set confidence=0.1,trust=0.1,currentness_confidence=0.1,dirty=0,volatility=0,updated_at="2099-01-01T00:00:00+00:00" where id=?',(uid,))
     c.commit()
     retriever=_cortex_modules()[1](s,semantic_weight=0.0)
     retriever.density_budget_enabled=False

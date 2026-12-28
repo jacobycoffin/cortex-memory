@@ -72,7 +72,22 @@ def boundaries():
     for source in [*ROOT.glob('*.blood'), *ROOT.glob('*.c')]:
         if not source.is_file():
             continue
-        for i,line in enumerate(source.read_text().splitlines(),1):
+        lines = source.read_text().splitlines()
+        # The optional attention worker starts another copy of this executable.
+        # Check the platform paths and fixed argv before allowing that one call.
+        if source.name == 'attention_io.c':
+            worker = [line.strip() for line in lines if re.search(r'\b(exe|argv)\b', line)]
+            assert worker == [
+                'char exe[PATH_MAX];',
+                'uint32_t size = sizeof exe;',
+                'if (_NSGetExecutablePath(exe, &size)) return 0;',
+                'strcpy(exe, "/proc/self/exe");',
+                'char *argv[] = {exe, "--attention-worker", (char *)db, NULL};',
+                'posix_spawn(&pid, exe, &actions, NULL, argv, environ)) goto cleanup;',
+            ], 'Review attention worker invocation'
+        for i,line in enumerate(lines,1):
+            if source.name == 'attention_io.c' and line.strip() == worker[-1]:
+                continue
             if source.name == 'ort.c' and line.strip() == 'library = dlopen(lib, RTLD_NOW | RTLD_LOCAL);':
                 continue
             assert not forbidden.search(line), (source.name,i)

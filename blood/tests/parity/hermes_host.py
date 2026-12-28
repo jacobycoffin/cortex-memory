@@ -43,6 +43,12 @@ with tempfile.TemporaryDirectory() as home:
         provider.initialize("first")
         assert "fallible" in provider.system_prompt_block()
         assert provider.prefetch("cedar workshop", session_id="alien") == ""
+        for marker in ("provider_recall_paused", "blood_privacy_pause"):
+            with conn:
+                conn.execute("INSERT INTO meta(key,value) VALUES(?, '1')", (marker,))
+            assert provider.prefetch("cedar workshop") == ""
+            with conn:
+                conn.execute("DELETE FROM meta WHERE key=?", (marker,))
         provider.queue_prefetch("cedar workshop")
         assert provider._future.result(timeout=4)
         assert provider.preload_stats()["worker"]["completed"]

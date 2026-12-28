@@ -19,8 +19,8 @@ not check who created those rows. Never bind a shared or mixed-origin store.
 ./cortex-bin --read-db "$DB" profile ''
 ./cortex-bin --write-db "$DB" remember-record note-1 '{"owner":"person-1","profile":"lab","adapter":"hermes","session":"session-1","channel":"lab","source_ref":"turn-42","kind":"semantic","content":"The garden lantern uses a copper reflector.","until":""}'
 ./cortex-bin --read-db "$DB" versions note-1
-./cortex-bin --write-db "$DB" correct note-1 'The garden lantern uses a steel reflector.'
-./cortex-bin --write-db "$DB" revert-version note-1 "$PRIOR_VERSION_ID"
+CORTEX_BLOOD_CHANNEL=lab ./cortex-bin --write-db "$DB" correct note-1 'The garden lantern uses a steel reflector.'
+CORTEX_BLOOD_CHANNEL=lab ./cortex-bin --write-db "$DB" revert-version note-1 "$PRIOR_VERSION_ID"
 ```
 
 For in-process integration, call `profile_matches(db,owner,profile)` in the

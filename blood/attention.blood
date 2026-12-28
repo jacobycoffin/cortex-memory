@@ -126,7 +126,14 @@ fn attention_search(path:str,project:str,folder:str,request:str,mut tokenizer:Op
     let prior=prepare_read(s.db,attention_prior(fence,!a.as_of.is_empty(),s.cap,a.limit))
     if prior==0 { return "" }
     defer SQLite.finalize(prior)
-    let scoped=RankSession {db:s.db,lex:s.lex,features:s.features,cap:s.cap,prior,fence,depth:a.depth,threshold:a.threshold}
+    // Apply the same trusted project and privacy checks before each candidate cap.
+    let lex=prepare_read(s.db,std.text.replace(fts_statement(false,s.cap),"WHERE m.state IN","WHERE $fence AND m.state IN"))
+    if lex==0 { return "" }
+    defer SQLite.finalize(lex)
+    let features=prepare_read(s.db,std.text.replace(feature_statement(s.cap),"WHERE m.state IN","WHERE $fence AND m.state IN"))
+    if features==0 { return "" }
+    defer SQLite.finalize(features)
+    let scoped=RankSession {db:s.db,lex,features,cap:s.cap,prior,fence,depth:a.depth,threshold:a.threshold}
     let vector:Vec<f32>=[]
     if a.weight>0.0 {
         if folder.is_empty() { return "" }

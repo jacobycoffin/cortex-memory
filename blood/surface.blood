@@ -396,7 +396,17 @@ fn direct_stats(path: str) -> str needs { SQLite, CueRegex, std.os.Libc } {
     defer SQLite.close(db)
     if !exec_sql(db,"BEGIN") || scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
     // Do not let aggregate counters enumerate other projects or hidden rows.
-    if scalar(db,"SELECT count(*) FROM memories m WHERE (${direct_fence(db,false)}) IS NOT TRUE")!=0 { return "" }
+    let visible=direct_fence(db,false)
+    let hidden=scalar(db,"SELECT count(*) FROM memories m WHERE ($visible) IS NOT TRUE")
+    if hidden<0 { return "" }
+    if hidden>0 {
+        // Stats is also the MCP readiness probe. Omit unpartitioned counters
+        // when the caller can see only a subset of this store.
+        let scoped="WITH shown AS MATERIALIZED (SELECT m.id,m.state FROM memories m WHERE $visible) "
+        scoped.push("SELECT json_object('memories',(SELECT count(*) FROM shown),'edges',(SELECT count(*) FROM edges WHERE src_id IN (SELECT id FROM shown) AND dst_id IN (SELECT id FROM shown)),")
+        scoped.push("'states',(SELECT json_group_object(k,n) FROM (SELECT state k,count(*) n FROM shown GROUP BY state)),'semantic_recall',json('false'),'preload',json('false'))")
+        return one_row(select_rows(db,scoped,"",false))
+    }
     let sql = "SELECT json_object('memories',(SELECT count(*) FROM memories),'edges',(SELECT count(*) FROM edges),'episodes',(SELECT count(*) FROM episodes),'recall_runs',(SELECT count(*) FROM recall_runs),'pending_memory_creation_proposals',(SELECT count(*) FROM memory_creation_proposals WHERE status='pending'),'states',(SELECT json_group_object(k,n) FROM (SELECT state k,count(*) n FROM memories GROUP BY state)),'semantic_recall',json('false'),'preload',json('false'))"
     one_row(select_rows(db,sql,"",false))
 }

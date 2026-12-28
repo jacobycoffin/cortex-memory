@@ -18,7 +18,7 @@ priv fn hermes_begin(mut p:Provider, mut h:HermesState, query:str) -> str needs 
     if h.pending || query.len()>2000 || credential(query) || protected_class(query)!="technical" { return "" }
     let .Some(s)=open_rank(p.path,6,true) else { return "" }
     defer release_rank(s)
-    if !exec_sql(s.db,"BEGIN IMMEDIATE") || !access_schema(s.db) { return "" }
+    if !exec_sql(s.db,"BEGIN IMMEDIATE") || scalar(s.db,"SELECT ${privacy_open()}")!=1 || provider_paused(s.db) || !access_schema(s.db) { return "" }
     let prior=""
     if !p.resumed && h.options.cross_session_continuity {
         let raw=resume_access(s.db,h.ctx)?
@@ -96,7 +96,7 @@ priv fn hermes_sync(path:str,mut h:HermesState,user:str,output:str,abort:bool) -
     let db=surface_open(path,true)
     if db==0 { return "" }
     defer SQLite.close(db)
-    if !exec_sql(db,"BEGIN IMMEDIATE") { return "" }
+    if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
     let safe=!abort && user.len()<=8192 && output.len()<=8192 && !credential(user) && !credential(output) && protected_class(user)=="technical" && protected_class(output)=="technical"
     let used:Vec<str>=[]
     let originals:Vec<str>=[]
@@ -161,7 +161,7 @@ priv fn host_event(mut p:Provider,mut h:HermesState,line:str) -> str needs { SQL
         let db=surface_open(p.path,true)
         if db==0 { return "" }
         defer SQLite.close(db)
-        if !exec_sql(db,"BEGIN IMMEDIATE") { return "" }
+        if !exec_sql(db,"BEGIN IMMEDIATE") || scalar(db,"SELECT ${privacy_open()}")!=1 { return "" }
         let count=host_capture(db,v[1],v[2])
         if exec_sql(db,"COMMIT") { return "$count" }
     }

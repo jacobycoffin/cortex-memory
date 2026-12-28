@@ -308,6 +308,10 @@ with tempfile.TemporaryDirectory() as tmp:
             with store._conn:
                 store._conn.execute('UPDATE memories SET protected=1 WHERE id=?',(page['items'][0]['id'],))
             assert request('/api/phone',200)['total']==page['total']-1
+            request('/api/pulse',403)
+            with store._conn:
+                store._conn.execute('UPDATE memories SET protected=0 WHERE id=?',(page['items'][0]['id'],))
+            request('/api/pulse',200)
         finally:
             server.terminate();server.wait(timeout=5)
     if '--browser' in sys.argv:

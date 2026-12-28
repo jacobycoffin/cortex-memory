@@ -16,9 +16,9 @@ fn dashboard(path: str, reviews: bool) -> str needs { SQLite, CueRegex, std.os.L
     if db == 0 { return "" }
     defer SQLite.close(db)
     if !exec_sql(db,"BEGIN") || scalar(db,"SELECT count(*) FROM meta WHERE key='schema_version' AND value='34'") != 1 { return "" }
-    let ids=viewer_ids(db)
+    let ids=viewer_ids(db,reviews)
     if ids.is_empty() { return "" }
-    if scalar(db,"SELECT ${privacy_open()}")!=1 || !viewer_complete(db,ids) { return viewer_projection(db,ids) }
+    if scalar(db,"SELECT ${privacy_open()}")!=1 || !viewer_complete(db,ids,reviews) { return viewer_projection(db,ids) }
     let stats = one_row(select_rows(db,stats_query(),"[\"\",0]",true))
     if stats.is_empty() { return "" }
     let counts = one_row(select_rows(db,"SELECT json_remove(?1,'$$.db_bytes','$$.db_path')",stats,true))
@@ -186,7 +186,7 @@ priv fn answer_http(mut writes:Vec<u64>,fd: i32, path: str, host: str, token: st
         let gate=surface_open(path,false)
         if gate==0 { return http_status("503 Unavailable") }
         defer SQLite.close(gate)
-        if !exec_sql(gate,"BEGIN") || scalar(gate,"SELECT ${privacy_open()}")!=1 || !viewer_complete(gate,viewer_ids(gate)) { return http_status("403 Forbidden") }
+        if !exec_sql(gate,"BEGIN") || scalar(gate,"SELECT ${privacy_open()}")!=1 || !viewer_complete(gate,viewer_ids(gate,reviews),reviews) { return http_status("403 Forbidden") }
     }
     if route=="GET /health HTTP/1.1" {
         let result=viewer_health(path)

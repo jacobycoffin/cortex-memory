@@ -101,6 +101,8 @@ with fixture() as (s,db,c), ExitStack() as stack:
                 conn.close()
     compare('')
     mid=add(s,'The harbor uses the lantern.')
+    with c:
+        c.execute("UPDATE memories SET approval_state='operator_approved' WHERE id=?", (mid,))
     clock=datetime.now(timezone.utc).replace(microsecond=0)
     with c:
         c.execute("INSERT INTO access_log(memory_id,event,created_at) VALUES(?,'retrieved',?)",(mid,clock.isoformat()))

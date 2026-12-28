@@ -38,7 +38,7 @@ priv fn match_expression(query: str) -> str fails { std.Malformed } {
     result
 }
 
-priv fn fts_statement(empty_query: bool, cap: u64) -> str {
+fn fts_statement(empty_query: bool, cap: u64) -> str {
     let eligibility = " JOIN memory_recall_memberships rm ON rm.memory_id=m.id AND rm.revoked_at IS NULL JOIN memory_recall_sets rs ON rs.recall_set_id=rm.recall_set_id AND rs.status='active' WHERE m.state IN ('active','cold') AND rm.eligibility='primary' "
     if empty_query {
         return "SELECT json_object('id',m.id,'fts_rank',8.0) FROM memories m $eligibility ORDER BY m.pinned DESC,m.updated_at DESC LIMIT $cap"
@@ -702,7 +702,7 @@ priv fn entity_pool(db:u64,query:str,cap:u64,fence:str) -> str needs { SQLite } 
     if scalar(db,"SELECT EXISTS(SELECT 1 FROM memories WHERE entities_json!='[]')")==0 { return "[]" }
     let source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND ${privacy_source()} AND m.state IN ('active','cold') AND m.approval_state IN ('operator_approved','automatic_approved') AND m.context_mode='standalone' AND m.scope_json='{}' AND m.preconditions_json='{}' AND m.applicable_systems_json='[]' AND m.applicable_versions_json='[]' AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) AND (valid_to IS NULL OR julianday(valid_to)>=julianday('now')) AND NOT EXISTS(SELECT 1 FROM edges WHERE dst_id=m.id AND relation='supersedes') AND EXISTS(SELECT 1 FROM memory_recall_memberships rm JOIN memory_recall_sets rs USING(recall_set_id) WHERE rm.memory_id=m.id AND rm.revoked_at IS NULL AND rm.eligibility='primary' AND rs.status='active') "
     if !fence.is_empty() {
-        source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND ${privacy_source()} AND $fence "
+        source=" FROM memories m JOIN json_each(CASE WHEN json_valid(m.entities_json) AND substr(ltrim(m.entities_json),1,1)='[' THEN m.entities_json ELSE '[]' END) e WHERE e.type='text' AND $fence "
     }
     let raw=select_rows(db,"SELECT json_quote(name) FROM (SELECT e.value name $source GROUP BY e.value ORDER BY count(*) DESC LIMIT 2000) WHERE length(trim(name))>=3 AND name GLOB '*[a-zA-Z]*' AND instr(name,'›')=0 ORDER BY length(name) DESC,lower(name),name","",false)
     let names=try { std.json.decode<Vec<str>>(raw)? } catch { std.json.Bad { .. } => return "[]" }
