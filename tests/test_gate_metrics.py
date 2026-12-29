@@ -14,6 +14,7 @@ import itertools
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tests._bootstrap import ROOT  # noqa: F401  (loads the package as ``cortex``)
@@ -247,15 +248,27 @@ class GatePhraseTests(unittest.TestCase):
         self.assertIn("20.0%", gate["sentence"])
 
     def test_the_threshold_is_the_roadmaps_thirty_percent(self) -> None:
+        # Item 245: the verdict is taken on the frozen cohort, so the ten memories have to have
+        # been active on day 0 - a memory created this morning was not.
         for i in range(3):
-            self._used(self._memory(f"used {i}"))
+            memory_id = self._memory(f"used {i}")
+            self._backdate(memory_id)
+            self._used(memory_id)
         for i in range(7):
-            self._memory(f"unused {i}")
+            self._backdate(self._memory(f"unused {i}"))
         gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
         assert gate is not None
         self.assertEqual(gate["threshold"], 0.30)
         self.assertEqual(gate["value"], 0.3)
+        self.assertEqual(gate["frozen"]["denominator"], 10)
         self.assertTrue(gate["passes"], "3/10 is exactly the gate; it passes, it does not tie")
+
+    def _backdate(self, memory_id: str, days: int = 40) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE memories SET created_at=? WHERE id=?",
+                ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(), memory_id),
+            )
 
     def test_an_unmeasurable_gate_is_not_a_pass(self) -> None:
         bare = sqlite3.connect(":memory:")
@@ -277,3 +290,137 @@ class GatePhraseTests(unittest.TestCase):
     def test_the_roadmaps_0_9_phrase_is_the_one_defined_here(self) -> None:
         """The roadmap prints the phrase; this module must know it, or the gate is decorative."""
         self.assertEqual(gate_metrics.gates_for_version("0.9"), ["used-in-30-days"])
+
+
+class FrozenCohortTests(unittest.TestCase):
+    """Item 245: the 0.9 verdict is taken on the memories that WERE active, not on the survivors.
+
+    Measured 2026-12-28: the live share read 12.5% (280/2,242) against 10.0% (283/2,803) a week
+    earlier while active_used_30d FELL by 3 -- 691 actives were cooled in seven nights and a
+    memory used 20 days ago that is then cooled leaves both halves of the fraction. These tests
+    pin the verdict to a frozen cohort so demotion alone cannot close 0.9, and keep the live
+    reading printed beside it.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = CortexStore(Path(self.tmp.name) / "cortex.db")
+        self.now = datetime.now(timezone.utc)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _ago(self, days: int) -> str:
+        return (self.now - timedelta(days=days)).isoformat()
+
+    def _memory(self, text: str) -> str:
+        memory_id, _ = self.store.add_memory(
+            text, kind="semantic", source_category="TOOL_VERIFIED", state="active",
+        )
+        return memory_id
+
+    def _backdate(self, memory_id: str, days: int = 40) -> None:
+        """Make the memory have existed on day 0 of the window."""
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE memories SET created_at=? WHERE id=?", (self._ago(days), memory_id),
+            )
+
+    def _used(self, memory_id: str, *, days_ago: int = 3) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO access_log(memory_id,event,created_at) VALUES(?,'used',?)",
+                (memory_id, self._ago(days_ago)),
+            )
+
+    def _cool(self, memory_id: str, *, days_ago: int = 5) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) "
+                "VALUES(?, 'active', 'cold', 'nightly sweep', ?)",
+                (memory_id, self._ago(days_ago)),
+            )
+            conn.execute("UPDATE memories SET state='cold' WHERE id=?", (memory_id,))
+
+    def test_a_cooled_memory_used_in_the_window_is_credited_to_the_cohort(self) -> None:
+        gone = self._memory("used then cooled")
+        self._backdate(gone)
+        self._used(gone, days_ago=2)
+        self._cool(gone, days_ago=1)
+        self._backdate(self._memory("still active, never used"))
+
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        # The live reading loses the memory from both halves of the fraction.
+        self.assertEqual(gate["numerator"], 0)
+        self.assertEqual(gate["denominator"], 1)
+        self.assertEqual(gate["value"], 0.0)
+        # The cohort keeps it: it was active on day 0 and it was used inside the window.
+        self.assertEqual(gate["frozen"]["numerator"], 1)
+        self.assertEqual(gate["frozen"]["denominator"], 2)
+        self.assertEqual(gate["frozen"]["value"], 0.5)
+        self.assertEqual(gate["frozen"]["demoted"], 1)
+        self.assertEqual(gate["frozen"]["demoted_used"], 1)
+        self.assertEqual(gate["gate_value"], 0.5)
+
+    def test_a_gain_that_came_only_from_demotion_cannot_close_the_gate(self) -> None:
+        """Ten actives on day 0: 2 used and kept, 8 unused and cooled. Live 2/2, cohort 2/10."""
+        for i in range(2):
+            memory_id = self._memory(f"kept used {i}")
+            self._backdate(memory_id)
+            self._used(memory_id)
+        for i in range(8):
+            memory_id = self._memory(f"cooled unused {i}")
+            self._backdate(memory_id)
+            self._cool(memory_id)
+
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertEqual(gate["value"], 1.0, "the live share reads 100% after the sweep")
+        self.assertEqual(gate["gate_value"], 0.2, "the cohort reads the 20% that were used")
+        self.assertFalse(gate["passes"], "demotion raised the live share and must not close the gate")
+        self.assertIn("100.0%", gate["sentence"])
+        self.assertIn("frozen cohort 20.0%", gate["sentence"])
+        self.assertIn("8 of them demoted since", gate["sentence"])
+
+    def test_a_memory_created_inside_the_window_is_not_in_the_cohort(self) -> None:
+        self._used(self._memory("brand new"))
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertEqual(gate["value"], 1.0)
+        self.assertIsNone(gate["frozen"], "no memory was active on day 0, so there is no cohort")
+        self.assertFalse(gate["passes"], "an unmeasurable cohort is not a pass")
+        self.assertIn("not measurable", gate["sentence"])
+
+    def test_state_at_takes_the_latest_transition_at_or_before_the_day(self) -> None:
+        events = [
+            ("active", "cold", self.now - timedelta(days=10)),
+            ("cold", "active", self.now - timedelta(days=2)),
+        ]
+        day = self.now - timedelta(days=30)
+        # Before every event it is the state the earliest event left: `from_state`.
+        self.assertEqual(gate_metrics.state_at(events, "active", None, day), "active")
+        self.assertEqual(gate_metrics.state_at(events, "active", None, self.now - timedelta(days=5)), "cold")
+        self.assertEqual(gate_metrics.state_at(events, "active", None, self.now - timedelta(days=1)), "active")
+        self.assertEqual(gate_metrics.state_at(None, "active", None, day), "active")
+        # No events, non-active now: updated_at is the only clock. Moved after the day => it was
+        # active on the day and left during the window.
+        self.assertEqual(
+            gate_metrics.state_at(None, "archived", self.now - timedelta(days=1), day), "active")
+        self.assertEqual(
+            gate_metrics.state_at(None, "archived", self.now - timedelta(days=40), day), "archived")
+
+    def test_the_snapshot_carries_the_frozen_share_beside_the_live_one(self) -> None:
+        for i in range(2):
+            memory_id = self._memory(f"used {i}")
+            self._backdate(memory_id)
+            self._used(memory_id)
+        for i in range(8):
+            memory_id = self._memory(f"unused {i}")
+            self._backdate(memory_id)
+            self._cool(memory_id)
+        snap = gate_metrics.snapshot(self.store._conn)
+        self.assertEqual(snap["active_used_30d_share"], 1.0)
+        self.assertEqual(snap["frozen_cohort_used_30d_share"], 0.2)
+        self.assertIn("frozen_cohort_used_30d_share", gate_metrics.PREDICATES)

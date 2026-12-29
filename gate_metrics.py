@@ -34,6 +34,7 @@ module exists to remove, one layer down.
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # The predicate each name promises, in one sentence. Kept next to the SQL so the two are read
@@ -42,6 +43,10 @@ PREDICATES: dict[str, str] = {
     "active_never_used_share": "active memories with no used event / active memories",
     "cold_state_share": "memories in state='cold' / all memories",
     "active_used_30d_share": "active memories used in the last 30 days / active memories",
+    "frozen_cohort_used_30d_share": (
+        "memories active 30 days ago that were used in the last 30 days / memories active "
+        "30 days ago, whatever state they are in now"
+    ),
     "pruning_regret": "rows in pruning_regret",
     "co_used_edges": "rows in edges with relation='co_used'",
     "proposals_waiting": "sleep_proposals with status='proposed'",
@@ -140,6 +145,143 @@ def waiting_sentence(conn: sqlite3.Connection) -> str:
     return f"{total} proposals waiting ({top})"
 
 
+# Item 245: `active_used_30d_share` has a moving denominator, and the nightly sweep moves it.
+# Measured 2026-12-28: the live share read 12.5% (280/2,242) against 10.0% (283/2,803) a week
+# earlier while the numerator FELL by 3 -- the share rose because 691 actives were cooled in
+# seven nights, and a memory used 20 days ago that is then cooled leaves both halves of the
+# fraction. A gate that can be raised by demotion is not a gate on use. So the verdict is taken
+# on a frozen cohort: the memories that were active on day 0 of the window, credited if they
+# were used in the window no matter what state they are in now. The live reading is printed
+# beside it, never instead of it.
+WINDOW_DAYS = 30
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _lifecycle(conn: sqlite3.Connection) -> dict[str, list[tuple[str, str, datetime]]] | None:
+    """memory_id -> [(from_state, to_state, at)] in order, or None when the table is absent."""
+    try:
+        rows = conn.execute(
+            "select memory_id, from_state, to_state, created_at from lifecycle_events"
+            " order by created_at, event_id"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    events: dict[str, list[tuple[str, str, datetime]]] = {}
+    for memory_id, from_state, to_state, created_at in rows:
+        at = _parse_ts(created_at)
+        if at is None:
+            continue
+        events.setdefault(memory_id, []).append((from_state, to_state, at))
+    return events
+
+
+def state_at(
+    events: list[tuple[str, str, datetime]] | None,
+    current_state: str,
+    updated_at: datetime | None,
+    at: datetime,
+) -> str:
+    """The state a memory was in at ``at``, from the only two records that carry a clock.
+
+    - A memory with lifecycle events starts in the ``from_state`` of its earliest event and each
+      event at or before ``at`` sets its state.
+    - A memory with no events never logged a transition. It is still active if it is active now
+      (a cooling or archival logs an event). Otherwise ``updated_at`` is the clock: it moved at or
+      before ``at`` means the memory had already left active; it moved after means the memory was
+      active at ``at`` and left inside the window.
+    """
+    if events:
+        state = events[0][0]
+        for _from_state, to_state, when in events:
+            if when <= at:
+                state = to_state
+        return state
+    if current_state == "active":
+        return "active"
+    if updated_at is not None and updated_at <= at:
+        return current_state
+    return "active"
+
+
+def active_on(conn: sqlite3.Connection, day: datetime) -> set[str] | None:
+    """Ids of memories that were in state='active' at ``day``. None when unreadable."""
+    events = _lifecycle(conn)
+    if events is None:
+        return None
+    try:
+        rows = conn.execute("select id, state, created_at, updated_at from memories").fetchall()
+    except sqlite3.Error:
+        return None
+    out: set[str] = set()
+    for memory_id, state, created_at, updated_at in rows:
+        made = _parse_ts(created_at)
+        if made is None or made > day:
+            continue
+        if state_at(events.get(memory_id), state, _parse_ts(updated_at), day) == "active":
+            out.add(memory_id)
+    return out
+
+
+def frozen_cohort_used_30d(
+    conn: sqlite3.Connection, now: datetime | None = None, window_days: int = WINDOW_DAYS
+) -> dict[str, Any] | None:
+    """The 0.9 gate on a frozen cohort, with the live reading's churn accounted for.
+
+    None when the cohort cannot be built (no lifecycle_events table, or no memory was active on
+    day 0) -- an unmeasurable gate is not a pass.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    start = now - timedelta(days=window_days)
+    cohort = active_on(conn, start)
+    if not cohort:
+        return None
+    try:
+        rows = conn.execute(
+            "select memory_id, created_at from access_log where event='used' and created_at >= ?",
+            (start.strftime("%Y-%m-%d"),),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    used = set()
+    for memory_id, created_at in rows:
+        at = _parse_ts(created_at)
+        if at is None or at < start or memory_id not in cohort:
+            continue
+        used.add(memory_id)
+    try:
+        states = dict(
+            conn.execute("select id, state from memories").fetchall()
+        )
+    except sqlite3.Error:
+        return None
+    demoted = {memory_id for memory_id in cohort if states.get(memory_id) != "active"}
+    return {
+        "window_start": start.isoformat(),
+        "numerator": len(used),
+        "denominator": len(cohort),
+        "value": round(len(used) / len(cohort), 3),
+        "demoted": len(demoted),
+        "demoted_used": len(demoted & used),
+    }
+
+
+def frozen_cohort_used_30d_share(conn: sqlite3.Connection) -> float | None:
+    """The frozen-cohort reading alone, as a share, for the snapshot."""
+    cohort = frozen_cohort_used_30d(conn)
+    return cohort["value"] if cohort else None
+
+
 # Item 234: the roadmap prints a version's gate as a phrase -- "used-in-30-days >= 30%" -- and
 # on 2026-12-07 two readings of that phrase were live at once. The store read 274 of 3,585 active
 # memories (7.6%, every active memory as the denominator); the scorecard read 114 of 358 injected
@@ -156,8 +298,12 @@ GATES: dict[str, dict[str, Any]] = {
         "denominator": ACTIVE,
         "threshold": 0.30,
         "comparison": ">=",
+        "gate_on": "frozen_cohort_used_30d",
         "not": "slots injected in a turn that were then used (scorecard): different denominator, "
-               "different question - never a substitute for this number",
+               "different question - never a substitute for this number. Nor the live share of "
+               "today's active memories: its denominator is moved by the nightly cooling sweep, "
+               "so it rises when memories are demoted (item 245) - printed beside the verdict, "
+               "never the verdict",
     },
 }
 
@@ -184,7 +330,25 @@ def gate_value(conn: sqlite3.Connection, phrase: str) -> dict[str, Any] | None:
         return None
     threshold = float(spec["threshold"])
     value = round(numerator / denominator, 3)
-    passes = value >= threshold if spec["comparison"] == ">=" else value <= threshold
+    cohort = frozen_cohort_used_30d(conn)
+    # Item 245: the verdict is taken on the frozen cohort when the gate names one, because the
+    # live denominator is moved by demotion. A cohort that cannot be built is not a pass.
+    gate_on = spec.get("gate_on")
+    if gate_on:
+        passes = bool(
+            cohort is not None
+            and (cohort["value"] >= threshold if spec["comparison"] == ">=" else cohort["value"] <= threshold)
+        )
+    else:
+        passes = value >= threshold if spec["comparison"] == ">=" else value <= threshold
+    if cohort is None:
+        cohort_text = "frozen cohort not measurable (no memory was active on day 0 of the window)"
+    else:
+        cohort_text = (
+            f"frozen cohort {cohort['value']:.1%} ({cohort['numerator']}/{cohort['denominator']} "
+            f"active on {cohort['window_start'][:10]}, {cohort['demoted']} of them demoted since, "
+            f"{cohort['demoted_used']} of those used)"
+        )
     return {
         "phrase": phrase,
         "version": spec["version"],
@@ -196,9 +360,13 @@ def gate_value(conn: sqlite3.Connection, phrase: str) -> dict[str, Any] | None:
         "threshold": threshold,
         "comparison": spec["comparison"],
         "not": spec["not"],
+        "gate_on": gate_on,
+        "gate_value": cohort["value"] if gate_on and cohort is not None else value,
+        "frozen": cohort,
         "passes": passes,
         "sentence": (
             f"{phrase} = {value:.1%} of active memories ({numerator}/{denominator}), "
+            f"{cohort_text}, "
             f"gate {spec['comparison']} {threshold:.0%}: {'PASS' if passes else 'FAIL'}"
         ),
     }
@@ -210,6 +378,7 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "active_never_used_share": active_never_used_share(conn),
         "cold_state_share": cold_state_share(conn),
         "active_used_30d_share": active_used_30d_share(conn),
+        "frozen_cohort_used_30d_share": frozen_cohort_used_30d_share(conn),
         "proposals_waiting_by_kind": proposals_waiting_by_kind(conn),
     }
     for name in ("pruning_regret", "co_used_edges", "proposals_waiting", "write_context_queue"):
