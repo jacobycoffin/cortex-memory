@@ -424,3 +424,126 @@ class FrozenCohortTests(unittest.TestCase):
         self.assertEqual(snap["active_used_30d_share"], 1.0)
         self.assertEqual(snap["frozen_cohort_used_30d_share"], 0.2)
         self.assertIn("frozen_cohort_used_30d_share", gate_metrics.PREDICATES)
+
+
+class FrozenCohortCeilingTests(unittest.TestCase):
+    """Item 246: the most the frozen-cohort gate could read at today's retrieval volume.
+
+    A ``used`` event is only written for a memory the turn injected, so every credited memory
+    was surfaced first. The share is bounded above by (cohort members with any access event in
+    the window) / (cohort). When that ceiling is under the gate, no attribution fix can close it
+    and the gate can only move by surfacing more distinct memories or being restated.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = CortexStore(Path(self.tmp.name) / "cortex.db")
+        self.now = datetime.now(timezone.utc)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _ago(self, days: int) -> str:
+        return (self.now - timedelta(days=days)).isoformat()
+
+    def _memory(self, text: str, *, in_cohort: bool = True) -> str:
+        memory_id, _ = self.store.add_memory(
+            text, kind="semantic", source_category="TOOL_VERIFIED", state="active",
+        )
+        if in_cohort:
+            with self.store.transaction() as conn:
+                conn.execute("UPDATE memories SET created_at=? WHERE id=?", (self._ago(40), memory_id))
+        return memory_id
+
+    def _event(self, memory_id: str, event: str, *, days_ago: int = 3) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO access_log(memory_id,event,created_at) VALUES(?,?,?)",
+                (memory_id, event, self._ago(days_ago)),
+            )
+
+    def _cool(self, memory_id: str) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO lifecycle_events(memory_id,from_state,to_state,reason,created_at) "
+                "VALUES(?, 'active', 'cold', 'nightly sweep', ?)",
+                (memory_id, self._ago(5)),
+            )
+            conn.execute("UPDATE memories SET state='cold' WHERE id=?", (memory_id,))
+
+    def test_ceiling_is_surfaced_over_cohort_and_sits_above_the_credited_share(self) -> None:
+        for i in range(4):
+            memory_id = self._memory(f"injected {i}")
+            self._event(memory_id, "injected")
+        for i in range(2):
+            self._event(self._memory(f"used {i}"), "used")
+        for i in range(4):
+            self._memory(f"never surfaced {i}")
+
+        ceiling = gate_metrics.frozen_cohort_ceiling(self.store._conn)
+        assert ceiling is not None
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertEqual(ceiling["cohort"], 10)
+        self.assertEqual(ceiling["surfaced"], 6, "4 injected + 2 used, distinct")
+        self.assertEqual(ceiling["ceiling"], 0.6)
+        self.assertEqual(gate["frozen"]["numerator"], 2)
+        self.assertEqual(gate["frozen"]["value"], 0.2)
+        self.assertTrue(ceiling["reachable"], "0.6 clears the 0.30 threshold")
+        self.assertLessEqual(gate["frozen"]["value"], ceiling["ceiling"])
+
+    def test_a_ceiling_under_the_gate_means_no_attribution_fix_can_close_it(self) -> None:
+        used = self._memory("used")
+        self._event(used, "used")
+        self._event(used, "injected")
+        self._event(self._memory("surfaced, not credited"), "injected")
+        for i in range(8):
+            self._memory(f"never surfaced {i}")
+
+        ceiling = gate_metrics.frozen_cohort_ceiling(self.store._conn)
+        assert ceiling is not None
+        gate = gate_metrics.gate_value(self.store._conn, "used-in-30-days")
+        assert gate is not None
+        self.assertEqual(ceiling["ceiling"], 0.2, "2 of 10 surfaced")
+        self.assertEqual(ceiling["threshold"], 0.3)
+        self.assertFalse(ceiling["reachable"], "even perfect credit gives 20% against a 30% gate")
+        self.assertFalse(gate["passes"])
+
+    def test_a_cohort_member_surfaced_then_cooled_still_counts_toward_the_ceiling(self) -> None:
+        gone = self._memory("surfaced then cooled")
+        self._event(gone, "injected")
+        self._event(gone, "used")
+        self._cool(gone)
+        self._memory("untouched")
+
+        ceiling = gate_metrics.frozen_cohort_ceiling(self.store._conn)
+        assert ceiling is not None
+        self.assertEqual(ceiling["cohort"], 2, "the cooled memory was active on day 0")
+        self.assertEqual(ceiling["surfaced"], 1)
+        self.assertEqual(ceiling["ceiling"], 0.5)
+
+    def test_an_event_from_before_the_window_or_outside_the_cohort_does_not_count(self) -> None:
+        old_surface = self._memory("surfaced before the window")
+        self._event(old_surface, "injected", days_ago=45)
+        self._event(self._memory("brand new, not a cohort member", in_cohort=False), "injected")
+        self._memory("untouched")
+
+        ceiling = gate_metrics.frozen_cohort_ceiling(self.store._conn)
+        assert ceiling is not None
+        self.assertEqual(ceiling["surfaced"], 0, "neither event can have produced a used credit")
+        self.assertEqual(ceiling["ceiling"], 0.0)
+        self.assertFalse(ceiling["reachable"])
+
+    def test_no_cohort_is_none_never_zero(self) -> None:
+        self._event(self._memory("brand new", in_cohort=False), "used")
+        self.assertIsNone(gate_metrics.frozen_cohort_ceiling(self.store._conn))
+
+    def test_the_snapshot_carries_the_ceiling_beside_the_share(self) -> None:
+        self._event(self._memory("used"), "used")
+        for i in range(4):
+            self._memory(f"never surfaced {i}")
+        snap = gate_metrics.snapshot(self.store._conn)
+        self.assertEqual(snap["frozen_cohort_used_30d_share"], 0.2)
+        self.assertEqual(snap["frozen_cohort_used_30d_ceiling"], 0.2)
+        self.assertIn("frozen_cohort_used_30d_ceiling", gate_metrics.PREDICATES)

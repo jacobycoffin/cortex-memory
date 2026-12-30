@@ -47,6 +47,11 @@ PREDICATES: dict[str, str] = {
         "memories active 30 days ago that were used in the last 30 days / memories active "
         "30 days ago, whatever state they are in now"
     ),
+    "frozen_cohort_used_30d_ceiling": (
+        "memories active 30 days ago with any access event in the last 30 days / memories active "
+        "30 days ago -- the most frozen_cohort_used_30d_share could read if every one of them "
+        "were credited used (a used event is only written for a memory the turn injected)"
+    ),
     "pruning_regret": "rows in pruning_regret",
     "co_used_edges": "rows in edges with relation='co_used'",
     "proposals_waiting": "sleep_proposals with status='proposed'",
@@ -282,6 +287,55 @@ def frozen_cohort_used_30d_share(conn: sqlite3.Connection) -> float | None:
     return cohort["value"] if cohort else None
 
 
+def frozen_cohort_ceiling(
+    conn: sqlite3.Connection, now: datetime | None = None, window_days: int = WINDOW_DAYS
+) -> dict[str, Any] | None:
+    """The most ``frozen_cohort_used_30d_share`` could read at this window's retrieval volume.
+
+    Item 246. ``used`` is only ever written for a memory the turn had injected
+    (``hermes_provider.py`` loops over the injected ``current_ids`` when it calls
+    ``log_access(..., "used")``), so a cohort memory can be credited only if it was surfaced in
+    the window. The share is therefore bounded above by (cohort members with any access event
+    in the window) / (cohort). When that ceiling is under the gate threshold no improvement in
+    attribution can close the gate: the number of distinct memories surfaced has to rise, or
+    the gate has to be restated.
+
+    None when the cohort cannot be built (same rule as the reading it bounds: an unmeasurable
+    gate is not a pass). ``surfaced`` is the most generous count -- any access event, not only
+    ``used`` -- because this is an upper bound, not a forecast.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    start = now - timedelta(days=window_days)
+    cohort = active_on(conn, start)
+    if not cohort:
+        return None
+    try:
+        rows = conn.execute(
+            "select memory_id, created_at from access_log where created_at >= ?",
+            (start.strftime("%Y-%m-%d"),),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    surfaced: set[str] = set()
+    for memory_id, created_at in rows:
+        at = _parse_ts(created_at)
+        if at is None or at < start or memory_id not in cohort:
+            continue
+        surfaced.add(memory_id)
+    threshold = float(GATES.get("used-in-30-days", {}).get("threshold", 0.30))
+    ceiling = round(len(surfaced) / len(cohort), 3)
+    return {
+        "window_start": start.isoformat(),
+        "cohort": len(cohort),
+        "surfaced": len(surfaced),
+        "ceiling": ceiling,
+        "threshold": threshold,
+        "reachable": ceiling >= threshold,
+    }
+
+
 # Item 234: the roadmap prints a version's gate as a phrase -- "used-in-30-days >= 30%" -- and
 # on 2026-12-07 two readings of that phrase were live at once. The store read 274 of 3,585 active
 # memories (7.6%, every active memory as the denominator); the scorecard read 114 of 358 injected
@@ -379,8 +433,11 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "cold_state_share": cold_state_share(conn),
         "active_used_30d_share": active_used_30d_share(conn),
         "frozen_cohort_used_30d_share": frozen_cohort_used_30d_share(conn),
+        "frozen_cohort_used_30d_ceiling": None,
         "proposals_waiting_by_kind": proposals_waiting_by_kind(conn),
     }
     for name in ("pruning_regret", "co_used_edges", "proposals_waiting", "write_context_queue"):
         out[name] = _scalar(conn, QUERIES[name])
+    ceiling = frozen_cohort_ceiling(conn)
+    out["frozen_cohort_used_30d_ceiling"] = ceiling["ceiling"] if ceiling else None
     return out
